@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/wo-telemetry", "crates/wo-core", "crates/wo-server", "crates/wo-sdk", "crates/demo-client", "crates/wo-telemetry"]
+members = ["crates/wo-store", "crates/wo-telemetry", "crates/wo-core", "crates/wo-server", "crates/wo-sdk", "crates/demo-client", "crates/wo-telemetry", "crates/wo-store"]
 
 [workspace.package]
 version = "0.1.0"

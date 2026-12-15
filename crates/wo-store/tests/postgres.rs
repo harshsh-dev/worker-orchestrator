@@ -1,0 +1,117 @@
+//! Integration tests against a real PostgreSQL. Skipped unless `DATABASE_URL` is set, e.g.
+//! `DATABASE_URL=postgres://wo:wo@localhost:5432/wo cargo test -p wo-store`.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use sqlx::Connection;
+use wo_core::{Outcome, QueueConfig, Scheduler, SubmitRequest, TaskState};
+use wo_store::{PgStore, Store, coalesce};
+
+/// Creates a throwaway database and returns a store connected to it.
+async fn fresh_store() -> Option<PgStore> {
+    let url = std::env::var("DATABASE_URL").ok()?;
+    let name = format!("wo_test_{}", uuid::Uuid::new_v4().simple());
+    let mut admin = sqlx::PgConnection::connect(&url).await.unwrap();
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let base = url.rsplit_once('/').map_or(url.as_str(), |(b, _)| b);
+    Some(PgStore::connect(&format!("{base}/{name}"), 4).await.unwrap())
+}
+
+fn req(key: Option<&str>) -> SubmitRequest {
+    SubmitRequest {
+        queue: "q".into(),
+        payload: json!({"hello": "world"}),
+        concurrency_key: key.map(Into::into),
+        idempotency_key: None,
+        ..SubmitRequest::default()
+    }
+}
+
+#[tokio::test]
+async fn crash_and_restore_round_trip() {
+    let Some(store) = fresh_store().await else {
+        eprintln!("DATABASE_URL not set; skipping");
+        return;
+    };
+    let now = Instant::now();
+    let mut s = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
+    s.configure_queue("q", QueueConfig { max_running: 2, lease_ms: 60_000, ..QueueConfig::default() })
+        .unwrap();
+    let a1 = s.submit(req(Some("a")), now).unwrap().0.id;
+    let a2 = s.submit(req(Some("a")), now).unwrap().0.id;
+    let b = s.submit(req(None), now).unwrap().0.id;
+    let c = s
+        .submit(SubmitRequest { idempotency_key: Some("idem".into()), ..req(None) }, now)
+        .unwrap()
+        .0
+        .id;
+    let leased = s.poll("q", 10, now);
+    let lb = leased.iter().find(|t| t.id == b).unwrap();
+    s.complete(b, lb.lease_token, Outcome::Success { result: json!({"ok": 1}) }, now)
+        .unwrap();
+    store.apply(&coalesce(s.drain_changes())).await.unwrap();
+
+    let snap = store.load().await.unwrap();
+    assert_eq!(snap.tasks.len(), 4);
+    assert_eq!(snap.queues[0].1.max_running, 2);
+
+    let mut r = Scheduler::restore(QueueConfig::default(), Duration::from_secs(60), snap.queues, snap.tasks, now);
+    let done = r.get(b).unwrap();
+    assert_eq!(done.state, TaskState::Succeeded);
+    assert_eq!(done.result, Some(json!({"ok": 1})));
+    assert_eq!(r.get(a1).unwrap().state, TaskState::Running);
+    assert_eq!(r.get(a2).unwrap().state, TaskState::Queued);
+    // Idempotency survives.
+    let (again, created) = r
+        .submit(SubmitRequest { idempotency_key: Some("idem".into()), ..req(None) }, now)
+        .unwrap();
+    assert!(!created);
+    assert_eq!(again.id, c);
+    // The original lease is still valid after restore.
+    let la1 = leased.iter().find(|t| t.id == a1).unwrap();
+    r.complete(a1, la1.lease_token, Outcome::Success { result: json!(null) }, now)
+        .unwrap();
+    store.apply(&coalesce(r.drain_changes())).await.unwrap();
+    let states: Vec<(String,)> = sqlx::query_as("SELECT state FROM wo_tasks WHERE id = $1")
+        .bind(a1)
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(states[0].0, "succeeded");
+}
+
+#[tokio::test]
+async fn large_batch_and_deletes() {
+    let Some(store) = fresh_store().await else {
+        return;
+    };
+    let now = Instant::now();
+    let mut s = Scheduler::new(QueueConfig::default(), Duration::from_millis(1));
+    s.configure_queue("q", QueueConfig { max_running: 10_000, ..QueueConfig::default() })
+        .unwrap();
+    for _ in 0..5_000 {
+        s.submit(req(None), now).unwrap();
+    }
+    let t0 = Instant::now();
+    store.apply(&coalesce(s.drain_changes())).await.unwrap();
+    eprintln!("5,000 inserts in one batch: {:?}", t0.elapsed());
+
+    let leased = s.poll("q", 10_000, now);
+    for t in &leased {
+        s.complete(t.id, t.lease_token, Outcome::Success { result: json!(1) }, now)
+            .unwrap();
+    }
+    s.tick(now + Duration::from_secs(1));
+    let changes = coalesce(s.drain_changes());
+    store.apply(&changes).await.unwrap();
+    let (n,): (i64,) = sqlx::query_as("SELECT count(*) FROM wo_tasks")
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "finished tasks past retention are deleted");
+}
