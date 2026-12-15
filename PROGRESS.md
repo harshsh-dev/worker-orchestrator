@@ -23,7 +23,7 @@ On start: load rows -> Scheduler::restore (running keep leases w/ persisted expi
 queued re-admitted in seq order). Lease tokens start at unix_ms<<16 so they never repeat across restarts.
 Single orchestrator node owns the DB in this slice (sharding is Slice 4).
 - [x] wo-core: drain_changes + restore + 3 persistence tests (15 tests total)
-- [ ] wo-store crate: Store trait, Postgres adapter (sqlx, migrations, UNNEST batch upsert)
+- [x] wo-store crate: Store trait, Postgres adapter (sqlx, migrations, UNNEST batch upsert)
 - [ ] wo-server: writer task with group commit, durable replies, restore on start, store metrics
 - [ ] Integration tests vs real Postgres (DATABASE_URL; container `pg` on 5432 user/pass/db = wo)
 - [ ] Compose: postgres service; crash test (docker kill orchestrator under load)
