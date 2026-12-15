@@ -1,0 +1,204 @@
+//! Prometheus metrics. Labels stay low-cardinality: queue and state only, never task ids or keys.
+
+use prometheus::{
+    Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
+    TextEncoder,
+};
+use wo_core::{Event, QueueStats};
+
+const LATENCY_BUCKETS: &[f64] = &[
+    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0,
+];
+
+pub struct Metrics {
+    registry: Registry,
+    submitted: IntCounterVec,
+    started: IntCounterVec,
+    finished: IntCounterVec,
+    retried: IntCounterVec,
+    lease_expired: IntCounterVec,
+    polls: IntCounterVec,
+    queue_wait: HistogramVec,
+    run_time: HistogramVec,
+    total_time: HistogramVec,
+    running: IntGaugeVec,
+    max_running: IntGaugeVec,
+    ready: IntGaugeVec,
+    key_blocked: IntGaugeVec,
+    retry_wait: IntGaugeVec,
+    tasks_in_memory: IntGauge,
+}
+
+fn counter(registry: &Registry, name: &str, help: &str, labels: &[&str]) -> IntCounterVec {
+    let c = IntCounterVec::new(Opts::new(name, help), labels)
+        .unwrap_or_else(|e| panic!("invalid metric {name}: {e}"));
+    registry
+        .register(Box::new(c.clone()))
+        .unwrap_or_else(|e| panic!("cannot register {name}: {e}"));
+    c
+}
+
+fn gauge(registry: &Registry, name: &str, help: &str) -> IntGaugeVec {
+    let g = IntGaugeVec::new(Opts::new(name, help), &["queue"])
+        .unwrap_or_else(|e| panic!("invalid metric {name}: {e}"));
+    registry
+        .register(Box::new(g.clone()))
+        .unwrap_or_else(|e| panic!("cannot register {name}: {e}"));
+    g
+}
+
+fn histogram(registry: &Registry, name: &str, help: &str, labels: &[&str]) -> HistogramVec {
+    let h = HistogramVec::new(
+        HistogramOpts::new(name, help).buckets(LATENCY_BUCKETS.to_vec()),
+        labels,
+    )
+    .unwrap_or_else(|e| panic!("invalid metric {name}: {e}"));
+    registry
+        .register(Box::new(h.clone()))
+        .unwrap_or_else(|e| panic!("cannot register {name}: {e}"));
+    h
+}
+
+impl Metrics {
+    pub fn new() -> Self {
+        let r = Registry::new_custom(Some("wo".into()), None)
+            .unwrap_or_else(|e| panic!("cannot create registry: {e}"));
+        let tasks_in_memory = IntGauge::new(
+            "tasks_in_memory",
+            "Tasks held by the scheduler, including finished ones within retention",
+        )
+        .unwrap_or_else(|e| panic!("invalid metric: {e}"));
+        r.register(Box::new(tasks_in_memory.clone()))
+            .unwrap_or_else(|e| panic!("cannot register: {e}"));
+        Self {
+            submitted: counter(&r, "tasks_submitted_total", "Tasks accepted", &["queue"]),
+            started: counter(
+                &r,
+                "tasks_started_total",
+                "Executions leased to workers",
+                &["queue"],
+            ),
+            finished: counter(
+                &r,
+                "tasks_finished_total",
+                "Tasks reaching a terminal state",
+                &["queue", "state"],
+            ),
+            retried: counter(
+                &r,
+                "tasks_retried_total",
+                "Executions scheduled for retry",
+                &["queue"],
+            ),
+            lease_expired: counter(
+                &r,
+                "lease_expired_total",
+                "Leases that expired without completion",
+                &["queue"],
+            ),
+            polls: counter(
+                &r,
+                "worker_polls_total",
+                "Worker poll requests",
+                &["queue", "result"],
+            ),
+            queue_wait: histogram(
+                &r,
+                "task_queue_wait_seconds",
+                "Time from ready to started",
+                &["queue"],
+            ),
+            run_time: histogram(
+                &r,
+                "task_run_seconds",
+                "Time of the last execution attempt",
+                &["queue", "state"],
+            ),
+            total_time: histogram(
+                &r,
+                "task_total_seconds",
+                "Time from submit to terminal state",
+                &["queue", "state"],
+            ),
+            running: gauge(&r, "queue_running", "Executions running now"),
+            max_running: gauge(&r, "queue_max_running", "Concurrency limit of the queue"),
+            ready: gauge(&r, "queue_ready", "Tasks ready and waiting for a permit"),
+            key_blocked: gauge(
+                &r,
+                "queue_key_blocked",
+                "Tasks waiting behind their concurrency key",
+            ),
+            retry_wait: gauge(&r, "queue_retry_wait", "Tasks waiting for retry backoff"),
+            tasks_in_memory,
+            registry: r,
+        }
+    }
+
+    pub fn record(&self, event: &Event) {
+        match event {
+            Event::Submitted { queue } => self.submitted.with_label_values(&[queue]).inc(),
+            Event::Started { queue, queue_wait } => {
+                self.started.with_label_values(&[queue]).inc();
+                self.queue_wait
+                    .with_label_values(&[queue])
+                    .observe(queue_wait.as_secs_f64());
+            }
+            Event::Retrying { queue } => self.retried.with_label_values(&[queue]).inc(),
+            Event::Requeued { .. } => {}
+            Event::LeaseExpired { queue } => self.lease_expired.with_label_values(&[queue]).inc(),
+            Event::Finished {
+                queue,
+                state,
+                run_time,
+                total_time,
+                ..
+            } => {
+                let labels = [queue.as_str(), state.as_str()];
+                self.finished.with_label_values(&labels).inc();
+                if let Some(run) = run_time {
+                    self.run_time
+                        .with_label_values(&labels)
+                        .observe(run.as_secs_f64());
+                }
+                self.total_time
+                    .with_label_values(&labels)
+                    .observe(total_time.as_secs_f64());
+            }
+        }
+    }
+
+    pub fn record_poll(&self, queue: &str, got_tasks: bool) {
+        let result = if got_tasks { "tasks" } else { "empty" };
+        self.polls.with_label_values(&[queue, result]).inc();
+    }
+
+    pub fn set_queue_stats(&self, stats: &[QueueStats], tasks_in_memory: usize) {
+        for s in stats {
+            let q = [s.name.as_str()];
+            self.running.with_label_values(&q).set(i64::from(s.running));
+            self.max_running
+                .with_label_values(&q)
+                .set(i64::from(s.max_running));
+            self.ready.with_label_values(&q).set(to_i64(s.ready));
+            self.key_blocked
+                .with_label_values(&q)
+                .set(to_i64(s.key_blocked));
+            self.retry_wait
+                .with_label_values(&q)
+                .set(to_i64(s.retry_wait));
+        }
+        self.tasks_in_memory.set(to_i64(tasks_in_memory));
+    }
+
+    pub fn render(&self) -> String {
+        let mut buf = Vec::new();
+        if let Err(err) = TextEncoder::new().encode(&self.registry.gather(), &mut buf) {
+            tracing::error!(%err, "metrics encoding failed");
+        }
+        String::from_utf8(buf).unwrap_or_default()
+    }
+}
+
+fn to_i64(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}

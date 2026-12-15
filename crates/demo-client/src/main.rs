@@ -1,0 +1,210 @@
+//! Demo client: integrates with the orchestrator through the SDK the way an external
+//! service would. It runs both sides:
+//!
+//! - a producer that submits tasks with a wave-shaped rate (so the queue's concurrency
+//!   limit is hit at the peaks), some with concurrency keys, some synchronously;
+//! - a worker pool that executes them with simulated work and occasional failures.
+//!
+//! All settings come from environment variables; see `Config::from_env`.
+
+use std::f64::consts::TAU;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rand::RngExt;
+use serde_json::{Value, json};
+use tracing::Instrument;
+use wo_sdk::{
+    Client, Handler, HandlerError, QueueConfig, SubmitRequest, TaskContext, Worker, WorkerConfig,
+};
+
+#[derive(Debug, Clone)]
+struct Config {
+    url: String,
+    queue: String,
+    max_running: u32,
+    worker_concurrency: usize,
+    workers: usize,
+    min_rate: f64,
+    max_rate: f64,
+    wave_period: Duration,
+    work_ms_min: u64,
+    work_ms_max: u64,
+    keyed_fraction: f64,
+    keys: u32,
+    fail_fraction: f64,
+    sync_every: u64,
+}
+
+fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+impl Config {
+    fn from_env() -> Self {
+        Self {
+            url: env("ORCH_URL", "http://localhost:8080".to_owned()),
+            queue: env("QUEUE", "demo".to_owned()),
+            max_running: env("MAX_RUNNING", 500),
+            workers: env("WORKERS", 2),
+            worker_concurrency: env("WORKER_CONCURRENCY", 400),
+            min_rate: env("MIN_RATE", 50.0),
+            max_rate: env("MAX_RATE", 700.0),
+            wave_period: Duration::from_secs(env("WAVE_PERIOD_SECS", 120)),
+            work_ms_min: env("WORK_MS_MIN", 100),
+            work_ms_max: env("WORK_MS_MAX", 1_500),
+            keyed_fraction: env("KEYED_FRACTION", 0.3),
+            keys: env("KEYS", 500),
+            fail_fraction: env("FAIL_FRACTION", 0.05),
+            sync_every: env("SYNC_EVERY", 50),
+        }
+    }
+}
+
+/// Simulated work: sleeps for `work_ms`, fails if asked to.
+struct DemoHandler;
+
+impl Handler for DemoHandler {
+    async fn handle(&self, mut ctx: TaskContext) -> Result<Value, HandlerError> {
+        let work_ms = ctx.payload["work_ms"].as_u64().unwrap_or(100);
+        let fail = ctx.payload["fail"].as_str().unwrap_or("").to_owned();
+        let attempt = ctx.attempt;
+        let span = tracing::info_span!("demo.work", work_ms);
+        async {
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(work_ms)) => {}
+                () = ctx.cancelled() => return Err(HandlerError::fatal("cancelled")),
+            }
+            match fail.as_str() {
+                // Transient failures succeed on retry.
+                "transient" if attempt == 1 => {
+                    Err(HandlerError::retryable("simulated transient error"))
+                }
+                "fatal" => Err(HandlerError::fatal("simulated permanent error")),
+                _ => Ok(json!({ "worked_ms": work_ms, "attempt": attempt })),
+            }
+        }
+        .instrument(span)
+        .await
+    }
+}
+
+fn make_request(cfg: &Config, n: u64) -> SubmitRequest {
+    let mut rng = rand::rng();
+    let work_ms = rng.random_range(cfg.work_ms_min..=cfg.work_ms_max.max(cfg.work_ms_min));
+    let fail = if rng.random_bool(cfg.fail_fraction.clamp(0.0, 1.0)) {
+        if rng.random_bool(0.7) {
+            "transient"
+        } else {
+            "fatal"
+        }
+    } else {
+        ""
+    };
+    let concurrency_key = rng
+        .random_bool(cfg.keyed_fraction.clamp(0.0, 1.0))
+        .then(|| format!("key-{}", rng.random_range(0..cfg.keys.max(1))));
+    SubmitRequest {
+        queue: cfg.queue.clone(),
+        payload: json!({ "n": n, "work_ms": work_ms, "fail": fail }),
+        concurrency_key,
+        idempotency_key: Some(format!("demo-{}-{n}", std::process::id())),
+        ..SubmitRequest::default()
+    }
+}
+
+async fn produce(client: Client, cfg: Config) {
+    let start = Instant::now();
+    let tick = Duration::from_millis(100);
+    let mut interval = tokio::time::interval(tick);
+    let mut n: u64 = 0;
+    let mut carry = 0.0;
+    loop {
+        interval.tick().await;
+        let phase = start.elapsed().as_secs_f64() / cfg.wave_period.as_secs_f64();
+        let rate = cfg.min_rate + (cfg.max_rate - cfg.min_rate) * (1.0 - (phase * TAU).cos()) / 2.0;
+        carry += rate * tick.as_secs_f64();
+        while carry >= 1.0 {
+            carry -= 1.0;
+            n += 1;
+            let req = make_request(&cfg, n);
+            let client = client.clone();
+            let sync = cfg.sync_every > 0 && n.is_multiple_of(cfg.sync_every);
+            let span = tracing::info_span!("demo.request", n, sync);
+            tokio::spawn(
+                async move {
+                    if sync {
+                        let t0 = Instant::now();
+                        match client.submit_and_wait(&req, Duration::from_secs(5)).await {
+                            Ok(task) => tracing::info!(state = ?task.state, latency_ms = t0.elapsed().as_millis() as u64, "sync call answered"),
+                            Err(err) => tracing::warn!(%err, "sync submit failed"),
+                        }
+                    } else if let Err(err) = client.submit(&req).await {
+                        tracing::warn!(%err, "submit failed");
+                    }
+                }
+                .instrument(span),
+            );
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _telemetry = wo_telemetry::init("demo-client");
+    let cfg = Config::from_env();
+    tracing::info!(?cfg, "demo client starting");
+    let client = Client::new(&cfg.url)?;
+
+    // Wait for the orchestrator, then set the queue's concurrency limit.
+    let queue_config = QueueConfig {
+        max_running: cfg.max_running,
+        max_per_key: 1,
+        lease_ms: 10_000,
+        max_attempts: 3,
+        retry_backoff_ms: 500,
+    };
+    loop {
+        match client.configure_queue(&cfg.queue, &queue_config).await {
+            Ok(_) => break,
+            Err(err) => {
+                tracing::info!(%err, "waiting for orchestrator");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+
+    let handler = Arc::new(DemoHandler);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let mut workers = Vec::new();
+    for i in 0..cfg.workers {
+        let config = WorkerConfig {
+            worker_id: format!("demo-worker-{i}"),
+            concurrency: cfg.worker_concurrency,
+            ..WorkerConfig::new(cfg.queue.clone())
+        };
+        let mut stop = stop_rx.clone();
+        let worker = Worker::new(client.clone(), config);
+        let handler = Arc::clone(&handler);
+        workers.push(tokio::spawn(async move {
+            worker
+                .run(handler, async move {
+                    let _ = stop.wait_for(|s| *s).await;
+                })
+                .await;
+        }));
+    }
+    let producer = tokio::spawn(produce(client.clone(), cfg.clone()));
+
+    tokio::signal::ctrl_c().await?;
+    tracing::info!("stopping");
+    producer.abort();
+    let _ = stop_tx.send(true);
+    for w in workers {
+        let _ = w.await;
+    }
+    Ok(())
+}

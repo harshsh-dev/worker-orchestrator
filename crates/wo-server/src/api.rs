@@ -1,0 +1,285 @@
+//! HTTP/JSON API, version 1.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use tracing::{Instrument, field};
+use tracing_opentelemetry::OpenTelemetrySpanExt;
+use wo_core::{
+    Error, LeasedTask, Outcome, QueueConfig, QueueStats, SubmitRequest, TaskId, TaskView,
+};
+
+use crate::state::AppState;
+
+/// Longest a single long-poll or synchronous wait may block.
+const MAX_WAIT: Duration = Duration::from_secs(30);
+
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/v1/queues", get(list_queues))
+        .route("/v1/queues/{name}", put(configure_queue).get(get_queue))
+        .route("/v1/tasks", post(submit))
+        .route("/v1/tasks/{id}", get(get_task))
+        .route("/v1/tasks/{id}/cancel", post(cancel))
+        .route("/v1/tasks/{id}/heartbeat", post(heartbeat))
+        .route("/v1/tasks/{id}/complete", post(complete))
+        .route("/v1/workers/poll", post(poll))
+        .route_layer(middleware::from_fn(trace_requests))
+        .route("/metrics", get(metrics))
+        .route("/healthz", get(|| async { "ok" }))
+        .with_state(state)
+}
+
+/// Starts a server span per request, continuing the caller's trace from its `traceparent`.
+async fn trace_requests(req: Request, next: Next) -> Response {
+    let parent = wo_telemetry::context_from_headers(
+        req.headers()
+            .iter()
+            .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str(), v))),
+    );
+    let route = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map_or_else(|| req.uri().path().to_owned(), |p| p.as_str().to_owned());
+    let span = tracing::info_span!(
+        "http.request",
+        otel.name = format!("{} {}", req.method(), route),
+        otel.kind = "server",
+        http.request.method = %req.method(),
+        http.route = %route,
+        http.response.status_code = field::Empty,
+    );
+    if let Err(err) = span.set_parent(parent) {
+        tracing::debug!(?err, "could not set trace parent");
+    }
+    async move {
+        let response = next.run(req).await;
+        tracing::Span::current().record("http.response.status_code", response.status().as_u16());
+        response
+    }
+    .instrument(span)
+    .await
+}
+
+/// Maps domain errors to HTTP responses.
+pub struct ApiError(Error);
+
+impl From<Error> for ApiError {
+    fn from(e: Error) -> Self {
+        Self(e)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, code) = match &self.0 {
+            Error::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+            Error::LeaseLost(_) => (StatusCode::CONFLICT, "lease_lost"),
+            Error::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
+        };
+        let body = serde_json::json!({ "error": { "code": code, "message": self.0.to_string() } });
+        (status, Json(body)).into_response()
+    }
+}
+
+type ApiResult<T> = Result<T, ApiError>;
+
+async fn list_queues(State(st): State<Arc<AppState>>) -> Json<Vec<QueueStats>> {
+    Json(st.run(|inner, _| inner.sched.queue_stats()))
+}
+
+async fn get_queue(
+    State(st): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<QueueConfig>> {
+    st.run(|inner, _| inner.sched.queue_config(&name).cloned())
+        .map(Json)
+        .ok_or_else(|| ApiError(Error::Invalid(format!("queue {name} does not exist"))))
+}
+
+async fn configure_queue(
+    State(st): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Json(config): Json<QueueConfig>,
+) -> ApiResult<Json<QueueConfig>> {
+    st.run(|inner, _| inner.sched.configure_queue(&name, config.clone()))?;
+    tracing::info!(queue = %name, ?config, "queue configured");
+    Ok(Json(config))
+}
+
+#[derive(Deserialize)]
+struct SubmitBody {
+    #[serde(flatten)]
+    request: SubmitRequest,
+    /// Wait up to this long for the task to finish before answering (synchronous mode).
+    #[serde(default)]
+    wait_ms: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct SubmitResponse {
+    #[serde(flatten)]
+    task: TaskView,
+    /// False when an idempotency key matched an existing task.
+    created: bool,
+}
+
+async fn submit(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<SubmitBody>,
+) -> ApiResult<(StatusCode, Json<SubmitResponse>)> {
+    let mut request = body.request;
+    if request.trace_context.is_none() {
+        // Workers continue the trace of this request.
+        request.trace_context = wo_telemetry::current_traceparent();
+    }
+    let wait = body
+        .wait_ms
+        .map(|ms| Duration::from_millis(ms).min(MAX_WAIT));
+    let ((task, created), rx) = st.run(|inner, now| -> Result<_, Error> {
+        let (task, created) = inner.sched.submit(request, now)?;
+        let rx = match wait {
+            Some(_) if !task.state.is_terminal() => Some(inner.watch(task.id)),
+            _ => None,
+        };
+        Ok(((task, created), rx))
+    })?;
+    tracing::debug!(task_id = %task.id, queue = %task.queue, created, "task submitted");
+
+    let task = match (rx, wait) {
+        (Some(rx), Some(wait)) => match tokio::time::timeout(wait, rx).await {
+            Ok(Ok(done)) => done,
+            _ => {
+                let id = task.id;
+                st.run(|inner, _| {
+                    inner.unwatch_closed(id);
+                    inner.sched.get(id)
+                })
+                .unwrap_or(task)
+            }
+        },
+        _ => task,
+    };
+    let status = if task.state.is_terminal() || wait.is_none() {
+        if created && wait.is_none() {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        }
+    } else {
+        StatusCode::ACCEPTED
+    };
+    Ok((status, Json(SubmitResponse { task, created })))
+}
+
+async fn get_task(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<TaskId>,
+) -> ApiResult<Json<TaskView>> {
+    st.run(|inner, _| inner.sched.get(id))
+        .map(Json)
+        .ok_or(ApiError(Error::NotFound(id)))
+}
+
+async fn cancel(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<TaskId>,
+) -> ApiResult<Json<TaskView>> {
+    Ok(Json(st.run(|inner, now| inner.sched.cancel(id, now))?))
+}
+
+#[derive(Deserialize)]
+struct LeaseBody {
+    lease_token: u64,
+}
+
+#[derive(Serialize)]
+struct HeartbeatResponse {
+    cancel_requested: bool,
+}
+
+async fn heartbeat(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<TaskId>,
+    Json(body): Json<LeaseBody>,
+) -> ApiResult<Json<HeartbeatResponse>> {
+    let ack = st.run(|inner, now| inner.sched.heartbeat(id, body.lease_token, now))?;
+    Ok(Json(HeartbeatResponse {
+        cancel_requested: ack.cancel_requested,
+    }))
+}
+
+#[derive(Deserialize)]
+struct CompleteBody {
+    lease_token: u64,
+    outcome: Outcome,
+}
+
+async fn complete(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<TaskId>,
+    Json(body): Json<CompleteBody>,
+) -> ApiResult<Json<TaskView>> {
+    Ok(Json(st.run(|inner, now| {
+        inner
+            .sched
+            .complete(id, body.lease_token, body.outcome, now)
+    })?))
+}
+
+#[derive(Deserialize)]
+struct PollBody {
+    queue: String,
+    #[serde(default)]
+    worker_id: String,
+    /// Credits: how many tasks the worker can start now.
+    max_tasks: usize,
+    /// Long-poll: wait up to this long for work.
+    #[serde(default)]
+    wait_ms: u64,
+}
+
+#[derive(Serialize)]
+struct PollResponse {
+    tasks: Vec<LeasedTask>,
+}
+
+async fn poll(State(st): State<Arc<AppState>>, Json(body): Json<PollBody>) -> Json<PollResponse> {
+    let max = body.max_tasks.min(1_000);
+    let deadline = Instant::now() + Duration::from_millis(body.wait_ms).min(MAX_WAIT);
+    loop {
+        let notified = st.work_changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let tasks = if max == 0 {
+            Vec::new()
+        } else {
+            st.run(|inner, now| inner.sched.poll(&body.queue, max, now))
+        };
+        if !tasks.is_empty() || Instant::now() >= deadline {
+            st.metrics.record_poll(&body.queue, !tasks.is_empty());
+            if !tasks.is_empty() {
+                tracing::debug!(worker = %body.worker_id, count = tasks.len(), "tasks leased");
+            }
+            return Json(PollResponse { tasks });
+        }
+        tokio::select! {
+            () = &mut notified => {}
+            () = tokio::time::sleep_until(deadline.into()) => {}
+        }
+    }
+}
+
+async fn metrics(State(st): State<Arc<AppState>>) -> impl IntoResponse {
+    (
+        [("content-type", "text/plain; version=0.0.4")],
+        st.metrics.render(),
+    )
+}

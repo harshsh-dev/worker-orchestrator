@@ -1,0 +1,729 @@
+//! The scheduler state machine.
+//!
+//! Pure, synchronous and deterministic: time is passed in as `now`, so the whole
+//! lifecycle can be unit tested without a runtime. The server wraps it in a mutex
+//! and drives `tick` periodically.
+//!
+//! Guarantees:
+//! - At most `max_running` tasks of a queue hold a lease at once.
+//! - At most `max_per_key` tasks of one concurrency key are ready or running at once,
+//!   and tasks of one key start in arrival order.
+//! - Every way an execution ends (complete, lease expiry, cancel) releases its permit.
+//! - Delivery is at-least-once: a task whose lease expires is retried.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::error::Error;
+use crate::model::{
+    LeasedTask, Outcome, QueueConfig, QueueStats, SubmitRequest, TaskId, TaskState, TaskView,
+};
+
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Something that happened, for metrics and for waking waiters. Drained by the caller.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    Submitted {
+        queue: String,
+    },
+    Started {
+        queue: String,
+        queue_wait: Duration,
+    },
+    Retrying {
+        queue: String,
+    },
+    /// A task whose retry backoff elapsed is ready again.
+    Requeued {
+        queue: String,
+    },
+    LeaseExpired {
+        queue: String,
+    },
+    Finished {
+        id: TaskId,
+        queue: String,
+        state: TaskState,
+        run_time: Option<Duration>,
+        total_time: Duration,
+    },
+}
+
+#[derive(Debug)]
+struct Task {
+    id: TaskId,
+    queue: String,
+    payload: Value,
+    concurrency_key: Option<String>,
+    idempotency_key: Option<String>,
+    priority: u8,
+    state: TaskState,
+    attempt: u32,
+    max_attempts: u32,
+    seq: u64,
+    created_at: Instant,
+    created_at_ms: u64,
+    /// When the task last entered the ready set (for queue-wait measurement).
+    ready_since: Instant,
+    started_at: Option<Instant>,
+    start_deadline: Option<Instant>,
+    retry_at: Option<Instant>,
+    lease_token: Option<u64>,
+    lease_expires: Option<Instant>,
+    cancel_requested: bool,
+    /// True while the task counts against its key's `max_per_key`.
+    holds_key_slot: bool,
+    result: Option<Value>,
+    error: Option<String>,
+    trace_context: Option<String>,
+}
+
+impl Task {
+    fn view(&self) -> TaskView {
+        TaskView {
+            id: self.id,
+            queue: self.queue.clone(),
+            state: self.state,
+            attempt: self.attempt,
+            max_attempts: self.max_attempts,
+            priority: self.priority,
+            concurrency_key: self.concurrency_key.clone(),
+            result: self.result.clone(),
+            error: self.error.clone(),
+            created_at_ms: self.created_at_ms,
+        }
+    }
+
+    fn ready_key(&self) -> ReadyKey {
+        (Reverse(self.priority), self.seq, self.id)
+    }
+}
+
+/// Ordering of the ready set: highest priority first, then arrival order.
+type ReadyKey = (Reverse<u8>, u64, TaskId);
+
+#[derive(Debug)]
+struct QueueState {
+    config: QueueConfig,
+    ready: BTreeSet<ReadyKey>,
+    key_blocked: HashMap<String, VecDeque<TaskId>>,
+    key_blocked_count: usize,
+    /// Tasks per key that are ready, running or in retry wait.
+    key_active: HashMap<String, u32>,
+    running: u32,
+    retry_wait: usize,
+}
+
+impl QueueState {
+    fn new(config: QueueConfig) -> Self {
+        Self {
+            config,
+            ready: BTreeSet::new(),
+            key_blocked: HashMap::new(),
+            key_blocked_count: 0,
+            key_active: HashMap::new(),
+            running: 0,
+            retry_wait: 0,
+        }
+    }
+}
+
+/// Response to a heartbeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeartbeatAck {
+    pub cancel_requested: bool,
+}
+
+/// The scheduler.
+#[derive(Debug)]
+pub struct Scheduler {
+    tasks: HashMap<TaskId, Task>,
+    queues: HashMap<String, QueueState>,
+    idempotency: HashMap<(String, String), TaskId>,
+    /// Lazily cleaned indexes: entries are checked against the task when they come due.
+    deadlines: BTreeSet<(Instant, TaskId)>,
+    leases: BTreeSet<(Instant, u64, TaskId)>,
+    retries: BTreeSet<(Instant, TaskId)>,
+    finished: VecDeque<(Instant, TaskId)>,
+    default_config: QueueConfig,
+    retention: Duration,
+    next_seq: u64,
+    next_token: u64,
+    events: Vec<Event>,
+}
+
+impl Scheduler {
+    /// `retention`: how long finished tasks stay queryable.
+    pub fn new(default_config: QueueConfig, retention: Duration) -> Self {
+        Self {
+            tasks: HashMap::new(),
+            queues: HashMap::new(),
+            idempotency: HashMap::new(),
+            deadlines: BTreeSet::new(),
+            leases: BTreeSet::new(),
+            retries: BTreeSet::new(),
+            finished: VecDeque::new(),
+            default_config,
+            retention,
+            next_seq: 0,
+            next_token: 0,
+            events: Vec::new(),
+        }
+    }
+
+    /// Creates or updates a queue's configuration. Running tasks are not affected;
+    /// a lower `max_running` takes effect as running tasks finish.
+    pub fn configure_queue(&mut self, name: &str, config: QueueConfig) -> Result<(), Error> {
+        validate_config(&config)?;
+        validate_name(name)?;
+        self.queues
+            .entry(name.to_owned())
+            .and_modify(|q| q.config = config.clone())
+            .or_insert_with(|| QueueState::new(config));
+        Ok(())
+    }
+
+    pub fn queue_config(&self, name: &str) -> Option<&QueueConfig> {
+        self.queues.get(name).map(|q| &q.config)
+    }
+
+    /// Submits a task. Returns the task and whether it was newly created
+    /// (false when an idempotency key matched an existing task).
+    pub fn submit(&mut self, req: SubmitRequest, now: Instant) -> Result<(TaskView, bool), Error> {
+        validate_name(&req.queue)?;
+        if let Some(key) = &req.idempotency_key
+            && let Some(existing) = self.idempotency.get(&(req.queue.clone(), key.clone()))
+            && let Some(task) = self.tasks.get(existing)
+        {
+            return Ok((task.view(), false));
+        }
+        let default_config = self.default_config.clone();
+        let queue = self
+            .queues
+            .entry(req.queue.clone())
+            .or_insert_with(|| QueueState::new(default_config));
+        let max_attempts = req.max_attempts.unwrap_or(queue.config.max_attempts).max(1);
+
+        let id = Uuid::new_v4();
+        self.next_seq += 1;
+        let task = Task {
+            id,
+            queue: req.queue.clone(),
+            payload: req.payload,
+            concurrency_key: req.concurrency_key,
+            idempotency_key: req.idempotency_key,
+            priority: req.priority,
+            state: TaskState::Queued,
+            attempt: 0,
+            max_attempts,
+            seq: self.next_seq,
+            created_at: now,
+            created_at_ms: unix_ms(),
+            ready_since: now,
+            started_at: None,
+            start_deadline: req
+                .start_deadline_ms
+                .map(|ms| now + Duration::from_millis(ms)),
+            retry_at: None,
+            lease_token: None,
+            lease_expires: None,
+            cancel_requested: false,
+            holds_key_slot: false,
+            result: None,
+            error: None,
+            trace_context: req.trace_context,
+        };
+        if let Some(deadline) = task.start_deadline {
+            self.deadlines.insert((deadline, id));
+        }
+        if let Some(key) = &task.idempotency_key {
+            self.idempotency
+                .insert((task.queue.clone(), key.clone()), id);
+        }
+        self.tasks.insert(id, task);
+        self.admit(id, now);
+        self.events.push(Event::Submitted { queue: req.queue });
+        let view = self
+            .tasks
+            .get(&id)
+            .map(Task::view)
+            .ok_or(Error::NotFound(id))?;
+        Ok((view, true))
+    }
+
+    /// Puts a queued task into the ready set, or behind its concurrency key.
+    fn admit(&mut self, id: TaskId, now: Instant) {
+        let Some(task) = self.tasks.get_mut(&id) else {
+            return;
+        };
+        let Some(queue) = self.queues.get_mut(&task.queue) else {
+            return;
+        };
+        match &task.concurrency_key {
+            Some(key) => {
+                let active = queue.key_active.entry(key.clone()).or_insert(0);
+                if *active < queue.config.max_per_key {
+                    *active += 1;
+                    task.holds_key_slot = true;
+                    task.ready_since = now;
+                    queue.ready.insert(task.ready_key());
+                } else {
+                    queue
+                        .key_blocked
+                        .entry(key.clone())
+                        .or_default()
+                        .push_back(id);
+                    queue.key_blocked_count += 1;
+                }
+            }
+            None => {
+                task.ready_since = now;
+                queue.ready.insert(task.ready_key());
+            }
+        }
+    }
+
+    /// Leases up to `max_tasks` ready tasks of `queue` to a worker, within the queue's
+    /// running limit. Expired tasks found on the way are finished as `Expired`.
+    pub fn poll(&mut self, queue_name: &str, max_tasks: usize, now: Instant) -> Vec<LeasedTask> {
+        let mut out = Vec::new();
+        loop {
+            if out.len() >= max_tasks {
+                break;
+            }
+            let Some(queue) = self.queues.get_mut(queue_name) else {
+                break;
+            };
+            if queue.running >= queue.config.max_running {
+                break;
+            }
+            let Some(ready_key) = queue.ready.pop_first() else {
+                break;
+            };
+            let lease_ms = queue.config.lease_ms;
+            let id = ready_key.2;
+            let Some(task) = self.tasks.get_mut(&id) else {
+                continue;
+            };
+            if task.start_deadline.is_some_and(|d| d <= now) && task.attempt == 0 {
+                self.finish(
+                    id,
+                    TaskState::Expired,
+                    Some("start deadline passed".into()),
+                    now,
+                );
+                continue;
+            }
+            self.next_token += 1;
+            let token = self.next_token;
+            let expires = now + Duration::from_millis(lease_ms);
+            task.state = TaskState::Running;
+            task.attempt += 1;
+            task.started_at = Some(now);
+            task.lease_token = Some(token);
+            task.lease_expires = Some(expires);
+            let queue_wait = now.saturating_duration_since(task.ready_since);
+            out.push(LeasedTask {
+                id,
+                queue: task.queue.clone(),
+                attempt: task.attempt,
+                payload: task.payload.clone(),
+                lease_token: token,
+                lease_ms,
+                trace_context: task.trace_context.clone(),
+            });
+            queue.running += 1;
+            self.leases.insert((expires, token, id));
+            self.events.push(Event::Started {
+                queue: queue_name.to_owned(),
+                queue_wait,
+            });
+        }
+        out
+    }
+
+    fn running_task_mut(&mut self, id: TaskId, token: u64) -> Result<&mut Task, Error> {
+        let task = self.tasks.get_mut(&id).ok_or(Error::NotFound(id))?;
+        if task.state != TaskState::Running || task.lease_token != Some(token) {
+            return Err(Error::LeaseLost(id));
+        }
+        Ok(task)
+    }
+
+    /// Extends a lease.
+    pub fn heartbeat(
+        &mut self,
+        id: TaskId,
+        token: u64,
+        now: Instant,
+    ) -> Result<HeartbeatAck, Error> {
+        let lease_ms = {
+            let task = self.tasks.get(&id).ok_or(Error::NotFound(id))?;
+            self.queues
+                .get(&task.queue)
+                .map_or(self.default_config.lease_ms, |q| q.config.lease_ms)
+        };
+        let task = self.running_task_mut(id, token)?;
+        let expires = now + Duration::from_millis(lease_ms);
+        task.lease_expires = Some(expires);
+        let ack = HeartbeatAck {
+            cancel_requested: task.cancel_requested,
+        };
+        self.leases.insert((expires, token, id));
+        Ok(ack)
+    }
+
+    /// Records the outcome of an execution and releases its permit.
+    pub fn complete(
+        &mut self,
+        id: TaskId,
+        token: u64,
+        outcome: Outcome,
+        now: Instant,
+    ) -> Result<TaskView, Error> {
+        let task = self.running_task_mut(id, token)?;
+        task.lease_token = None;
+        task.lease_expires = None;
+        let queue_name = task.queue.clone();
+        if let Some(queue) = self.queues.get_mut(&queue_name) {
+            queue.running = queue.running.saturating_sub(1);
+        }
+        match outcome {
+            Outcome::Success { result } => {
+                if let Some(task) = self.tasks.get_mut(&id) {
+                    task.result = Some(result);
+                }
+                self.finish(id, TaskState::Succeeded, None, now);
+            }
+            Outcome::Failure { error, retryable } => {
+                let (cancel_requested, can_retry) = self
+                    .tasks
+                    .get(&id)
+                    .map(|t| (t.cancel_requested, t.attempt < t.max_attempts))
+                    .unwrap_or((false, false));
+                if cancel_requested {
+                    self.finish(id, TaskState::Cancelled, Some(error), now);
+                } else if retryable && can_retry {
+                    self.schedule_retry(id, error, now);
+                } else {
+                    self.finish(id, TaskState::Failed, Some(error), now);
+                }
+            }
+        }
+        self.tasks
+            .get(&id)
+            .map(Task::view)
+            .ok_or(Error::NotFound(id))
+    }
+
+    fn schedule_retry(&mut self, id: TaskId, error: String, now: Instant) {
+        let Some(task) = self.tasks.get_mut(&id) else {
+            return;
+        };
+        let base = self
+            .queues
+            .get(&task.queue)
+            .map_or(self.default_config.retry_backoff_ms, |q| {
+                q.config.retry_backoff_ms
+            });
+        let factor = 2u64.saturating_pow(task.attempt.saturating_sub(1));
+        let backoff = Duration::from_millis(base.saturating_mul(factor)).min(MAX_BACKOFF);
+        let at = now + backoff;
+        task.state = TaskState::RetryWait;
+        task.retry_at = Some(at);
+        task.error = Some(error);
+        self.retries.insert((at, id));
+        if let Some(queue) = self.queues.get_mut(&task.queue) {
+            queue.retry_wait += 1;
+        }
+        self.events.push(Event::Retrying {
+            queue: task.queue.clone(),
+        });
+    }
+
+    /// Cancels a task. A queued or retry-waiting task is cancelled at once; a running
+    /// task is flagged and its worker learns about it on its next heartbeat.
+    pub fn cancel(&mut self, id: TaskId, now: Instant) -> Result<TaskView, Error> {
+        let task = self.tasks.get_mut(&id).ok_or(Error::NotFound(id))?;
+        match task.state {
+            TaskState::Queued => {
+                self.remove_from_waiting(id);
+                self.finish(id, TaskState::Cancelled, None, now);
+            }
+            TaskState::RetryWait => {
+                if let Some(queue) = self.queues.get_mut(&task.queue) {
+                    queue.retry_wait = queue.retry_wait.saturating_sub(1);
+                }
+                task.retry_at = None;
+                self.finish(id, TaskState::Cancelled, None, now);
+            }
+            TaskState::Running => task.cancel_requested = true,
+            _ => {}
+        }
+        self.tasks
+            .get(&id)
+            .map(Task::view)
+            .ok_or(Error::NotFound(id))
+    }
+
+    /// Removes a queued task from the ready set or its key's blocked list.
+    fn remove_from_waiting(&mut self, id: TaskId) {
+        let Some(task) = self.tasks.get(&id) else {
+            return;
+        };
+        let Some(queue) = self.queues.get_mut(&task.queue) else {
+            return;
+        };
+        if !queue.ready.remove(&task.ready_key())
+            && let Some(key) = &task.concurrency_key
+            && let Some(blocked) = queue.key_blocked.get_mut(key)
+            && let Some(pos) = blocked.iter().position(|b| *b == id)
+        {
+            blocked.remove(pos);
+            queue.key_blocked_count -= 1;
+            if blocked.is_empty() {
+                queue.key_blocked.remove(key);
+            }
+        }
+    }
+
+    /// Moves a task to a terminal state and releases its concurrency-key slot.
+    fn finish(&mut self, id: TaskId, state: TaskState, error: Option<String>, now: Instant) {
+        let Some(task) = self.tasks.get_mut(&id) else {
+            return;
+        };
+        task.state = state;
+        if error.is_some() {
+            task.error = error;
+        }
+        let run_time = task.started_at.map(|s| now.saturating_duration_since(s));
+        let total_time = now.saturating_duration_since(task.created_at);
+        let queue_name = task.queue.clone();
+        let key = task.concurrency_key.clone();
+        let held = std::mem::replace(&mut task.holds_key_slot, false);
+        self.finished.push_back((now, id));
+        self.events.push(Event::Finished {
+            id,
+            queue: queue_name.clone(),
+            state,
+            run_time,
+            total_time,
+        });
+        if held && let Some(key) = key {
+            self.release_key_slot(&queue_name, &key, now);
+        }
+    }
+
+    /// Frees one slot of a concurrency key and promotes the next blocked task of that key.
+    fn release_key_slot(&mut self, queue_name: &str, key: &str, now: Instant) {
+        let Some(queue) = self.queues.get_mut(queue_name) else {
+            return;
+        };
+        if let Some(active) = queue.key_active.get_mut(key) {
+            *active = active.saturating_sub(1);
+        }
+        let next = queue.key_blocked.get_mut(key).and_then(VecDeque::pop_front);
+        if queue.key_blocked.get(key).is_some_and(VecDeque::is_empty) {
+            queue.key_blocked.remove(key);
+        }
+        match next {
+            Some(next_id) => {
+                queue.key_blocked_count -= 1;
+                if let Some(active) = queue.key_active.get_mut(key) {
+                    *active += 1;
+                }
+                if let Some(task) = self.tasks.get_mut(&next_id) {
+                    task.holds_key_slot = true;
+                    task.ready_since = now;
+                    queue.ready.insert(task.ready_key());
+                }
+            }
+            None => {
+                if queue.key_active.get(key) == Some(&0) {
+                    queue.key_active.remove(key);
+                }
+            }
+        }
+    }
+
+    /// Housekeeping: expires leases and start deadlines, starts due retries and
+    /// forgets finished tasks past retention. Call every few hundred milliseconds.
+    pub fn tick(&mut self, now: Instant) {
+        // Expired leases: release the permit, retry or fail.
+        while let Some(&(at, token, id)) = self.leases.first() {
+            if at > now {
+                break;
+            }
+            self.leases.pop_first();
+            let Some(task) = self.tasks.get_mut(&id) else {
+                continue;
+            };
+            if task.state != TaskState::Running
+                || task.lease_token != Some(token)
+                || task.lease_expires.is_some_and(|e| e > now)
+            {
+                continue;
+            }
+            task.lease_token = None;
+            task.lease_expires = None;
+            let queue_name = task.queue.clone();
+            let can_retry = task.attempt < task.max_attempts && !task.cancel_requested;
+            if let Some(queue) = self.queues.get_mut(&queue_name) {
+                queue.running = queue.running.saturating_sub(1);
+            }
+            self.events.push(Event::LeaseExpired { queue: queue_name });
+            if can_retry {
+                // Keeps its key slot, so per-key order is preserved.
+                if let Some(task) = self.tasks.get_mut(&id) {
+                    task.state = TaskState::Queued;
+                    task.ready_since = now;
+                    let key = task.ready_key();
+                    if let Some(queue) = self.queues.get_mut(&task.queue) {
+                        queue.ready.insert(key);
+                    }
+                }
+                self.events.push(Event::Retrying {
+                    queue: self
+                        .tasks
+                        .get(&id)
+                        .map(|t| t.queue.clone())
+                        .unwrap_or_default(),
+                });
+            } else if self.tasks.get(&id).is_some_and(|t| t.cancel_requested) {
+                self.finish(
+                    id,
+                    TaskState::Cancelled,
+                    Some("lease expired after cancel".into()),
+                    now,
+                );
+            } else {
+                self.finish(id, TaskState::Failed, Some("lease expired".into()), now);
+            }
+        }
+
+        // Due retries go back to the ready set (they still hold their key slot).
+        while let Some(&(at, id)) = self.retries.first() {
+            if at > now {
+                break;
+            }
+            self.retries.pop_first();
+            let Some(task) = self.tasks.get_mut(&id) else {
+                continue;
+            };
+            if task.state != TaskState::RetryWait || task.retry_at != Some(at) {
+                continue;
+            }
+            task.state = TaskState::Queued;
+            task.retry_at = None;
+            task.ready_since = now;
+            let key = task.ready_key();
+            if let Some(queue) = self.queues.get_mut(&task.queue) {
+                queue.retry_wait = queue.retry_wait.saturating_sub(1);
+                queue.ready.insert(key);
+            }
+            self.events.push(Event::Requeued {
+                queue: task.queue.clone(),
+            });
+        }
+
+        // Start deadlines of tasks that never started.
+        while let Some(&(at, id)) = self.deadlines.first() {
+            if at > now {
+                break;
+            }
+            self.deadlines.pop_first();
+            let expired = self
+                .tasks
+                .get(&id)
+                .is_some_and(|t| t.state == TaskState::Queued && t.attempt == 0);
+            if expired {
+                self.remove_from_waiting(id);
+                self.finish(
+                    id,
+                    TaskState::Expired,
+                    Some("start deadline passed".into()),
+                    now,
+                );
+            }
+        }
+
+        // Retention of finished tasks.
+        while let Some(&(at, id)) = self.finished.front() {
+            if now.saturating_duration_since(at) < self.retention {
+                break;
+            }
+            self.finished.pop_front();
+            if let Some(task) = self.tasks.remove(&id)
+                && let Some(key) = task.idempotency_key
+            {
+                self.idempotency.remove(&(task.queue, key));
+            }
+        }
+    }
+
+    pub fn get(&self, id: TaskId) -> Option<TaskView> {
+        self.tasks.get(&id).map(Task::view)
+    }
+
+    pub fn queue_stats(&self) -> Vec<QueueStats> {
+        let mut stats: Vec<_> = self
+            .queues
+            .iter()
+            .map(|(name, q)| QueueStats {
+                name: name.clone(),
+                max_running: q.config.max_running,
+                running: q.running,
+                ready: q.ready.len(),
+                key_blocked: q.key_blocked_count,
+                retry_wait: q.retry_wait,
+            })
+            .collect();
+        stats.sort_by(|a, b| a.name.cmp(&b.name));
+        stats
+    }
+
+    /// Number of tasks held in memory, including finished ones within retention.
+    pub fn task_count(&self) -> usize {
+        self.tasks.len()
+    }
+
+    /// Takes the events recorded since the last call.
+    pub fn drain_events(&mut self) -> Vec<Event> {
+        std::mem::take(&mut self.events)
+    }
+}
+
+fn validate_name(name: &str) -> Result<(), Error> {
+    let ok = !name.is_empty()
+        && name.len() <= 128
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Invalid(format!(
+            "queue name must be 1-128 characters of [A-Za-z0-9-_.], got {name:?}"
+        )))
+    }
+}
+
+fn validate_config(config: &QueueConfig) -> Result<(), Error> {
+    if config.max_running == 0 || config.max_per_key == 0 || config.lease_ms == 0 {
+        return Err(Error::Invalid(
+            "max_running, max_per_key and lease_ms must be greater than 0".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}

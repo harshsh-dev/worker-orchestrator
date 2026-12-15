@@ -1,0 +1,95 @@
+# Local stack: orchestrator + demo client + OpenTelemetry Collector + Jaeger + Prometheus + Grafana.
+#   docker compose -f deploy/docker-compose.yml up --build
+# Grafana http://localhost:3000 (dashboard "Worker Orchestrator"), Jaeger http://localhost:16686,
+# Prometheus http://localhost:9090, orchestrator API http://localhost:8080
+name: worker-orchestrator
+
+x-otel-env: &otel-env
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+  LOG_FORMAT: json
+  RUST_LOG: info
+
+services:
+  orchestrator:
+    image: worker-orchestrator:dev
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["wo-server"]
+    environment:
+      <<: *otel-env
+      OTEL_SERVICE_NAME: wo-orchestrator
+      BIND_ADDR: 0.0.0.0:8080
+      RETENTION_SECS: "120"
+    ports:
+      - "8080:8080"
+    depends_on:
+      - otel-collector
+    restart: unless-stopped
+
+  demo-client:
+    image: worker-orchestrator:dev
+    command: ["demo-client"]
+    environment:
+      <<: *otel-env
+      OTEL_SERVICE_NAME: demo-client
+      ORCH_URL: http://orchestrator:8080
+      QUEUE: demo
+      MAX_RUNNING: "500"
+      WORKERS: "2"
+      WORKER_CONCURRENCY: "400"
+      MIN_RATE: "50"
+      MAX_RATE: "700"
+      WAVE_PERIOD_SECS: "120"
+      WORK_MS_MIN: "100"
+      WORK_MS_MAX: "1500"
+      KEYED_FRACTION: "0.3"
+      KEYS: "500"
+      FAIL_FRACTION: "0.05"
+      SYNC_EVERY: "50"
+    depends_on:
+      - orchestrator
+    restart: unless-stopped
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:latest
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./otel/collector.yaml:/etc/otelcol/config.yaml:ro
+    ports:
+      - "4317:4317"
+      - "4318:4318"
+    depends_on:
+      - jaeger
+
+  jaeger:
+    image: jaegertracing/jaeger:latest
+    ports:
+      - "16686:16686"
+
+  prometheus:
+    image: prom/prometheus:latest
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --web.enable-remote-write-receiver
+      - --enable-feature=exemplar-storage
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+
+  grafana:
+    image: grafana/grafana:latest
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/worker-orchestrator.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+      - jaeger
