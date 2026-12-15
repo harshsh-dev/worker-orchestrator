@@ -262,3 +262,121 @@ fn invalid_queue_name_is_rejected() {
     };
     assert!(matches!(s.submit(bad, now), Err(Error::Invalid(_))));
 }
+
+mod persistence {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::{Change, TaskId, TaskRecord};
+
+    /// A fake store: applies changes the way a database would.
+    #[derive(Default)]
+    struct Fake {
+        queues: HashMap<String, QueueConfig>,
+        tasks: HashMap<TaskId, TaskRecord>,
+    }
+
+    impl Fake {
+        fn apply(&mut self, changes: Vec<Change>) {
+            for c in changes {
+                match c {
+                    Change::UpsertQueue { name, config } => {
+                        self.queues.insert(name, config);
+                    }
+                    Change::UpsertTask(r) => {
+                        self.tasks.insert(r.id, *r);
+                    }
+                    Change::DeleteTask(id) => {
+                        self.tasks.remove(&id);
+                    }
+                }
+            }
+        }
+
+        fn restore(&self, now: Instant) -> Scheduler {
+            self.restore_with(now, Duration::from_secs(60))
+        }
+
+        fn restore_with(&self, now: Instant, retention: Duration) -> Scheduler {
+            Scheduler::restore(
+                QueueConfig::default(),
+                retention,
+                self.queues.clone().into_iter().collect(),
+                self.tasks.values().cloned().collect(),
+                now,
+            )
+        }
+    }
+
+    #[test]
+    fn restart_preserves_states_limits_and_key_order() {
+        let (mut s, now) = sched(2);
+        let a1 = s.submit(keyed("a"), now).unwrap().0.id;
+        let a2 = s.submit(keyed("a"), now).unwrap().0.id;
+        let b1 = s.submit(req(), now).unwrap().0.id;
+        let c1 = s.submit(req(), now).unwrap().0.id;
+        let leased = s.poll("q", 10, now); // a1 and b1 run; a2 blocked; c1 ready
+        assert_eq!(leased.len(), 2);
+        let b1_lease = leased.iter().find(|t| t.id == b1).unwrap();
+        s.complete(b1, b1_lease.lease_token, ok(), now).unwrap();
+
+        let mut db = Fake::default();
+        db.apply(s.drain_changes());
+        assert!(s.drain_changes().is_empty(), "changes are drained once");
+
+        // "Crash" and restore.
+        let mut r = db.restore(now);
+        assert_eq!(r.get(b1).unwrap().state, TaskState::Succeeded);
+        assert_eq!(r.get(a1).unwrap().state, TaskState::Running);
+        let stats = &r.queue_stats()[0];
+        assert_eq!((stats.max_running, stats.running, stats.ready, stats.key_blocked), (2, 1, 1, 1));
+
+        // The surviving worker can still complete a1 with its original lease.
+        let a1_lease = leased.iter().find(|t| t.id == a1).unwrap();
+        r.complete(a1, a1_lease.lease_token, ok(), now).unwrap();
+        let next: Vec<_> = r.poll("q", 10, now).into_iter().map(|t| t.id).collect();
+        assert_eq!(next, vec![a2, c1], "a2 unblocked after a1, in order");
+        assert!(next.iter().all(|id| *id != b1), "finished work is not re-run");
+    }
+
+    #[test]
+    fn lease_of_dead_worker_expires_after_restart() {
+        let (mut s, now) = sched(1);
+        let id = s.submit(req(), now).unwrap().0.id;
+        let t = s.poll("q", 1, now).pop().unwrap();
+        let mut db = Fake::default();
+        db.apply(s.drain_changes());
+
+        let mut r = db.restore(now);
+        let later = now + Duration::from_millis(1_500);
+        r.tick(later);
+        let again = r.poll("q", 1, later).pop().unwrap();
+        assert_eq!((again.id, again.attempt), (id, 2));
+        assert!(again.lease_token > t.lease_token, "tokens never repeat");
+    }
+
+    #[test]
+    fn idempotency_survives_restart_and_retention_deletes() {
+        let mut s = Scheduler::new(QueueConfig::default(), Duration::from_secs(1));
+        let now = Instant::now();
+        let r = SubmitRequest {
+            idempotency_key: Some("k".into()),
+            ..req()
+        };
+        let id = s.submit(r.clone(), now).unwrap().0.id;
+        let mut db = Fake::default();
+        db.apply(s.drain_changes());
+
+        let mut restored = db.restore_with(now, Duration::from_secs(1));
+        let (again, created) = restored.submit(r, now).unwrap();
+        assert!(!created);
+        assert_eq!(again.id, id);
+
+        let t = restored.poll("q", 1, now).pop().unwrap();
+        restored.complete(id, t.lease_token, ok(), now).unwrap();
+        db.apply(restored.drain_changes());
+        restored.tick(now + Duration::from_secs(2));
+        db.apply(restored.drain_changes());
+        assert!(db.tasks.is_empty(), "retention deletes the row");
+    }
+}

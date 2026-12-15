@@ -12,7 +12,7 @@
 //! - Delivery is at-least-once: a task whose lease expires is retried.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -20,7 +20,8 @@ use uuid::Uuid;
 
 use crate::error::Error;
 use crate::model::{
-    LeasedTask, Outcome, QueueConfig, QueueStats, SubmitRequest, TaskId, TaskState, TaskView,
+    Change, LeasedTask, Outcome, QueueConfig, QueueStats, SubmitRequest, TaskId, TaskRecord,
+    TaskState, TaskView,
 };
 
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
@@ -81,6 +82,7 @@ struct Task {
     result: Option<Value>,
     error: Option<String>,
     trace_context: Option<String>,
+    finished_at: Option<Instant>,
 }
 
 impl Task {
@@ -96,6 +98,60 @@ impl Task {
             result: self.result.clone(),
             error: self.error.clone(),
             created_at_ms: self.created_at_ms,
+        }
+    }
+
+    fn record(&self, clock: Clock) -> TaskRecord {
+        TaskRecord {
+            id: self.id,
+            queue: self.queue.clone(),
+            state: self.state,
+            payload: self.payload.clone(),
+            concurrency_key: self.concurrency_key.clone(),
+            idempotency_key: self.idempotency_key.clone(),
+            priority: self.priority,
+            attempt: self.attempt,
+            max_attempts: self.max_attempts,
+            seq: self.seq,
+            created_at_ms: self.created_at_ms,
+            start_deadline_ms: self.start_deadline.map(|t| clock.to_ms(t)),
+            retry_at_ms: self.retry_at.map(|t| clock.to_ms(t)),
+            lease_token: self.lease_token,
+            lease_expires_ms: self.lease_expires.map(|t| clock.to_ms(t)),
+            cancel_requested: self.cancel_requested,
+            result: self.result.clone(),
+            error: self.error.clone(),
+            trace_context: self.trace_context.clone(),
+            finished_at_ms: self.finished_at.map(|t| clock.to_ms(t)),
+        }
+    }
+
+    fn from_record(r: TaskRecord, clock: Clock, now: Instant) -> Self {
+        Self {
+            id: r.id,
+            queue: r.queue,
+            payload: r.payload,
+            concurrency_key: r.concurrency_key,
+            idempotency_key: r.idempotency_key,
+            priority: r.priority,
+            state: r.state,
+            attempt: r.attempt,
+            max_attempts: r.max_attempts,
+            seq: r.seq,
+            created_at: clock.from_ms(r.created_at_ms),
+            created_at_ms: r.created_at_ms,
+            ready_since: now,
+            started_at: None,
+            start_deadline: r.start_deadline_ms.map(|ms| clock.from_ms(ms)),
+            retry_at: r.retry_at_ms.map(|ms| clock.from_ms(ms)),
+            lease_token: r.lease_token,
+            lease_expires: r.lease_expires_ms.map(|ms| clock.from_ms(ms)),
+            cancel_requested: r.cancel_requested,
+            holds_key_slot: false,
+            result: r.result,
+            error: r.error,
+            trace_context: r.trace_context,
+            finished_at: r.finished_at_ms.map(|ms| clock.from_ms(ms)),
         }
     }
 
@@ -155,6 +211,56 @@ pub struct Scheduler {
     next_seq: u64,
     next_token: u64,
     events: Vec<Event>,
+    /// Maps `Instant` to wall-clock time for persistence.
+    clock: Clock,
+    /// Tasks and queues changed since the last `drain_changes`.
+    dirty: HashSet<TaskId>,
+    deleted: Vec<TaskId>,
+    dirty_queues: HashSet<String>,
+}
+
+/// Converts between monotonic `Instant`s and Unix milliseconds.
+#[derive(Debug, Clone, Copy)]
+struct Clock {
+    base: Instant,
+    base_ms: u64,
+}
+
+impl Clock {
+    fn new(now: Instant) -> Self {
+        Self {
+            base: now,
+            base_ms: unix_ms(),
+        }
+    }
+
+    fn to_ms(self, t: Instant) -> u64 {
+        match t.checked_duration_since(self.base) {
+            Some(d) => self.base_ms.saturating_add(duration_ms(d)),
+            None => self
+                .base_ms
+                .saturating_sub(duration_ms(self.base.saturating_duration_since(t))),
+        }
+    }
+
+    fn from_ms(self, ms: u64) -> Instant {
+        if ms >= self.base_ms {
+            self.base + Duration::from_millis(ms - self.base_ms)
+        } else {
+            self.base
+                .checked_sub(Duration::from_millis(self.base_ms - ms))
+                .unwrap_or(self.base)
+        }
+    }
+}
+
+fn duration_ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Lease tokens must never repeat across restarts, so they start from the wall clock.
+fn initial_token() -> u64 {
+    unix_ms() << 16
 }
 
 impl Scheduler {
@@ -171,8 +277,12 @@ impl Scheduler {
             default_config,
             retention,
             next_seq: 0,
-            next_token: 0,
+            next_token: initial_token(),
             events: Vec::new(),
+            clock: Clock::new(Instant::now()),
+            dirty: HashSet::new(),
+            deleted: Vec::new(),
+            dirty_queues: HashSet::new(),
         }
     }
 
@@ -185,6 +295,7 @@ impl Scheduler {
             .entry(name.to_owned())
             .and_modify(|q| q.config = config.clone())
             .or_insert_with(|| QueueState::new(config));
+        self.dirty_queues.insert(name.to_owned());
         Ok(())
     }
 
@@ -201,6 +312,9 @@ impl Scheduler {
             && let Some(task) = self.tasks.get(existing)
         {
             return Ok((task.view(), false));
+        }
+        if !self.queues.contains_key(&req.queue) {
+            self.dirty_queues.insert(req.queue.clone());
         }
         let default_config = self.default_config.clone();
         let queue = self
@@ -237,6 +351,7 @@ impl Scheduler {
             result: None,
             error: None,
             trace_context: req.trace_context,
+            finished_at: None,
         };
         if let Some(deadline) = task.start_deadline {
             self.deadlines.insert((deadline, id));
@@ -246,6 +361,7 @@ impl Scheduler {
                 .insert((task.queue.clone(), key.clone()), id);
         }
         self.tasks.insert(id, task);
+        self.dirty.insert(id);
         self.admit(id, now);
         self.events.push(Event::Submitted { queue: req.queue });
         let view = self
@@ -339,6 +455,7 @@ impl Scheduler {
             });
             queue.running += 1;
             self.leases.insert((expires, token, id));
+            self.dirty.insert(id);
             self.events.push(Event::Started {
                 queue: queue_name.to_owned(),
                 queue_wait,
@@ -375,6 +492,7 @@ impl Scheduler {
             cancel_requested: task.cancel_requested,
         };
         self.leases.insert((expires, token, id));
+        self.dirty.insert(id);
         Ok(ack)
     }
 
@@ -390,6 +508,7 @@ impl Scheduler {
         task.lease_token = None;
         task.lease_expires = None;
         let queue_name = task.queue.clone();
+        self.dirty.insert(id);
         if let Some(queue) = self.queues.get_mut(&queue_name) {
             queue.running = queue.running.saturating_sub(1);
         }
@@ -438,6 +557,7 @@ impl Scheduler {
         task.retry_at = Some(at);
         task.error = Some(error);
         self.retries.insert((at, id));
+        self.dirty.insert(id);
         if let Some(queue) = self.queues.get_mut(&task.queue) {
             queue.retry_wait += 1;
         }
@@ -462,7 +582,10 @@ impl Scheduler {
                 task.retry_at = None;
                 self.finish(id, TaskState::Cancelled, None, now);
             }
-            TaskState::Running => task.cancel_requested = true,
+            TaskState::Running => {
+                task.cancel_requested = true;
+                self.dirty.insert(id);
+            }
             _ => {}
         }
         self.tasks
@@ -498,6 +621,8 @@ impl Scheduler {
             return;
         };
         task.state = state;
+        task.finished_at = Some(now);
+        self.dirty.insert(id);
         if error.is_some() {
             task.error = error;
         }
@@ -579,6 +704,7 @@ impl Scheduler {
             self.events.push(Event::LeaseExpired { queue: queue_name });
             if can_retry {
                 // Keeps its key slot, so per-key order is preserved.
+                self.dirty.insert(id);
                 if let Some(task) = self.tasks.get_mut(&id) {
                     task.state = TaskState::Queued;
                     task.ready_since = now;
@@ -621,6 +747,7 @@ impl Scheduler {
             task.state = TaskState::Queued;
             task.retry_at = None;
             task.ready_since = now;
+            self.dirty.insert(id);
             let key = task.ready_key();
             if let Some(queue) = self.queues.get_mut(&task.queue) {
                 queue.retry_wait = queue.retry_wait.saturating_sub(1);
@@ -658,12 +785,115 @@ impl Scheduler {
                 break;
             }
             self.finished.pop_front();
-            if let Some(task) = self.tasks.remove(&id)
-                && let Some(key) = task.idempotency_key
-            {
-                self.idempotency.remove(&(task.queue, key));
+            if let Some(task) = self.tasks.remove(&id) {
+                self.dirty.remove(&id);
+                self.deleted.push(id);
+                if let Some(key) = task.idempotency_key {
+                    self.idempotency.remove(&(task.queue, key));
+                }
             }
         }
+    }
+
+    /// Takes the durable changes made since the last call, in apply order:
+    /// queue configs, then deletions, then task snapshots.
+    pub fn drain_changes(&mut self) -> Vec<Change> {
+        let mut out = Vec::with_capacity(
+            self.dirty_queues.len() + self.deleted.len() + self.dirty.len(),
+        );
+        for name in std::mem::take(&mut self.dirty_queues) {
+            if let Some(q) = self.queues.get(&name) {
+                out.push(Change::UpsertQueue {
+                    name,
+                    config: q.config.clone(),
+                });
+            }
+        }
+        out.extend(std::mem::take(&mut self.deleted).into_iter().map(Change::DeleteTask));
+        let clock = self.clock;
+        for id in std::mem::take(&mut self.dirty) {
+            if let Some(task) = self.tasks.get(&id) {
+                out.push(Change::UpsertTask(Box::new(task.record(clock))));
+            }
+        }
+        out
+    }
+
+    /// Rebuilds a scheduler from persisted state.
+    ///
+    /// Running tasks keep their leases (with their persisted expiry), so workers that
+    /// survived the restart can still complete them; leases of dead workers expire
+    /// and the tasks are retried. Tasks keep their per-key order.
+    pub fn restore(
+        default_config: QueueConfig,
+        retention: Duration,
+        queues: Vec<(String, QueueConfig)>,
+        mut records: Vec<TaskRecord>,
+        now: Instant,
+    ) -> Self {
+        let mut s = Self::new(default_config, retention);
+        s.clock = Clock::new(now);
+        let clock = s.clock;
+        for (name, config) in queues {
+            s.queues.insert(name, QueueState::new(config));
+        }
+        records.sort_by_key(|r| r.seq);
+        s.next_seq = records.last().map_or(0, |r| r.seq);
+        let max_token = records.iter().filter_map(|r| r.lease_token).max().unwrap_or(0);
+        s.next_token = s.next_token.max(max_token);
+
+        let mut queued = Vec::new();
+        for r in records {
+            let id = r.id;
+            if !s.queues.contains_key(&r.queue) {
+                s.queues
+                    .insert(r.queue.clone(), QueueState::new(s.default_config.clone()));
+            }
+            let mut task = Task::from_record(r, clock, now);
+            if let Some(key) = &task.idempotency_key {
+                s.idempotency.insert((task.queue.clone(), key.clone()), id);
+            }
+            match task.state {
+                TaskState::Running => {
+                    let expires = task.lease_expires.unwrap_or(now);
+                    let token = task.lease_token.unwrap_or(0);
+                    s.leases.insert((expires, token, id));
+                    if let Some(q) = s.queues.get_mut(&task.queue) {
+                        q.running += 1;
+                        if let Some(key) = &task.concurrency_key {
+                            *q.key_active.entry(key.clone()).or_insert(0) += 1;
+                            task.holds_key_slot = true;
+                        }
+                    }
+                }
+                TaskState::RetryWait => {
+                    s.retries.insert((task.retry_at.unwrap_or(now), id));
+                    if let Some(q) = s.queues.get_mut(&task.queue) {
+                        q.retry_wait += 1;
+                        if let Some(key) = &task.concurrency_key {
+                            *q.key_active.entry(key.clone()).or_insert(0) += 1;
+                            task.holds_key_slot = true;
+                        }
+                    }
+                }
+                TaskState::Queued => {
+                    if let Some(deadline) = task.start_deadline {
+                        s.deadlines.insert((deadline, id));
+                    }
+                    queued.push(id);
+                }
+                _ => {
+                    s.finished.push_back((task.finished_at.unwrap_or(now), id));
+                }
+            }
+            s.tasks.insert(id, task);
+        }
+        // Finished tasks were inserted in submit order; retention needs finish order.
+        s.finished.make_contiguous().sort_by_key(|(at, _)| *at);
+        for id in queued {
+            s.admit(id, now);
+        }
+        s
     }
 
     pub fn get(&self, id: TaskId) -> Option<TaskView> {

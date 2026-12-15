@@ -159,3 +159,37 @@ pub struct QueueStats {
     /// Waiting for a retry backoff.
     pub retry_wait: usize,
 }
+
+/// Durable snapshot of a task: everything needed to rebuild the scheduler after a restart.
+/// Times are milliseconds since the Unix epoch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskRecord {
+    pub id: TaskId,
+    pub queue: String,
+    pub state: TaskState,
+    pub payload: Value,
+    pub concurrency_key: Option<String>,
+    pub idempotency_key: Option<String>,
+    pub priority: u8,
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub seq: u64,
+    pub created_at_ms: u64,
+    pub start_deadline_ms: Option<u64>,
+    pub retry_at_ms: Option<u64>,
+    pub lease_token: Option<u64>,
+    pub lease_expires_ms: Option<u64>,
+    pub cancel_requested: bool,
+    pub result: Option<Value>,
+    pub error: Option<String>,
+    pub trace_context: Option<String>,
+    pub finished_at_ms: Option<u64>,
+}
+
+/// A state change the scheduler asks the store to persist. Applied in order.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Change {
+    UpsertQueue { name: String, config: QueueConfig },
+    UpsertTask(Box<TaskRecord>),
+    DeleteTask(TaskId),
+}
