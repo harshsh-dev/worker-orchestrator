@@ -1,14 +1,21 @@
 //! Shared server state: the scheduler behind one mutex, plus the machinery that turns
-//! scheduler events into metrics, woken pollers and answered synchronous callers.
+//! scheduler events into metrics, woken pollers, answered synchronous callers and
+//! durable writes.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
-use tokio::sync::{Notify, oneshot};
-use wo_core::{Event, Scheduler, TaskId, TaskView};
+use tokio::sync::{Notify, mpsc, oneshot};
+use wo_core::{Change, Event, Scheduler, TaskId, TaskView};
+use wo_store::{Store, coalesce};
 
 use crate::metrics::Metrics;
+
+/// How long a durable operation waits for its write before answering 503.
+const DURABLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Most changes merged into one database transaction.
+const MAX_BATCH_CHANGES: usize = 20_000;
 
 pub struct Inner {
     pub sched: Scheduler,
@@ -35,22 +42,54 @@ impl Inner {
     }
 }
 
+/// Changes on their way to the store, with an optional acknowledgement once committed.
+struct Batch {
+    changes: Vec<Change>,
+    ack: Option<oneshot::Sender<()>>,
+}
+
+/// The write did not commit in time. The change is applied in memory and will still be
+/// written; the caller should retry with the same idempotency key.
+#[derive(Debug)]
+pub struct NotDurable;
+
 pub struct AppState {
     inner: Mutex<Inner>,
+    /// Ordered channel to the single store writer; `None` in in-memory mode.
+    persist: Option<mpsc::UnboundedSender<Batch>>,
     /// Woken whenever capacity or ready work may have changed, so long-polling workers re-check.
     pub work_changed: Notify,
-    pub metrics: Metrics,
+    pub metrics: Arc<Metrics>,
 }
 
 impl AppState {
-    pub fn new(sched: Scheduler) -> Self {
+    /// In-memory mode: nothing survives a restart.
+    pub fn in_memory(sched: Scheduler) -> Arc<Self> {
+        Arc::new(Self::build(sched, None, Arc::new(Metrics::new())))
+    }
+
+    /// Durable mode: every change is written to `store` by one background writer that
+    /// merges concurrent changes into a single transaction (group commit).
+    pub fn with_store<S: Store>(sched: Scheduler, store: S) -> Arc<Self> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let metrics = Arc::new(Metrics::new());
+        tokio::spawn(writer(store, rx, Arc::clone(&metrics)));
+        Arc::new(Self::build(sched, Some(tx), metrics))
+    }
+
+    fn build(
+        sched: Scheduler,
+        persist: Option<mpsc::UnboundedSender<Batch>>,
+        metrics: Arc<Metrics>,
+    ) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 sched,
                 waiters: HashMap::new(),
             }),
+            persist,
             work_changed: Notify::new(),
-            metrics: Metrics::new(),
+            metrics,
         }
     }
 
@@ -59,12 +98,53 @@ impl AppState {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Runs `f` against the scheduler, then records metrics, answers waiters of finished
-    /// tasks and wakes pollers. Never hold this across an `.await`.
+    /// Runs `f` against the scheduler. Its changes are persisted in order, but the call
+    /// does not wait for the write (used for leases, heartbeats and housekeeping, which
+    /// at-least-once delivery tolerates losing in a crash).
     pub fn run<R>(&self, f: impl FnOnce(&mut Inner, Instant) -> R) -> R {
+        self.run_inner(f, false).0
+    }
+
+    /// Runs `f` and waits until its changes are committed to the store.
+    pub async fn run_durable<R>(
+        &self,
+        f: impl FnOnce(&mut Inner, Instant) -> R,
+    ) -> Result<R, NotDurable> {
+        let (out, ack) = self.run_inner(f, true);
+        if let Some(ack) = ack {
+            match tokio::time::timeout(DURABLE_TIMEOUT, ack).await {
+                Ok(Ok(())) => {}
+                _ => return Err(NotDurable),
+            }
+        }
+        Ok(out)
+    }
+
+    fn run_inner<R>(
+        &self,
+        f: impl FnOnce(&mut Inner, Instant) -> R,
+        want_ack: bool,
+    ) -> (R, Option<oneshot::Receiver<()>>) {
         let now = Instant::now();
         let mut inner = self.lock();
         let out = f(&mut inner, now);
+
+        // Hand changes to the writer while still holding the lock, so batches stay in order.
+        let changes = inner.sched.drain_changes();
+        let mut ack_rx = None;
+        if let Some(persist) = &self.persist
+            && (!changes.is_empty() || want_ack)
+        {
+            let ack = want_ack.then(|| {
+                let (tx, rx) = oneshot::channel();
+                ack_rx = Some(rx);
+                tx
+            });
+            if persist.send(Batch { changes, ack }).is_err() {
+                tracing::error!("store writer stopped; changes are not being persisted");
+            }
+        }
+
         let events = inner.sched.drain_events();
         let mut wake_pollers = false;
         let mut answers = Vec::new();
@@ -92,7 +172,7 @@ impl AppState {
         if wake_pollers {
             self.work_changed.notify_waiters();
         }
-        out
+        (out, ack_rx)
     }
 
     /// Periodic housekeeping plus gauge refresh.
@@ -102,5 +182,49 @@ impl AppState {
             (inner.sched.queue_stats(), inner.sched.task_count())
         });
         self.metrics.set_queue_stats(&stats, count);
+    }
+
+    /// Waits until everything handed to the writer so far is committed.
+    pub async fn flush(&self) -> Result<(), NotDurable> {
+        self.run_durable(|_, _| ()).await
+    }
+}
+
+/// The single store writer. Takes everything queued since its last write, merges it and
+/// commits it in one transaction (group commit). Retries forever on failure so no change
+/// is skipped; callers waiting on durability get 503 meanwhile.
+async fn writer<S: Store>(store: S, mut rx: mpsc::UnboundedReceiver<Batch>, metrics: Arc<Metrics>) {
+    while let Some(first) = rx.recv().await {
+        let mut changes = first.changes;
+        let mut acks = vec![first.ack];
+        while changes.len() < MAX_BATCH_CHANGES {
+            match rx.try_recv() {
+                Ok(b) => {
+                    changes.extend(b.changes);
+                    acks.push(b.ack);
+                }
+                Err(_) => break,
+            }
+        }
+        let batch = coalesce(changes);
+        let mut backoff = Duration::from_millis(50);
+        loop {
+            let started = Instant::now();
+            match store.apply(&batch).await {
+                Ok(()) => {
+                    metrics.record_store_write(batch.len(), started.elapsed(), true);
+                    break;
+                }
+                Err(err) => {
+                    metrics.record_store_write(batch.len(), started.elapsed(), false);
+                    tracing::error!(%err, changes = batch.len(), ?backoff, "store write failed; retrying");
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(5));
+                }
+            }
+        }
+        for ack in acks.into_iter().flatten() {
+            let _ = ack.send(());
+        }
     }
 }

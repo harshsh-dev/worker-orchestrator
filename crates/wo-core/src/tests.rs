@@ -329,14 +329,25 @@ mod persistence {
         assert_eq!(r.get(b1).unwrap().state, TaskState::Succeeded);
         assert_eq!(r.get(a1).unwrap().state, TaskState::Running);
         let stats = &r.queue_stats()[0];
-        assert_eq!((stats.max_running, stats.running, stats.ready, stats.key_blocked), (2, 1, 1, 1));
+        assert_eq!(
+            (
+                stats.max_running,
+                stats.running,
+                stats.ready,
+                stats.key_blocked
+            ),
+            (2, 1, 1, 1)
+        );
 
         // The surviving worker can still complete a1 with its original lease.
         let a1_lease = leased.iter().find(|t| t.id == a1).unwrap();
         r.complete(a1, a1_lease.lease_token, ok(), now).unwrap();
         let next: Vec<_> = r.poll("q", 10, now).into_iter().map(|t| t.id).collect();
         assert_eq!(next, vec![a2, c1], "a2 unblocked after a1, in order");
-        assert!(next.iter().all(|id| *id != b1), "finished work is not re-run");
+        assert!(
+            next.iter().all(|id| *id != b1),
+            "finished work is not re-run"
+        );
     }
 
     #[test]

@@ -114,15 +114,15 @@ impl Task {
             max_attempts: self.max_attempts,
             seq: self.seq,
             created_at_ms: self.created_at_ms,
-            start_deadline_ms: self.start_deadline.map(|t| clock.to_ms(t)),
-            retry_at_ms: self.retry_at.map(|t| clock.to_ms(t)),
+            start_deadline_ms: self.start_deadline.map(|t| clock.ms_of(t)),
+            retry_at_ms: self.retry_at.map(|t| clock.ms_of(t)),
             lease_token: self.lease_token,
-            lease_expires_ms: self.lease_expires.map(|t| clock.to_ms(t)),
+            lease_expires_ms: self.lease_expires.map(|t| clock.ms_of(t)),
             cancel_requested: self.cancel_requested,
             result: self.result.clone(),
             error: self.error.clone(),
             trace_context: self.trace_context.clone(),
-            finished_at_ms: self.finished_at.map(|t| clock.to_ms(t)),
+            finished_at_ms: self.finished_at.map(|t| clock.ms_of(t)),
         }
     }
 
@@ -138,20 +138,20 @@ impl Task {
             attempt: r.attempt,
             max_attempts: r.max_attempts,
             seq: r.seq,
-            created_at: clock.from_ms(r.created_at_ms),
+            created_at: clock.instant_of(r.created_at_ms),
             created_at_ms: r.created_at_ms,
             ready_since: now,
             started_at: None,
-            start_deadline: r.start_deadline_ms.map(|ms| clock.from_ms(ms)),
-            retry_at: r.retry_at_ms.map(|ms| clock.from_ms(ms)),
+            start_deadline: r.start_deadline_ms.map(|ms| clock.instant_of(ms)),
+            retry_at: r.retry_at_ms.map(|ms| clock.instant_of(ms)),
             lease_token: r.lease_token,
-            lease_expires: r.lease_expires_ms.map(|ms| clock.from_ms(ms)),
+            lease_expires: r.lease_expires_ms.map(|ms| clock.instant_of(ms)),
             cancel_requested: r.cancel_requested,
             holds_key_slot: false,
             result: r.result,
             error: r.error,
             trace_context: r.trace_context,
-            finished_at: r.finished_at_ms.map(|ms| clock.from_ms(ms)),
+            finished_at: r.finished_at_ms.map(|ms| clock.instant_of(ms)),
         }
     }
 
@@ -234,7 +234,7 @@ impl Clock {
         }
     }
 
-    fn to_ms(self, t: Instant) -> u64 {
+    fn ms_of(self, t: Instant) -> u64 {
         match t.checked_duration_since(self.base) {
             Some(d) => self.base_ms.saturating_add(duration_ms(d)),
             None => self
@@ -243,7 +243,7 @@ impl Clock {
         }
     }
 
-    fn from_ms(self, ms: u64) -> Instant {
+    fn instant_of(self, ms: u64) -> Instant {
         if ms >= self.base_ms {
             self.base + Duration::from_millis(ms - self.base_ms)
         } else {
@@ -798,9 +798,8 @@ impl Scheduler {
     /// Takes the durable changes made since the last call, in apply order:
     /// queue configs, then deletions, then task snapshots.
     pub fn drain_changes(&mut self) -> Vec<Change> {
-        let mut out = Vec::with_capacity(
-            self.dirty_queues.len() + self.deleted.len() + self.dirty.len(),
-        );
+        let mut out =
+            Vec::with_capacity(self.dirty_queues.len() + self.deleted.len() + self.dirty.len());
         for name in std::mem::take(&mut self.dirty_queues) {
             if let Some(q) = self.queues.get(&name) {
                 out.push(Change::UpsertQueue {
@@ -809,7 +808,11 @@ impl Scheduler {
                 });
             }
         }
-        out.extend(std::mem::take(&mut self.deleted).into_iter().map(Change::DeleteTask));
+        out.extend(
+            std::mem::take(&mut self.deleted)
+                .into_iter()
+                .map(Change::DeleteTask),
+        );
         let clock = self.clock;
         for id in std::mem::take(&mut self.dirty) {
             if let Some(task) = self.tasks.get(&id) {
@@ -839,7 +842,11 @@ impl Scheduler {
         }
         records.sort_by_key(|r| r.seq);
         s.next_seq = records.last().map_or(0, |r| r.seq);
-        let max_token = records.iter().filter_map(|r| r.lease_token).max().unwrap_or(0);
+        let max_token = records
+            .iter()
+            .filter_map(|r| r.lease_token)
+            .max()
+            .unwrap_or(0);
         s.next_token = s.next_token.max(max_token);
 
         let mut queued = Vec::new();

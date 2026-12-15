@@ -14,6 +14,7 @@ tracing = "0.1.44"
 tracing-opentelemetry = "0.34.0"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 wo-core = { version = "0.1.0", path = "../wo-core" }
+wo-store = { version = "0.1.0", path = "../wo-store" }
 wo-telemetry = { version = "0.1.0", path = "../wo-telemetry" }
 
 [lints]

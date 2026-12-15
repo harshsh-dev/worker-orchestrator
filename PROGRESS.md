@@ -2,10 +2,10 @@
 
 Bookkeeping so any session can resume. Update at every checkpoint. Newest notes at the top of "Log".
 
-## Goal of the current slice (Slice 1)
-Runnable end-to-end demo: Rust orchestrator + Rust SDK + demo client that submits tasks,
-a worker pool that executes them under a concurrency limit (e.g. 500 running, rest queued),
-and a Docker Compose stack with OTel Collector, Jaeger, Prometheus and a provisioned Grafana dashboard.
+## Current state
+Slice 1 (walking skeleton) and Slice 2 (durable Postgres store) are done. Slice 2 is on branch
+`slice-2-postgres` (pushed), awaiting Harsh's review/merge. Next candidate: Slice 3 (protobuf/gRPC + Java/Python SDKs)
+or the Slice 2 follow-up of pipelined commits. Ask Harsh which.
 
 ## Where things are
 - Code (working copy): `/home/user/worker-orchestrator` (container disk, may be lost)
@@ -24,10 +24,10 @@ queued re-admitted in seq order). Lease tokens start at unix_ms<<16 so they neve
 Single orchestrator node owns the DB in this slice (sharding is Slice 4).
 - [x] wo-core: drain_changes + restore + 3 persistence tests (15 tests total)
 - [x] wo-store crate: Store trait, Postgres adapter (sqlx, migrations, UNNEST batch upsert)
-- [ ] wo-server: writer task with group commit, durable replies, restore on start, store metrics
-- [ ] Integration tests vs real Postgres (DATABASE_URL; container `pg` on 5432 user/pass/db = wo)
-- [ ] Compose: postgres service; crash test (docker kill orchestrator under load)
-- [ ] Benchmark + docs + push branch
+- [x] wo-server: writer task with group commit, durable replies (503 store_unavailable after 10 s), restore on start, store metrics
+- [x] Integration tests vs real Postgres (DATABASE_URL; `cargo test -p wo-store`)
+- [x] Compose: postgres service + dashboard row "Durable store"; crash test passed (0 of 11,171 acked lost)
+- [x] Benchmark (crates/wo-bench, docs/benchmarks.md) + README/plan docs + push branch
 
 ## Status checklist (Slice 1) — done
 - [x] Workspace skeleton (wo-core, wo-server, wo-sdk, demo-client)
@@ -47,11 +47,16 @@ Single orchestrator node owns the DB in this slice (sharding is Slice 4).
 
 ## Decisions in force
 - Rust for the core. Generic primitives only (no domain logic).
-- Slice 1 uses an in-memory store behind the scheduler; Postgres adapter is Milestone 2.
+- Scheduler in memory makes all decisions; Postgres is a write-through snapshot log (no SKIP LOCKED claiming). One node owns the DB until Slice 4.
 - Slice 1 transport is HTTP/JSON (axum); gRPC + protobuf comes with the multi-language SDKs.
 - Metrics: native Prometheus endpoint; traces: OTLP -> Collector -> Jaeger.
 
 ## Log
+- 2026-12-15: Slice 2 done. Bench (4 vCPU, all on one box): in-memory 53k submits/s, durable 12.2k/s p99 9 ms, drain 15-17k/s;
+  76 changes/commit at 3.8 ms; single writer ~90% busy = ceiling (next: pipelined commits). Restore 1.12M tasks in 8.8 s.
+  ~2 KB RAM per task. Crash test script: /tmp/crash/probe.py (not in repo; logic in docs/benchmarks.md).
+  Compose port 5432 is used by the stack's postgres; stop the `pg` test container first (or use the stack's DB).
+  Gotcha: /healthz returns plain "ok", not JSON.
 - 2026-12-15: Slice 2 started on branch slice-2-postgres. Core persistence done. Postgres test container: `docker run -d --name pg -e POSTGRES_PASSWORD=wo -e POSTGRES_USER=wo -e POSTGRES_DB=wo -p 5432:5432 postgres:17` (start dockerd first: `dockerd &`).
 - 2026-12-15: Pushed to GitHub harshsh-dev/worker-orchestrator (saved to the project's repos). Next: Slice 2 (Postgres store).
 - 2026-12-14: Dashboard rendered via grafana-image-renderer (docs/img/grafana-dashboard.png): all panels populated.

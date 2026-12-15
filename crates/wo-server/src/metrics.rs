@@ -27,6 +27,9 @@ pub struct Metrics {
     key_blocked: IntGaugeVec,
     retry_wait: IntGaugeVec,
     tasks_in_memory: IntGauge,
+    store_writes: IntCounterVec,
+    store_write_time: HistogramVec,
+    store_batch_size: HistogramVec,
 }
 
 fn counter(registry: &Registry, name: &str, help: &str, labels: &[&str]) -> IntCounterVec {
@@ -130,6 +133,34 @@ impl Metrics {
             ),
             retry_wait: gauge(&r, "queue_retry_wait", "Tasks waiting for retry backoff"),
             tasks_in_memory,
+            store_writes: counter(
+                &r,
+                "store_writes_total",
+                "Store transactions by result",
+                &["result"],
+            ),
+            store_write_time: histogram(
+                &r,
+                "store_write_seconds",
+                "Time to commit one store batch",
+                &[],
+            ),
+            store_batch_size: {
+                let h = HistogramVec::new(
+                    HistogramOpts::new(
+                        "store_batch_changes",
+                        "Changes merged into one store transaction",
+                    )
+                    .buckets(vec![
+                        1.0, 5.0, 10.0, 50.0, 100.0, 500.0, 1_000.0, 5_000.0, 20_000.0,
+                    ]),
+                    &[],
+                )
+                .unwrap_or_else(|e| panic!("invalid metric: {e}"));
+                r.register(Box::new(h.clone()))
+                    .unwrap_or_else(|e| panic!("cannot register: {e}"));
+                h
+            },
             registry: r,
         }
     }
@@ -164,6 +195,21 @@ impl Metrics {
                     .with_label_values(&labels)
                     .observe(total_time.as_secs_f64());
             }
+        }
+    }
+
+    pub fn record_store_write(&self, changes: usize, took: std::time::Duration, ok: bool) {
+        self.store_writes
+            .with_label_values(&[if ok { "ok" } else { "error" }])
+            .inc();
+        if ok {
+            self.store_write_time
+                .with_label_values(&[] as &[&str])
+                .observe(took.as_secs_f64());
+            #[allow(clippy::cast_precision_loss)]
+            self.store_batch_size
+                .with_label_values(&[] as &[&str])
+                .observe(changes as f64);
         }
     }
 

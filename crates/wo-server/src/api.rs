@@ -16,7 +16,7 @@ use wo_core::{
     Error, LeasedTask, Outcome, QueueConfig, QueueStats, SubmitRequest, TaskId, TaskView,
 };
 
-use crate::state::AppState;
+use crate::state::{AppState, NotDurable};
 
 /// Longest a single long-poll or synchronous wait may block.
 const MAX_WAIT: Duration = Duration::from_secs(30);
@@ -68,23 +68,45 @@ async fn trace_requests(req: Request, next: Next) -> Response {
     .await
 }
 
-/// Maps domain errors to HTTP responses.
-pub struct ApiError(Error);
+/// Maps domain and infrastructure errors to HTTP responses.
+pub enum ApiError {
+    Domain(Error),
+    /// Applied in memory but not yet committed to the store; safe to retry with the
+    /// same idempotency key.
+    NotDurable,
+}
 
 impl From<Error> for ApiError {
     fn from(e: Error) -> Self {
-        Self(e)
+        Self::Domain(e)
+    }
+}
+
+impl From<NotDurable> for ApiError {
+    fn from(_: NotDurable) -> Self {
+        Self::NotDurable
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, code) = match &self.0 {
-            Error::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
-            Error::LeaseLost(_) => (StatusCode::CONFLICT, "lease_lost"),
-            Error::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
+        let (status, code, message) = match &self {
+            Self::Domain(e) => {
+                let (status, code) = match e {
+                    Error::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+                    Error::LeaseLost(_) => (StatusCode::CONFLICT, "lease_lost"),
+                    Error::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
+                };
+                (status, code, e.to_string())
+            }
+            Self::NotDurable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "store_unavailable",
+                "the change was not confirmed by the store in time; retry with the same idempotency key"
+                    .to_owned(),
+            ),
         };
-        let body = serde_json::json!({ "error": { "code": code, "message": self.0.to_string() } });
+        let body = serde_json::json!({ "error": { "code": code, "message": message } });
         (status, Json(body)).into_response()
     }
 }
@@ -101,7 +123,7 @@ async fn get_queue(
 ) -> ApiResult<Json<QueueConfig>> {
     st.run(|inner, _| inner.sched.queue_config(&name).cloned())
         .map(Json)
-        .ok_or_else(|| ApiError(Error::Invalid(format!("queue {name} does not exist"))))
+        .ok_or_else(|| ApiError::Domain(Error::Invalid(format!("queue {name} does not exist"))))
 }
 
 async fn configure_queue(
@@ -109,7 +131,8 @@ async fn configure_queue(
     Path(name): Path<String>,
     Json(config): Json<QueueConfig>,
 ) -> ApiResult<Json<QueueConfig>> {
-    st.run(|inner, _| inner.sched.configure_queue(&name, config.clone()))?;
+    st.run_durable(|inner, _| inner.sched.configure_queue(&name, config.clone()))
+        .await??;
     tracing::info!(queue = %name, ?config, "queue configured");
     Ok(Json(config))
 }
@@ -143,14 +166,16 @@ async fn submit(
     let wait = body
         .wait_ms
         .map(|ms| Duration::from_millis(ms).min(MAX_WAIT));
-    let ((task, created), rx) = st.run(|inner, now| -> Result<_, Error> {
-        let (task, created) = inner.sched.submit(request, now)?;
-        let rx = match wait {
-            Some(_) if !task.state.is_terminal() => Some(inner.watch(task.id)),
-            _ => None,
-        };
-        Ok(((task, created), rx))
-    })?;
+    let ((task, created), rx) = st
+        .run_durable(|inner, now| -> Result<_, Error> {
+            let (task, created) = inner.sched.submit(request, now)?;
+            let rx = match wait {
+                Some(_) if !task.state.is_terminal() => Some(inner.watch(task.id)),
+                _ => None,
+            };
+            Ok(((task, created), rx))
+        })
+        .await??;
     tracing::debug!(task_id = %task.id, queue = %task.queue, created, "task submitted");
 
     let task = match (rx, wait) {
@@ -185,14 +210,17 @@ async fn get_task(
 ) -> ApiResult<Json<TaskView>> {
     st.run(|inner, _| inner.sched.get(id))
         .map(Json)
-        .ok_or(ApiError(Error::NotFound(id)))
+        .ok_or(ApiError::Domain(Error::NotFound(id)))
 }
 
 async fn cancel(
     State(st): State<Arc<AppState>>,
     Path(id): Path<TaskId>,
 ) -> ApiResult<Json<TaskView>> {
-    Ok(Json(st.run(|inner, now| inner.sched.cancel(id, now))?))
+    Ok(Json(
+        st.run_durable(|inner, now| inner.sched.cancel(id, now))
+            .await??,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -227,11 +255,14 @@ async fn complete(
     Path(id): Path<TaskId>,
     Json(body): Json<CompleteBody>,
 ) -> ApiResult<Json<TaskView>> {
-    Ok(Json(st.run(|inner, now| {
-        inner
-            .sched
-            .complete(id, body.lease_token, body.outcome, now)
-    })?))
+    Ok(Json(
+        st.run_durable(|inner, now| {
+            inner
+                .sched
+                .complete(id, body.lease_token, body.outcome, now)
+        })
+        .await??,
+    ))
 }
 
 #[derive(Deserialize)]

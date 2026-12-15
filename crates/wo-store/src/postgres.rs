@@ -70,10 +70,14 @@ fn record_from_row(row: &PgRow) -> Result<TaskRecord, StoreError> {
         max_attempts: u32::try_from(max_attempts).map_err(|e| corrupt(e.to_string()))?,
         seq: u64_of(row.try_get("seq")?),
         created_at_ms: u64_of(row.try_get("created_at_ms")?),
-        start_deadline_ms: row.try_get::<Option<i64>, _>("start_deadline_ms")?.map(u64_of),
+        start_deadline_ms: row
+            .try_get::<Option<i64>, _>("start_deadline_ms")?
+            .map(u64_of),
         retry_at_ms: row.try_get::<Option<i64>, _>("retry_at_ms")?.map(u64_of),
         lease_token: row.try_get::<Option<i64>, _>("lease_token")?.map(u64_of),
-        lease_expires_ms: row.try_get::<Option<i64>, _>("lease_expires_ms")?.map(u64_of),
+        lease_expires_ms: row
+            .try_get::<Option<i64>, _>("lease_expires_ms")?
+            .map(u64_of),
         cancel_requested: row.try_get("cancel_requested")?,
         result: row
             .try_get::<Option<Json<serde_json::Value>>, _>("result")?
@@ -118,8 +122,10 @@ impl Columns {
         self.concurrency_key.push(r.concurrency_key.clone());
         self.idempotency_key.push(r.idempotency_key.clone());
         self.priority.push(i16::from(r.priority));
-        self.attempt.push(i32::try_from(r.attempt).unwrap_or(i32::MAX));
-        self.max_attempts.push(i32::try_from(r.max_attempts).unwrap_or(i32::MAX));
+        self.attempt
+            .push(i32::try_from(r.attempt).unwrap_or(i32::MAX));
+        self.max_attempts
+            .push(i32::try_from(r.max_attempts).unwrap_or(i32::MAX));
         self.seq.push(i64_of(r.seq));
         self.created_at_ms.push(i64_of(r.created_at_ms));
         self.start_deadline_ms.push(r.start_deadline_ms.map(i64_of));
@@ -178,7 +184,10 @@ impl Store for PgStore {
         let rows = sqlx::query("SELECT * FROM wo_tasks ORDER BY seq")
             .fetch_all(&self.pool)
             .await?;
-        let tasks = rows.iter().map(record_from_row).collect::<Result<Vec<_>, _>>()?;
+        let tasks = rows
+            .iter()
+            .map(record_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Snapshot { queues, tasks })
     }
 

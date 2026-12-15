@@ -127,6 +127,21 @@ panels += [
     ], 12, y, unit="ms"),
 ]
 y += 8
+panels.append(row("Durable store (PostgreSQL)", y)); y += 1
+panels += [
+    ts("Store commits per second", [
+        ('sum by (result) (rate(wo_store_writes_total[1m]))', "{{result}}"),
+    ], 0, y, w=8, unit="reqps", desc="One commit carries many task changes (group commit). 'error' means the store is unreachable; the writer retries"),
+    ts("Store commit time", [
+        ('histogram_quantile(0.5, sum by (le) (rate(wo_store_write_seconds_bucket[1m])))', "p50"),
+        ('histogram_quantile(0.99, sum by (le) (rate(wo_store_write_seconds_bucket[1m])))', "p99"),
+    ], 8, y, w=8, unit="s", desc="Submit, complete and cancel reply only after their commit"),
+    ts("Changes per commit", [
+        ('sum(rate(wo_store_batch_changes_sum[1m])) / sum(rate(wo_store_batch_changes_count[1m]))', "average"),
+        ('histogram_quantile(0.99, sum by (le) (rate(wo_store_batch_changes_bucket[1m])))', "p99"),
+    ], 16, y, w=8, desc="Grows under load: the writer batches whatever queued up during the last commit"),
+]
+y += 8
 panels.append(ts("Tasks held in orchestrator memory", [("wo_tasks_in_memory", "tasks")], 0, y, w=24, h=6,
                  desc="Includes finished tasks within retention"))
 

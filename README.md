@@ -4,8 +4,31 @@ A generic, high-performance worker orchestration platform in Rust. External serv
 through an SDK; the orchestrator queues them, enforces concurrency limits, hands them to workers under
 leases, retries failures, and reports results. Everything emits OpenTelemetry traces and Prometheus metrics.
 
-Status: **Slice 1 (walking skeleton)**. In-memory store, HTTP/JSON API, Rust SDK. See
-[`docs/DEVELOPMENT_PLAN.md`](docs/DEVELOPMENT_PLAN.md) and [`PROGRESS.md`](PROGRESS.md).
+Status: **Slice 2 (durable store)**. PostgreSQL-backed (or in-memory), HTTP/JSON API, Rust SDK. See
+[`docs/DEVELOPMENT_PLAN.md`](docs/DEVELOPMENT_PLAN.md), [`docs/benchmarks.md`](docs/benchmarks.md) and [`PROGRESS.md`](PROGRESS.md).
+
+## Durability
+
+Set `DATABASE_URL` (PostgreSQL 14+) and the orchestrator persists every task change; without it, it runs in
+memory. Migrations run on start.
+
+- A `2xx` reply to submit, complete, cancel or queue configuration means the change is committed.
+  If the store is unreachable these calls return `503 store_unavailable` after 10 s and the write is
+  retried in the background.
+- Leases and heartbeats are written in the background. A crash can lose a just-granted lease; the task
+  is then handed out again (at-least-once, as with any lease expiry).
+- On start the orchestrator loads all tasks and rebuilds its exact state: running tasks keep their leases,
+  retries keep their backoff, queued tasks keep their order and concurrency-key position.
+- All writes go through one writer that merges whatever queued up during the previous commit into a single
+  transaction (group commit), so throughput grows with load. Measured: about 12k durable submits/s with
+  p99 under 10 ms on a 4-vCPU box ([benchmarks](docs/benchmarks.md)).
+- One orchestrator node owns the database in this slice. Sharding and failover come in Slice 4.
+
+| Env | Default | Meaning |
+| --- | --- | --- |
+| `DATABASE_URL` | unset (in memory) | PostgreSQL connection string |
+| `DATABASE_POOL_SIZE` | 8 | Connection pool size |
+| `RETENTION_SECS` | 300 | How long finished tasks are kept (memory and database) |
 
 ## Run the demo stack
 
@@ -21,6 +44,7 @@ docker compose -f deploy/docker-compose.yml up --build
 | Jaeger traces | http://localhost:16686 |
 | Prometheus | http://localhost:9090 |
 | Orchestrator API | http://localhost:8080 |
+| PostgreSQL (user/password/db `wo`) | localhost:5432 |
 
 The demo client submits tasks in a two-minute wave between 50 and 700 per second into queue `demo`
 with `max_running: 500`. At the peaks exactly 500 run and the rest wait; the dashboard shows running
@@ -76,6 +100,8 @@ Worker::new(client, WorkerConfig::new("emails")).run(Arc::new(SendEmail), shutdo
 
 ```
 crates/wo-core        scheduler state machine and domain types (no I/O)
+crates/wo-store       Store port and PostgreSQL adapter (migrations in crates/wo-store/migrations)
+crates/wo-bench       load generator for benchmarks
 crates/wo-server      HTTP API, dispatch, metrics (binary: wo-server)
 crates/wo-sdk         Rust client and worker SDK
 crates/wo-telemetry   shared logging and OpenTelemetry setup
@@ -88,6 +114,8 @@ scripts/              dashboard generator
 
 ```sh
 cargo test --workspace
+# store integration tests need a PostgreSQL:
+DATABASE_URL=postgres://wo:wo@localhost:5432/wo cargo test -p wo-store
 cargo clippy --workspace --all-targets
 python3 scripts/gen_dashboard.py   # after editing the dashboard definition
 ```

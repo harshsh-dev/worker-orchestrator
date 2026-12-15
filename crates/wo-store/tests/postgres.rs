@@ -19,7 +19,11 @@ async fn fresh_store() -> Option<PgStore> {
         .await
         .unwrap();
     let base = url.rsplit_once('/').map_or(url.as_str(), |(b, _)| b);
-    Some(PgStore::connect(&format!("{base}/{name}"), 4).await.unwrap())
+    Some(
+        PgStore::connect(&format!("{base}/{name}"), 4)
+            .await
+            .unwrap(),
+    )
 }
 
 fn req(key: Option<&str>) -> SubmitRequest {
@@ -40,27 +44,53 @@ async fn crash_and_restore_round_trip() {
     };
     let now = Instant::now();
     let mut s = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
-    s.configure_queue("q", QueueConfig { max_running: 2, lease_ms: 60_000, ..QueueConfig::default() })
-        .unwrap();
+    s.configure_queue(
+        "q",
+        QueueConfig {
+            max_running: 2,
+            lease_ms: 60_000,
+            ..QueueConfig::default()
+        },
+    )
+    .unwrap();
     let a1 = s.submit(req(Some("a")), now).unwrap().0.id;
     let a2 = s.submit(req(Some("a")), now).unwrap().0.id;
     let b = s.submit(req(None), now).unwrap().0.id;
     let c = s
-        .submit(SubmitRequest { idempotency_key: Some("idem".into()), ..req(None) }, now)
+        .submit(
+            SubmitRequest {
+                idempotency_key: Some("idem".into()),
+                ..req(None)
+            },
+            now,
+        )
         .unwrap()
         .0
         .id;
     let leased = s.poll("q", 10, now);
     let lb = leased.iter().find(|t| t.id == b).unwrap();
-    s.complete(b, lb.lease_token, Outcome::Success { result: json!({"ok": 1}) }, now)
-        .unwrap();
+    s.complete(
+        b,
+        lb.lease_token,
+        Outcome::Success {
+            result: json!({"ok": 1}),
+        },
+        now,
+    )
+    .unwrap();
     store.apply(&coalesce(s.drain_changes())).await.unwrap();
 
     let snap = store.load().await.unwrap();
     assert_eq!(snap.tasks.len(), 4);
     assert_eq!(snap.queues[0].1.max_running, 2);
 
-    let mut r = Scheduler::restore(QueueConfig::default(), Duration::from_secs(60), snap.queues, snap.tasks, now);
+    let mut r = Scheduler::restore(
+        QueueConfig::default(),
+        Duration::from_secs(60),
+        snap.queues,
+        snap.tasks,
+        now,
+    );
     let done = r.get(b).unwrap();
     assert_eq!(done.state, TaskState::Succeeded);
     assert_eq!(done.result, Some(json!({"ok": 1})));
@@ -68,14 +98,27 @@ async fn crash_and_restore_round_trip() {
     assert_eq!(r.get(a2).unwrap().state, TaskState::Queued);
     // Idempotency survives.
     let (again, created) = r
-        .submit(SubmitRequest { idempotency_key: Some("idem".into()), ..req(None) }, now)
+        .submit(
+            SubmitRequest {
+                idempotency_key: Some("idem".into()),
+                ..req(None)
+            },
+            now,
+        )
         .unwrap();
     assert!(!created);
     assert_eq!(again.id, c);
     // The original lease is still valid after restore.
     let la1 = leased.iter().find(|t| t.id == a1).unwrap();
-    r.complete(a1, la1.lease_token, Outcome::Success { result: json!(null) }, now)
-        .unwrap();
+    r.complete(
+        a1,
+        la1.lease_token,
+        Outcome::Success {
+            result: json!(null),
+        },
+        now,
+    )
+    .unwrap();
     store.apply(&coalesce(r.drain_changes())).await.unwrap();
     let states: Vec<(String,)> = sqlx::query_as("SELECT state FROM wo_tasks WHERE id = $1")
         .bind(a1)
@@ -92,8 +135,14 @@ async fn large_batch_and_deletes() {
     };
     let now = Instant::now();
     let mut s = Scheduler::new(QueueConfig::default(), Duration::from_millis(1));
-    s.configure_queue("q", QueueConfig { max_running: 10_000, ..QueueConfig::default() })
-        .unwrap();
+    s.configure_queue(
+        "q",
+        QueueConfig {
+            max_running: 10_000,
+            ..QueueConfig::default()
+        },
+    )
+    .unwrap();
     for _ in 0..5_000 {
         s.submit(req(None), now).unwrap();
     }
@@ -103,8 +152,13 @@ async fn large_batch_and_deletes() {
 
     let leased = s.poll("q", 10_000, now);
     for t in &leased {
-        s.complete(t.id, t.lease_token, Outcome::Success { result: json!(1) }, now)
-            .unwrap();
+        s.complete(
+            t.id,
+            t.lease_token,
+            Outcome::Success { result: json!(1) },
+            now,
+        )
+        .unwrap();
     }
     s.tick(now + Duration::from_secs(1));
     let changes = coalesce(s.drain_changes());
