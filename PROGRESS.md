@@ -14,7 +14,22 @@ and a Docker Compose stack with OTel Collector, Jaeger, Prometheus and a provisi
 - Architecture doc: https://claude.ai/artifact/KSaMuN5B8ste2ma11jEThP
 - Plan: `docs/DEVELOPMENT_PLAN.md`
 
-## Status checklist (Slice 1)
+## Status checklist (Slice 2: Postgres store) — branch `slice-2-postgres`
+Design: write-through. The in-memory scheduler stays the source of truth for decisions; every change
+is persisted as a full task snapshot (Change::UpsertTask / DeleteTask / UpsertQueue) through ONE ordered
+writer with group commit. Submit/complete/cancel/configure reply only after their batch commits; poll and
+heartbeat are fire-and-forget (a lost lease after a crash just means the task runs again: at-least-once).
+On start: load rows -> Scheduler::restore (running keep leases w/ persisted expiry, retry_wait keep backoff,
+queued re-admitted in seq order). Lease tokens start at unix_ms<<16 so they never repeat across restarts.
+Single orchestrator node owns the DB in this slice (sharding is Slice 4).
+- [x] wo-core: drain_changes + restore + 3 persistence tests (15 tests total)
+- [ ] wo-store crate: Store trait, Postgres adapter (sqlx, migrations, UNNEST batch upsert)
+- [ ] wo-server: writer task with group commit, durable replies, restore on start, store metrics
+- [ ] Integration tests vs real Postgres (DATABASE_URL; container `pg` on 5432 user/pass/db = wo)
+- [ ] Compose: postgres service; crash test (docker kill orchestrator under load)
+- [ ] Benchmark + docs + push branch
+
+## Status checklist (Slice 1) — done
 - [x] Workspace skeleton (wo-core, wo-server, wo-sdk, demo-client)
 - [x] wo-core: domain model + scheduler state machine (limits, keys, leases, retries, deadlines, idempotency) + unit tests
 - [x] wo-server: axum HTTP API, long-poll dispatch, reaper tick, Prometheus /metrics, OTLP tracing
@@ -37,6 +52,7 @@ and a Docker Compose stack with OTel Collector, Jaeger, Prometheus and a provisi
 - Metrics: native Prometheus endpoint; traces: OTLP -> Collector -> Jaeger.
 
 ## Log
+- 2026-12-15: Slice 2 started on branch slice-2-postgres. Core persistence done. Postgres test container: `docker run -d --name pg -e POSTGRES_PASSWORD=wo -e POSTGRES_USER=wo -e POSTGRES_DB=wo -p 5432:5432 postgres:17` (start dockerd first: `dockerd &`).
 - 2026-12-15: Pushed to GitHub harshsh-dev/worker-orchestrator (saved to the project's repos). Next: Slice 2 (Postgres store).
 - 2026-12-14: Dashboard rendered via grafana-image-renderer (docs/img/grafana-dashboard.png): all panels populated.
   Span-metrics panels needed `metrics_flush_interval: 15s` in the collector and [2m] rate windows; long-poll spans
