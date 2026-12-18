@@ -42,6 +42,22 @@ tasks; idempotency held across the restart; about 12k durable submits/s with p99
 Deferred: transactional outbox for completion callbacks/webhooks (comes with callbacks in a later slice);
 pipelined commits; paging very large backlogs out of memory (Slice 4).
 
+## Slice 2b: tasks, blocks and sub-blocks (done)
+
+Design and usage: [`BLOCKS.md`](BLOCKS.md).
+
+| Piece | Scope |
+| --- | --- |
+| `wo-core` | `plan` module: `Step` (block, sequence, parallel with join and on_failure), validation, and `Graph`, a pure state machine with decided-is-final semantics. Scheduler runs blocks as executions (inheriting the task's place in line), advances plans as blocks finish, cancels and skips, holds task-level concurrency keys across all blocks, records sub-block checkpoints fenced by the lease token. |
+| `wo-store` | Migration 0002: `wo_task_graphs` snapshot table, `parent_id`, `block`, `checkpoints` on `wo_tasks`. Same group commit. |
+| `wo-server` | `plan` on submit, `blocks` in task views, `POST /v1/tasks/{id}/checkpoint` (durable), metrics, lib target for in-process tests. |
+| `wo-sdk` | `TaskContext::sub_block` (skip if saved, idempotency key, durable checkpoint, abandon on lease loss), block name, task input, earlier results, fencing token. |
+| Demo and dashboard | Order flow with parallel blocks and sub-blocks; "Multi-block tasks and sub-blocks" row. |
+
+Acceptance (met): worker killed mid-block resumes on another worker with each side effect run once; `kill -9`
+of the orchestrator with 2,000 four-block tasks in flight finishes all of them, with 33 of 24,000 sub-block
+effects repeated (only those whose checkpoint had not committed); 37 core tests, 3 end-to-end, 1 store test.
+
 ## Slice 3: protocol and SDKs
 
 - Protobuf API v1, gRPC (tonic) with HTTP/JSON gateway from the same definitions; bidirectional worker stream with credits.
