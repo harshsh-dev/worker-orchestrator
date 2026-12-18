@@ -3,11 +3,15 @@
 
 pub mod error;
 pub mod model;
+pub mod plan;
 pub mod scheduler;
 
 pub use error::Error;
 pub use model::*;
-pub use scheduler::{Event, HeartbeatAck, Scheduler};
+pub use plan::{BlockSpec, BlockState, Join, NodeStatus, OnFailure, ParallelSpec, Step};
+pub use scheduler::{CheckpointAck, Event, HeartbeatAck, Scheduler};
 
+#[cfg(test)]
+mod graph_tests;
 #[cfg(test)]
 mod tests;
