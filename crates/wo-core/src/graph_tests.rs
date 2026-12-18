@@ -613,3 +613,41 @@ fn keyed_tasks_keep_their_order_across_a_restart() {
         ]
     );
 }
+
+#[test]
+fn started_tasks_finish_ahead_of_newer_ones() {
+    let mut s = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
+    s.configure_queue(
+        "q",
+        QueueConfig {
+            max_running: 1,
+            ..QueueConfig::default()
+        },
+    )
+    .unwrap();
+    let now = Instant::now();
+    let g = s
+        .submit(task(Step::sequence([block("a"), block("b")])), now)
+        .unwrap()
+        .0;
+    let a = s.poll("q", 1, now).pop().unwrap();
+    // A burst of new work arrives while a runs.
+    for _ in 0..3 {
+        s.submit(
+            SubmitRequest {
+                queue: "q".into(),
+                ..SubmitRequest::default()
+            },
+            now,
+        )
+        .unwrap();
+    }
+    s.complete(a.id, a.lease_token, ok(Value::Null), now)
+        .unwrap();
+    let next = s.poll("q", 1, now).pop().unwrap();
+    assert_eq!(
+        (next.parent_id, next.block.as_deref()),
+        (Some(g.id), Some("b")),
+        "b keeps its task's place in line"
+    );
+}

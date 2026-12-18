@@ -50,6 +50,8 @@ services:
       KEYS: "500"
       FAIL_FRACTION: "0.05"
       SYNC_EVERY: "50"
+      # Share of requests that are multi-block tasks (an order flow with sub-blocks).
+      FLOW_FRACTION: "0.2"
     depends_on:
       - orchestrator
     restart: unless-stopped

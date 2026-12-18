@@ -80,6 +80,8 @@ struct Task {
     attempt: u32,
     max_attempts: u32,
     seq: u64,
+    /// Creation order in this process; breaks ties between blocks sharing a `seq`.
+    ord: u64,
     created_at: Instant,
     created_at_ms: u64,
     /// When the task last entered the ready set (for queue-wait measurement).
@@ -162,6 +164,7 @@ impl Task {
             attempt: r.attempt,
             max_attempts: r.max_attempts,
             seq: r.seq,
+            ord: 0, // assigned by `restore`
             created_at: clock.instant_of(r.created_at_ms),
             created_at_ms: r.created_at_ms,
             ready_since: now,
@@ -184,12 +187,13 @@ impl Task {
     }
 
     fn ready_key(&self) -> ReadyKey {
-        (Reverse(self.priority), self.seq, self.id)
+        (Reverse(self.priority), self.seq, self.ord, self.id)
     }
 }
 
 /// Ordering of the ready set: highest priority first, then arrival order.
-type ReadyKey = (Reverse<u8>, u64, TaskId);
+/// `seq` is shared by the blocks of one multi-block task; `ord` (creation order) breaks the tie.
+type ReadyKey = (Reverse<u8>, u64, u64, TaskId);
 
 #[derive(Debug)]
 struct QueueState {
@@ -237,6 +241,7 @@ pub struct Scheduler {
     default_config: QueueConfig,
     retention: Duration,
     next_seq: u64,
+    next_ord: u64,
     next_token: u64,
     events: Vec<Event>,
     /// Maps `Instant` to wall-clock time for persistence.
@@ -468,6 +473,7 @@ impl Scheduler {
             default_config,
             retention,
             next_seq: 0,
+            next_ord: 0,
             next_token: initial_token(),
             events: Vec::new(),
             clock: Clock::new(Instant::now()),
@@ -528,6 +534,7 @@ impl Scheduler {
                 trace_context: req.trace_context,
                 parent: None,
                 block: None,
+                seq: None,
             },
             now,
         );
@@ -553,7 +560,15 @@ impl Scheduler {
         let max_attempts = new.max_attempts.unwrap_or(queue.config.max_attempts).max(1);
 
         let id = Uuid::new_v4();
-        self.next_seq += 1;
+        // Blocks of a multi-block task take the task's place in line, so work already
+        // started finishes ahead of tasks submitted after it.
+        let seq = match new.seq {
+            Some(seq) => seq,
+            None => {
+                self.next_seq += 1;
+                self.next_seq
+            }
+        };
         let queue_name = new.queue.clone();
         let task = Task {
             id,
@@ -565,7 +580,11 @@ impl Scheduler {
             state: TaskState::Queued,
             attempt: 0,
             max_attempts,
-            seq: self.next_seq,
+            seq,
+            ord: {
+                self.next_ord += 1;
+                self.next_ord
+            },
             created_at: now,
             created_at_ms: unix_ms(),
             ready_since: now,
@@ -780,6 +799,7 @@ impl Scheduler {
                 trace_context: g.trace_context.clone(),
                 parent: Some((id, b)),
                 block: Some(spec.name.clone()),
+                seq: Some(g.seq),
             };
             let run = self.create_task(new, now);
             if let Some(g) = self.graphs.get_mut(&id) {
@@ -925,7 +945,7 @@ impl Scheduler {
                 break;
             };
             let lease_ms = queue.config.lease_ms;
-            let id = ready_key.2;
+            let id = ready_key.3;
             let Some(task) = self.tasks.get_mut(&id) else {
                 continue;
             };
@@ -1516,6 +1536,8 @@ impl Scheduler {
             }
             let parent = r.parent_id;
             let mut task = Task::from_record(r, clock, now);
+            s.next_ord += 1;
+            task.ord = s.next_ord;
             if let (Some(gid), Some(block)) = (parent, &task.block)
                 && let Some(b) = s.graphs.get(&gid).and_then(|g| g.graph.block_index(block))
             {
@@ -1624,6 +1646,8 @@ struct NewTask {
     trace_context: Option<String>,
     parent: Option<(TaskId, usize)>,
     block: Option<String>,
+    /// Ordering position; `None` takes the next one.
+    seq: Option<u64>,
 }
 
 fn validate_name(name: &str) -> Result<(), Error> {

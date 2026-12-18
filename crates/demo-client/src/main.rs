@@ -4,6 +4,9 @@
 //! - a producer that submits tasks with a wave-shaped rate (so the queue's concurrency
 //!   limit is hit at the peaks), some with concurrency keys, some synchronously;
 //! - a worker pool that executes them with simulated work and occasional failures.
+//! - a share of the requests (`FLOW_FRACTION`) are multi-block tasks: an order that is
+//!   validated, then reserves stock and charges in parallel, then ships in three
+//!   checkpointed sub-blocks (pick, pack, label).
 //!
 //! All settings come from environment variables; see `Config::from_env`.
 
@@ -15,7 +18,8 @@ use rand::RngExt;
 use serde_json::{Value, json};
 use tracing::Instrument;
 use wo_sdk::{
-    Client, Handler, HandlerError, QueueConfig, SubmitRequest, TaskContext, Worker, WorkerConfig,
+    BlockSpec, Client, Handler, HandlerError, QueueConfig, Step, SubmitRequest, TaskContext,
+    Worker, WorkerConfig,
 };
 
 #[derive(Debug, Clone)]
@@ -34,6 +38,7 @@ struct Config {
     keys: u32,
     fail_fraction: f64,
     sync_every: u64,
+    flow_fraction: f64,
 }
 
 fn env<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -60,6 +65,7 @@ impl Config {
             keys: env("KEYS", 500),
             fail_fraction: env("FAIL_FRACTION", 0.05),
             sync_every: env("SYNC_EVERY", 50),
+            flow_fraction: env("FLOW_FRACTION", 0.2),
         }
     }
 }
@@ -69,6 +75,9 @@ struct DemoHandler;
 
 impl Handler for DemoHandler {
     async fn handle(&self, mut ctx: TaskContext) -> Result<Value, HandlerError> {
+        if ctx.block.as_deref() == Some("ship") {
+            return ship(ctx).await;
+        }
         let work_ms = ctx.payload["work_ms"].as_u64().unwrap_or(100);
         let fail = ctx.payload["fail"].as_str().unwrap_or("").to_owned();
         let attempt = ctx.attempt;
@@ -92,7 +101,56 @@ impl Handler for DemoHandler {
     }
 }
 
+/// The last block of an order: three sub-blocks, each checkpointed. A retried attempt
+/// skips the ones already done.
+async fn ship(mut ctx: TaskContext) -> Result<Value, HandlerError> {
+    let work_ms = ctx.payload["work_ms"].as_u64().unwrap_or(100) / 3;
+    for step in ["pick", "pack", "label"] {
+        ctx.sub_block(step, |_idempotency_key| async move {
+            tokio::time::sleep(Duration::from_millis(work_ms)).await;
+            Ok(json!({ "done": step }))
+        })
+        .await?;
+    }
+    Ok(json!({ "shipped": true, "attempt": ctx.attempt }))
+}
+
+fn block(name: &str, work_ms: u64, fail: &str) -> Step {
+    Step::Block(BlockSpec {
+        name: name.into(),
+        payload: json!({ "work_ms": work_ms, "fail": fail }),
+        ..BlockSpec::default()
+    })
+}
+
+/// An order: validate, then stock and payment in parallel, then ship.
+fn make_order(cfg: &Config, n: u64) -> SubmitRequest {
+    let mut rng = rand::rng();
+    let mut work = || rng.random_range(cfg.work_ms_min..=cfg.work_ms_max.max(cfg.work_ms_min)) / 3;
+    let (w1, w2, w3, w4) = (work(), work(), work(), work());
+    let fail = if rand::rng().random_bool(cfg.fail_fraction.clamp(0.0, 1.0)) {
+        "transient"
+    } else {
+        ""
+    };
+    let plan = Step::sequence([
+        block("validate", w1, ""),
+        Step::parallel([block("reserve-stock", w2, ""), block("charge", w3, fail)]),
+        block("ship", w4 * 3, ""),
+    ]);
+    SubmitRequest {
+        queue: cfg.queue.clone(),
+        payload: json!({ "order": n }),
+        idempotency_key: Some(format!("order-{}-{n}", std::process::id())),
+        plan: Some(plan),
+        ..SubmitRequest::default()
+    }
+}
+
 fn make_request(cfg: &Config, n: u64) -> SubmitRequest {
+    if rand::rng().random_bool(cfg.flow_fraction.clamp(0.0, 1.0)) {
+        return make_order(cfg, n);
+    }
     let mut rng = rand::rng();
     let work_ms = rng.random_range(cfg.work_ms_min..=cfg.work_ms_max.max(cfg.work_ms_min));
     let fail = if rng.random_bool(cfg.fail_fraction.clamp(0.0, 1.0)) {
