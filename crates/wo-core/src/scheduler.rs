@@ -253,6 +253,15 @@ pub struct Scheduler {
     graph_inbox: Vec<TaskId>,
     dirty_graphs: HashSet<TaskId>,
     deleted_graphs: Vec<TaskId>,
+    /// Task-level concurrency keys of multi-block tasks, by (queue, key).
+    graph_keys: HashMap<(String, String), KeyGate>,
+}
+
+/// Admission of multi-block tasks that share a concurrency key.
+#[derive(Debug, Default)]
+struct KeyGate {
+    active: u32,
+    waiting: VecDeque<TaskId>,
 }
 
 /// A multi-block task: the plan's state machine plus per-block bookkeeping.
@@ -264,6 +273,12 @@ struct GraphTask {
     plan: Step,
     graph: Graph,
     idempotency_key: Option<String>,
+    /// Tasks sharing a key run one at a time per the queue's `max_per_key`: the key is
+    /// held from the first block to the end of the last, not per block.
+    concurrency_key: Option<String>,
+    /// True while the task counts against its key's limit.
+    holds_key: bool,
+    seq: u64,
     priority: u8,
     max_attempts: Option<u32>,
     trace_context: Option<String>,
@@ -301,7 +316,7 @@ impl GraphTask {
             attempt: 0,
             max_attempts: self.max_attempts.unwrap_or(0),
             priority: self.priority,
-            concurrency_key: None,
+            concurrency_key: self.concurrency_key.clone(),
             result: self
                 .state
                 .is_terminal()
@@ -333,6 +348,9 @@ impl GraphTask {
             payload: self.payload.clone(),
             plan: self.plan.clone(),
             idempotency_key: self.idempotency_key.clone(),
+            concurrency_key: self.concurrency_key.clone(),
+            seq: self.seq,
+            start_deadline_ms: self.start_deadline.map(|t| clock.ms_of(t)),
             priority: self.priority,
             max_attempts: self.max_attempts,
             trace_context: self.trace_context.clone(),
@@ -364,10 +382,13 @@ impl GraphTask {
             plan: r.plan,
             graph,
             idempotency_key: r.idempotency_key,
+            concurrency_key: r.concurrency_key,
+            holds_key: false,
+            seq: r.seq,
             priority: r.priority,
             max_attempts: r.max_attempts,
             trace_context: r.trace_context,
-            start_deadline: None,
+            start_deadline: r.start_deadline_ms.map(|ms| clock.instant_of(ms)),
             state: r.state,
             created_at: clock.instant_of(r.created_at_ms),
             created_at_ms: r.created_at_ms,
@@ -459,6 +480,7 @@ impl Scheduler {
             graph_inbox: Vec::new(),
             dirty_graphs: HashSet::new(),
             deleted_graphs: Vec::new(),
+            graph_keys: HashMap::new(),
         }
     }
 
@@ -590,11 +612,7 @@ impl Scheduler {
         {
             return Ok((g.view(), false));
         }
-        if req.concurrency_key.is_some() {
-            return Err(Error::Invalid(
-                "a task with a plan takes concurrency keys per block, not per task".into(),
-            ));
-        }
+
         let plan = req
             .plan
             .take()
@@ -607,6 +625,14 @@ impl Scheduler {
         }
         let n = graph.blocks().len();
         let id = Uuid::new_v4();
+        if !self.queues.contains_key(&req.queue) {
+            self.dirty_queues.insert(req.queue.clone());
+            self.queues.insert(
+                req.queue.clone(),
+                QueueState::new(self.default_config.clone()),
+            );
+        }
+        self.next_seq += 1;
         let g = GraphTask {
             id,
             queue: req.queue,
@@ -614,13 +640,16 @@ impl Scheduler {
             plan,
             graph,
             idempotency_key: req.idempotency_key,
+            concurrency_key: req.concurrency_key,
+            holds_key: false,
+            seq: self.next_seq,
             priority: req.priority,
             max_attempts: req.max_attempts,
             trace_context: req.trace_context,
             start_deadline: req
                 .start_deadline_ms
                 .map(|ms| now + Duration::from_millis(ms)),
-            state: TaskState::Running,
+            state: TaskState::Queued,
             created_at: now,
             created_at_ms: unix_ms(),
             finished_at: None,
@@ -636,11 +665,7 @@ impl Scheduler {
         }
         self.graphs.insert(id, g);
         self.dirty_graphs.insert(id);
-        self.advance_graph(id, now);
-        // The task's start deadline applies only to the blocks it starts with.
-        if let Some(g) = self.graphs.get_mut(&id) {
-            g.start_deadline = None;
-        }
+        self.admit_graph(id, now);
         self.pump(now);
         let view = self
             .graphs
@@ -650,12 +675,86 @@ impl Scheduler {
         Ok((view, true))
     }
 
+    /// Starts a multi-block task, or queues it behind its concurrency key.
+    fn admit_graph(&mut self, id: TaskId, now: Instant) {
+        let Some(g) = self.graphs.get_mut(&id) else {
+            return;
+        };
+        if let Some(key) = &g.concurrency_key {
+            let limit = self
+                .queues
+                .get(&g.queue)
+                .map_or(self.default_config.max_per_key, |q| q.config.max_per_key);
+            let gate = self
+                .graph_keys
+                .entry((g.queue.clone(), key.clone()))
+                .or_default();
+            if gate.active >= limit {
+                gate.waiting.push_back(id);
+                return;
+            }
+            gate.active += 1;
+            g.holds_key = true;
+        }
+        self.start_graph(id, now);
+    }
+
+    fn start_graph(&mut self, id: TaskId, now: Instant) {
+        let Some(g) = self.graphs.get_mut(&id) else {
+            return;
+        };
+        g.state = TaskState::Running;
+        self.dirty_graphs.insert(id);
+        self.advance_graph(id, now);
+        // The task's start deadline applies only to the blocks it starts with.
+        if let Some(g) = self.graphs.get_mut(&id) {
+            g.start_deadline = None;
+        }
+    }
+
+    /// Frees a task-level key slot and starts the next waiting task of that key.
+    fn release_graph_key(&mut self, queue: &str, key: &str, now: Instant) {
+        let gate_key = (queue.to_owned(), key.to_owned());
+        let Some(gate) = self.graph_keys.get_mut(&gate_key) else {
+            return;
+        };
+        gate.active = gate.active.saturating_sub(1);
+        // Skip tasks cancelled while they waited.
+        let next = loop {
+            match gate.waiting.pop_front() {
+                Some(next)
+                    if self
+                        .graphs
+                        .get(&next)
+                        .is_some_and(|g| g.state == TaskState::Queued) =>
+                {
+                    break Some(next);
+                }
+                Some(_) => {}
+                None => break None,
+            }
+        };
+        match next {
+            Some(next) => {
+                gate.active += 1;
+                if let Some(g) = self.graphs.get_mut(&next) {
+                    g.holds_key = true;
+                }
+                self.start_graph(next, now);
+            }
+            None if gate.active == 0 => {
+                self.graph_keys.remove(&gate_key);
+            }
+            None => {}
+        }
+    }
+
     /// Re-evaluates a task's plan and carries out what it decides.
     fn advance_graph(&mut self, id: TaskId, now: Instant) {
         let Some(g) = self.graphs.get_mut(&id) else {
             return;
         };
-        if g.state.is_terminal() {
+        if g.state != TaskState::Running {
             return;
         }
         let actions = g.graph.advance();
@@ -735,6 +834,12 @@ impl Scheduler {
             state: g.state,
             total_time: now.saturating_duration_since(g.created_at),
         });
+        if std::mem::replace(&mut g.holds_key, false)
+            && let Some(key) = g.concurrency_key.clone()
+        {
+            let queue = g.queue.clone();
+            self.release_graph_key(&queue, &key, now);
+        }
     }
 
     /// Advances the tasks whose block executions finished, until nothing changes.
@@ -1363,23 +1468,38 @@ impl Scheduler {
         for (name, config) in queues {
             s.queues.insert(name, QueueState::new(config));
         }
+        let mut graphs = graphs;
+        graphs.sort_by_key(|g| g.seq);
+        let mut queued_graphs = Vec::new();
         for r in graphs {
-            let g = GraphTask::from_record(r, clock)?;
+            let mut g = GraphTask::from_record(r, clock)?;
             if let Some(key) = &g.idempotency_key {
                 s.graph_idempotency
                     .insert((g.queue.clone(), key.clone()), g.id);
             }
-            if g.state.is_terminal() {
-                s.finished_graphs
-                    .push_back((g.finished_at.unwrap_or(now), g.id));
+            match g.state {
+                TaskState::Queued => queued_graphs.push(g.id),
+                TaskState::Running => {
+                    if let Some(key) = &g.concurrency_key {
+                        s.graph_keys
+                            .entry((g.queue.clone(), key.clone()))
+                            .or_default()
+                            .active += 1;
+                        g.holds_key = true;
+                    }
+                }
+                _ => s
+                    .finished_graphs
+                    .push_back((g.finished_at.unwrap_or(now), g.id)),
             }
+            s.next_seq = s.next_seq.max(g.seq);
             s.graphs.insert(g.id, g);
         }
         s.finished_graphs
             .make_contiguous()
             .sort_by_key(|(at, _)| *at);
         records.sort_by_key(|r| r.seq);
-        s.next_seq = records.last().map_or(0, |r| r.seq);
+        s.next_seq = s.next_seq.max(records.last().map_or(0, |r| r.seq));
         let max_token = records
             .iter()
             .filter_map(|r| r.lease_token)
@@ -1443,6 +1563,10 @@ impl Scheduler {
         s.finished.make_contiguous().sort_by_key(|(at, _)| *at);
         for id in queued {
             s.admit(id, now);
+        }
+        // Waiting multi-block tasks come last: starting one submits its first blocks.
+        for id in queued_graphs {
+            s.admit_graph(id, now);
         }
         Ok(s)
     }

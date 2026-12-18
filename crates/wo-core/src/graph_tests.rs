@@ -511,3 +511,78 @@ fn finished_tasks_are_forgotten_after_retention() {
             .any(|c| matches!(c, crate::Change::DeleteGraph(g) if *g == id))
     );
 }
+
+// ---------- task-level concurrency keys ----------
+
+fn keyed_task(key: &str) -> SubmitRequest {
+    SubmitRequest {
+        concurrency_key: Some(key.into()),
+        ..task(Step::sequence([block("a"), block("b")]))
+    }
+}
+
+fn run_all(s: &mut Scheduler, now: Instant) -> Vec<String> {
+    let mut seen = Vec::new();
+    loop {
+        let leased = s.poll("q", 100, now);
+        if leased.is_empty() {
+            return seen;
+        }
+        for t in leased {
+            seen.push(format!("{}:{}", t.parent_id.unwrap(), t.block.clone().unwrap()));
+            s.complete(t.id, t.lease_token, ok(Value::Null), now).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_task_key_is_held_from_the_first_block_to_the_last() {
+    let (mut s, now) = sched();
+    let t1 = s.submit(keyed_task("acct-1"), now).unwrap().0;
+    let t2 = s.submit(keyed_task("acct-1"), now).unwrap().0;
+    let other = s.submit(keyed_task("acct-2"), now).unwrap().0;
+    assert_eq!(t1.state, TaskState::Running);
+    assert_eq!(t2.state, TaskState::Queued, "same key waits for the whole of t1");
+    assert_eq!(other.state, TaskState::Running, "other keys run in parallel");
+
+    // a of t1 and a of `other` run; b of t1 runs before anything of t2.
+    let order = run_all(&mut s, now);
+    let pos = |id: TaskId, b: &str| order.iter().position(|x| *x == format!("{id}:{b}")).unwrap();
+    assert!(pos(t1.id, "b") < pos(t2.id, "a"), "{order:?}");
+    for id in [t1.id, t2.id, other.id] {
+        assert_eq!(s.get(id).unwrap().state, TaskState::Succeeded);
+    }
+}
+
+#[test]
+fn a_waiting_keyed_task_can_be_cancelled() {
+    let (mut s, now) = sched();
+    let t1 = s.submit(keyed_task("k"), now).unwrap().0;
+    let t2 = s.submit(keyed_task("k"), now).unwrap().0;
+    let t3 = s.submit(keyed_task("k"), now).unwrap().0;
+    assert_eq!(s.cancel(t2.id, now).unwrap().state, TaskState::Cancelled);
+    run_all(&mut s, now);
+    assert_eq!(s.get(t1.id).unwrap().state, TaskState::Succeeded);
+    assert_eq!(s.get(t3.id).unwrap().state, TaskState::Succeeded, "t3 skips the cancelled t2");
+}
+
+#[test]
+fn keyed_tasks_keep_their_order_across_a_restart() {
+    let (mut s, now) = sched();
+    let mut db = Fake::default();
+    let t1 = s.submit(keyed_task("k"), now).unwrap().0;
+    let t2 = s.submit(keyed_task("k"), now).unwrap().0;
+    let a = s.poll("q", 1, now).pop().unwrap();
+    db.apply(s.drain_changes());
+    drop(s);
+
+    let mut r = db.restore(now);
+    assert_eq!(r.get(t1.id).unwrap().state, TaskState::Running);
+    assert_eq!(r.get(t2.id).unwrap().state, TaskState::Queued);
+    r.complete(a.id, a.lease_token, ok(Value::Null), now).unwrap();
+    let order = run_all(&mut r, now);
+    assert_eq!(
+        order,
+        [format!("{}:b", t1.id), format!("{}:a", t2.id), format!("{}:b", t2.id)]
+    );
+}

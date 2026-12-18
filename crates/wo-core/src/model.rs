@@ -83,6 +83,7 @@ pub struct SubmitRequest {
     #[serde(default)]
     pub payload: Value,
     /// Tasks sharing a key are limited by the queue's `max_per_key` and keep arrival order.
+    /// For a task with a plan, the key is held from its first block to the end of its last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrency_key: Option<String>,
     /// Resubmitting with the same key (per queue) returns the original task instead of a new one.
@@ -262,6 +263,14 @@ pub struct GraphRecord {
     pub payload: Value,
     pub plan: Step,
     pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub concurrency_key: Option<String>,
+    /// Submit order, shared with tasks; orders tasks waiting on a key.
+    #[serde(default)]
+    pub seq: u64,
+    /// Only set while the task waits to start.
+    #[serde(default)]
+    pub start_deadline_ms: Option<u64>,
     pub priority: u8,
     pub max_attempts: Option<u32>,
     pub trace_context: Option<String>,
