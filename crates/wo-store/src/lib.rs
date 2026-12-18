@@ -8,7 +8,7 @@ mod postgres;
 
 use std::future::Future;
 
-use wo_core::{Change, QueueConfig, TaskRecord};
+use wo_core::{Change, GraphRecord, QueueConfig, TaskRecord};
 
 pub use postgres::PgStore;
 
@@ -17,6 +17,7 @@ pub use postgres::PgStore;
 pub struct Snapshot {
     pub queues: Vec<(String, QueueConfig)>,
     pub tasks: Vec<TaskRecord>,
+    pub graphs: Vec<GraphRecord>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -36,12 +37,14 @@ pub trait Store: Send + Sync + 'static {
 }
 
 /// Merges a sequence of changes into the minimal equivalent batch: the last snapshot of each
-/// task wins, and a deletion cancels earlier snapshots of the same task.
+/// task (or multi-block task) wins, and a deletion cancels earlier snapshots of it.
 pub fn coalesce(changes: Vec<Change>) -> Vec<Change> {
     use std::collections::HashMap;
     let mut queues: HashMap<String, QueueConfig> = HashMap::new();
     let mut tasks: HashMap<uuid::Uuid, Option<Box<TaskRecord>>> = HashMap::new();
+    let mut graphs: HashMap<uuid::Uuid, Option<Box<GraphRecord>>> = HashMap::new();
     let mut order = Vec::new();
+    let mut graph_order = Vec::new();
     for c in changes {
         match c {
             Change::UpsertQueue { name, config } => {
@@ -59,6 +62,18 @@ pub fn coalesce(changes: Vec<Change>) -> Vec<Change> {
                 }
                 tasks.insert(id, None);
             }
+            Change::UpsertGraph(r) => {
+                if !graphs.contains_key(&r.id) {
+                    graph_order.push(r.id);
+                }
+                graphs.insert(r.id, Some(r));
+            }
+            Change::DeleteGraph(id) => {
+                if !graphs.contains_key(&id) {
+                    graph_order.push(id);
+                }
+                graphs.insert(id, None);
+            }
         }
     }
     let mut out: Vec<Change> = queues
@@ -66,6 +81,13 @@ pub fn coalesce(changes: Vec<Change>) -> Vec<Change> {
         .map(|(name, config)| Change::UpsertQueue { name, config })
         .collect();
     let mut upserts = Vec::new();
+    for id in graph_order {
+        match graphs.remove(&id) {
+            Some(Some(r)) => upserts.push(Change::UpsertGraph(r)),
+            Some(None) => out.push(Change::DeleteGraph(id)),
+            None => {}
+        }
+    }
     for id in order {
         match tasks.remove(&id) {
             Some(Some(r)) => upserts.push(Change::UpsertTask(r)),

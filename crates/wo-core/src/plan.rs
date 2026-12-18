@@ -39,6 +39,38 @@ pub enum Step {
     Parallel(ParallelSpec),
 }
 
+impl Step {
+    /// A block with only a name; set other fields with struct update syntax if needed.
+    pub fn block(name: impl Into<String>) -> Self {
+        Step::Block(BlockSpec {
+            name: name.into(),
+            ..BlockSpec::default()
+        })
+    }
+
+    /// Steps that run one after another.
+    pub fn sequence(steps: impl IntoIterator<Item = Step>) -> Self {
+        Step::Sequence(steps.into_iter().collect())
+    }
+
+    /// Steps that run together; all must succeed, and the first failure cancels the rest.
+    pub fn parallel(steps: impl IntoIterator<Item = Step>) -> Self {
+        Self::parallel_with(steps, Join::All, OnFailure::FailFast)
+    }
+
+    pub fn parallel_with(
+        steps: impl IntoIterator<Item = Step>,
+        join: Join,
+        on_failure: OnFailure,
+    ) -> Self {
+        Step::Parallel(ParallelSpec {
+            steps: steps.into_iter().collect(),
+            join,
+            on_failure,
+        })
+    }
+}
+
 /// A block: what a worker executes. Fields left out inherit from the task.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct BlockSpec {

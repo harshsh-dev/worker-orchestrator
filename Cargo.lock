@@ -2626,6 +2626,7 @@ dependencies = [
  "axum",
  "opentelemetry",
  "prometheus",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",
@@ -2633,6 +2634,7 @@ dependencies = [
  "tracing-opentelemetry",
  "uuid",
  "wo-core",
+ "wo-sdk",
  "wo-store",
  "wo-telemetry",
 ]

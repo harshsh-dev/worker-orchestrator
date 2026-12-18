@@ -184,6 +184,29 @@ impl Client {
             .cancel_requested)
     }
 
+    /// Records a completed sub-block. Returns whether cancellation was requested.
+    pub(crate) async fn checkpoint(
+        &self,
+        id: TaskId,
+        lease_token: u64,
+        name: &str,
+        output: &serde_json::Value,
+    ) -> Result<bool, ClientError> {
+        let req = self
+            .http
+            .post(self.url(&format!("/v1/tasks/{id}/checkpoint")))
+            .json(&serde_json::json!({
+                "lease_token": lease_token,
+                "name": name,
+                "output": output,
+            }));
+        Ok(self
+            .send::<HeartbeatResponse>(req)
+            .await?
+            .1
+            .cancel_requested)
+    }
+
     pub(crate) async fn complete(
         &self,
         id: TaskId,
