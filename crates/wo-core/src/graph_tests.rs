@@ -529,8 +529,13 @@ fn run_all(s: &mut Scheduler, now: Instant) -> Vec<String> {
             return seen;
         }
         for t in leased {
-            seen.push(format!("{}:{}", t.parent_id.unwrap(), t.block.clone().unwrap()));
-            s.complete(t.id, t.lease_token, ok(Value::Null), now).unwrap();
+            seen.push(format!(
+                "{}:{}",
+                t.parent_id.unwrap(),
+                t.block.clone().unwrap()
+            ));
+            s.complete(t.id, t.lease_token, ok(Value::Null), now)
+                .unwrap();
         }
     }
 }
@@ -542,12 +547,25 @@ fn a_task_key_is_held_from_the_first_block_to_the_last() {
     let t2 = s.submit(keyed_task("acct-1"), now).unwrap().0;
     let other = s.submit(keyed_task("acct-2"), now).unwrap().0;
     assert_eq!(t1.state, TaskState::Running);
-    assert_eq!(t2.state, TaskState::Queued, "same key waits for the whole of t1");
-    assert_eq!(other.state, TaskState::Running, "other keys run in parallel");
+    assert_eq!(
+        t2.state,
+        TaskState::Queued,
+        "same key waits for the whole of t1"
+    );
+    assert_eq!(
+        other.state,
+        TaskState::Running,
+        "other keys run in parallel"
+    );
 
     // a of t1 and a of `other` run; b of t1 runs before anything of t2.
     let order = run_all(&mut s, now);
-    let pos = |id: TaskId, b: &str| order.iter().position(|x| *x == format!("{id}:{b}")).unwrap();
+    let pos = |id: TaskId, b: &str| {
+        order
+            .iter()
+            .position(|x| *x == format!("{id}:{b}"))
+            .unwrap()
+    };
     assert!(pos(t1.id, "b") < pos(t2.id, "a"), "{order:?}");
     for id in [t1.id, t2.id, other.id] {
         assert_eq!(s.get(id).unwrap().state, TaskState::Succeeded);
@@ -563,7 +581,11 @@ fn a_waiting_keyed_task_can_be_cancelled() {
     assert_eq!(s.cancel(t2.id, now).unwrap().state, TaskState::Cancelled);
     run_all(&mut s, now);
     assert_eq!(s.get(t1.id).unwrap().state, TaskState::Succeeded);
-    assert_eq!(s.get(t3.id).unwrap().state, TaskState::Succeeded, "t3 skips the cancelled t2");
+    assert_eq!(
+        s.get(t3.id).unwrap().state,
+        TaskState::Succeeded,
+        "t3 skips the cancelled t2"
+    );
 }
 
 #[test]
@@ -579,10 +601,15 @@ fn keyed_tasks_keep_their_order_across_a_restart() {
     let mut r = db.restore(now);
     assert_eq!(r.get(t1.id).unwrap().state, TaskState::Running);
     assert_eq!(r.get(t2.id).unwrap().state, TaskState::Queued);
-    r.complete(a.id, a.lease_token, ok(Value::Null), now).unwrap();
+    r.complete(a.id, a.lease_token, ok(Value::Null), now)
+        .unwrap();
     let order = run_all(&mut r, now);
     assert_eq!(
         order,
-        [format!("{}:b", t1.id), format!("{}:a", t2.id), format!("{}:b", t2.id)]
+        [
+            format!("{}:b", t1.id),
+            format!("{}:a", t2.id),
+            format!("{}:b", t2.id)
+        ]
     );
 }
