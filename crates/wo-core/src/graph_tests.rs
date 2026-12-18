@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -650,4 +651,107 @@ fn started_tasks_finish_ahead_of_newer_ones() {
         (Some(g.id), Some("b")),
         "b keeps its task's place in line"
     );
+}
+
+/// A queue under sustained overload (about 115% of its limit for 200 ticks) receiving
+/// plain tasks and 4-block tasks, simulated in ticks (every execution takes one tick).
+/// Compares blocks keeping their task's place in line with chaining each next step as a
+/// fresh task, which is what a client does without plans (and what this scheduler did
+/// at first).
+#[test]
+fn keeping_place_in_line_shortens_multi_block_tasks_under_load() {
+    const LIMIT: usize = 7;
+    const STEPS: usize = 4;
+    const TICKS: u64 = 200;
+
+    /// Returns (median multi-block latency, median plain latency) in ticks.
+    fn simulate(native: bool) -> (u64, u64) {
+        let mut s = Scheduler::new(QueueConfig::default(), Duration::from_secs(3_600));
+        s.configure_queue(
+            "q",
+            QueueConfig {
+                max_running: LIMIT as u32,
+                ..QueueConfig::default()
+            },
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        let plain = |s: &mut Scheduler, now: Instant| {
+            s.submit(
+                SubmitRequest {
+                    queue: "q".into(),
+                    ..SubmitRequest::default()
+                },
+                now,
+            )
+            .unwrap()
+            .0
+            .id
+        };
+        let mut submitted: HashMap<TaskId, u64> = HashMap::new(); // task -> tick
+        let mut plain_ids = Vec::new();
+        let mut graph_ids = Vec::new();
+        let mut run_owner: HashMap<TaskId, (TaskId, usize)> = HashMap::new(); // chained step -> (first id, step)
+        let mut lat_graph = Vec::new();
+        let mut lat_plain = Vec::new();
+        for tick in 0..10_000u64 {
+            let now = t0 + Duration::from_millis(tick);
+            if tick < TICKS {
+                // Offered: 4 plain + one 4-step task = 8 executions per tick, limit 7.
+                for _ in 0..4 {
+                    let id = plain(&mut s, now);
+                    submitted.insert(id, tick);
+                    plain_ids.push(id);
+                }
+                let id = if native {
+                    let plan = Step::sequence((0..STEPS).map(|k| block(&format!("s{k}"))));
+                    s.submit(task(plan), now).unwrap().0.id
+                } else {
+                    let id = plain(&mut s, now);
+                    run_owner.insert(id, (id, 0));
+                    id
+                };
+                submitted.insert(id, tick);
+                graph_ids.push(id);
+            }
+            let leased = s.poll("q", LIMIT, now);
+            if leased.is_empty() && tick >= TICKS {
+                break;
+            }
+            for t in leased {
+                s.complete(t.id, t.lease_token, ok(Value::Null), now)
+                    .unwrap();
+                if let Some(g) = t.parent_id {
+                    if s.get(g).unwrap().state == TaskState::Succeeded {
+                        lat_graph.push(tick - submitted[&g]);
+                    }
+                } else if let Some((first, step)) = run_owner.remove(&t.id) {
+                    if step + 1 < STEPS {
+                        let next = plain(&mut s, now);
+                        run_owner.insert(next, (first, step + 1));
+                    } else {
+                        lat_graph.push(tick - submitted[&first]);
+                    }
+                } else {
+                    lat_plain.push(tick - submitted[&t.id]);
+                }
+            }
+        }
+        assert_eq!(lat_graph.len(), graph_ids.len());
+        assert_eq!(lat_plain.len(), plain_ids.len());
+        lat_graph.sort_unstable();
+        lat_plain.sort_unstable();
+        (
+            lat_graph[lat_graph.len() / 2],
+            lat_plain[lat_plain.len() / 2],
+        )
+    }
+
+    let (chained_graph, chained_plain) = simulate(false);
+    let (native_graph, native_plain) = simulate(true);
+    eprintln!(
+        "median latency in ticks: 4-step tasks chained {chained_graph}, in line {native_graph}; \
+         plain tasks with chaining {chained_plain}, with in-line blocks {native_plain}"
+    );
+    assert!(native_graph * 2 < chained_graph);
 }
