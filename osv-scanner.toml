@@ -1,0 +1,9 @@
+# Known vulnerabilities that do not apply. Each needs a reason.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2023-0071"
+reason = "rsa: only used by sqlx's MySQL driver, which is in Cargo.lock but never compiled"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0459"
+reason = "libsqlite3-sys: only used by sqlx's SQLite driver, which is in Cargo.lock but never compiled"

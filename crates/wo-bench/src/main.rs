@@ -54,7 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let max_running: u32 = env_or("MAX_RUNNING", 2000);
     let keys: u64 = env_or("KEYS", 0);
 
-    let client = Client::new(url)?;
+    let client = Client::from_env(url)?;
     let config = QueueConfig {
         max_running,
         ..QueueConfig::default()

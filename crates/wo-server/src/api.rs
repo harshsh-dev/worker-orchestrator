@@ -4,12 +4,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path, Request, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use tracing::{Instrument, field};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use wo_core::{
@@ -23,6 +24,13 @@ use crate::state::{AppState, NotDurable};
 const MAX_WAIT: Duration = Duration::from_secs(30);
 
 pub fn router(state: Arc<AppState>) -> Router {
+    router_with_token(state, None)
+}
+
+/// With a token, every `/v1` request must send it as `Authorization: Bearer <token>`.
+/// `/healthz` and `/metrics` stay open for probes and Prometheus.
+pub fn router_with_token(state: Arc<AppState>, token: Option<String>) -> Router {
+    let token: Option<Arc<str>> = token.map(Into::into);
     Router::new()
         .route("/v1/queues", get(list_queues))
         .route("/v1/queues/{name}", put(configure_queue).get(get_queue))
@@ -34,6 +42,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/tasks/{id}/checkpoint", post(checkpoint))
         .route("/v1/workers/poll", post(poll))
         .route_layer(middleware::from_fn(trace_requests))
+        .route_layer(middleware::from_fn(move |req, next| {
+            require_token(token.clone(), req, next)
+        }))
         .route("/metrics", get(metrics))
         .route("/healthz", get(healthz))
         .with_state(state)
@@ -45,6 +56,24 @@ async fn healthz(State(st): State<Arc<AppState>>) -> (StatusCode, &'static str) 
         return (StatusCode::SERVICE_UNAVAILABLE, why);
     }
     (StatusCode::OK, "ok")
+}
+
+/// Refuses requests without the token, before their body is read.
+async fn require_token(token: Option<Arc<str>>, req: Request, next: Next) -> Response {
+    if let Some(token) = token {
+        let sent = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.as_bytes().strip_prefix(b"Bearer "));
+        // Constant time, so response times do not reveal how much of a guess was right.
+        if !sent.is_some_and(|sent| bool::from(sent.ct_eq(token.as_bytes()))) {
+            let body = serde_json::json!({ "error": {
+                "code": "unauthorized", "message": "missing or wrong API token",
+            } });
+            return (StatusCode::UNAUTHORIZED, Json(body)).into_response();
+        }
+    }
+    next.run(req).await
 }
 
 /// Starts a server span per request, continuing the caller's trace from its `traceparent`.
@@ -346,7 +375,11 @@ async fn poll(State(st): State<Arc<AppState>>, Json(body): Json<PollBody>) -> Js
             st.lease(&body.queue, max)
         };
         if !tasks.is_empty() || Instant::now() >= deadline {
-            st.metrics.record_poll(&body.queue, !tasks.is_empty());
+            // Only real queues get their own metric; any name would grow memory for good.
+            let known =
+                !tasks.is_empty() || st.run(|i, _| i.sched.queue_config(&body.queue).is_some());
+            let queue = if known { &body.queue } else { "(unknown)" };
+            st.metrics.record_poll(queue, !tasks.is_empty());
             if !tasks.is_empty() {
                 tracing::debug!(worker = %body.worker_id, count = tasks.len(), "tasks leased");
             }

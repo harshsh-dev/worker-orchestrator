@@ -7,9 +7,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked --bin wo-server --bin demo-client --bin mongo-demo \
  && cp target/release/wo-server target/release/demo-client target/release/mongo-demo /usr/local/bin/
 
-FROM debian:bookworm-slim
-RUN useradd --system --uid 10001 app
+# Only the C library and certificates: no shell or packages to keep patched. Runs as non-root.
+FROM gcr.io/distroless/cc-debian13:nonroot
 COPY --from=build /usr/local/bin/wo-server /usr/local/bin/demo-client /usr/local/bin/mongo-demo /usr/local/bin/
-USER app
 EXPOSE 8080
 CMD ["wo-server"]

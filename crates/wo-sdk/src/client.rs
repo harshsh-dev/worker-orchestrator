@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{RequestBuilder, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -12,6 +13,8 @@ use crate::propagation;
 pub enum ClientError {
     #[error("transport error: {0}")]
     Transport(#[from] reqwest::Error),
+    #[error("the API token contains characters that cannot be sent")]
+    InvalidToken,
     #[error("orchestrator returned {status} ({code}): {message}")]
     Api {
         status: StatusCode,
@@ -60,6 +63,8 @@ struct HeartbeatResponse {
 pub struct Client {
     http: reqwest::Client,
     base: String,
+    /// `Authorization` header; marked sensitive, so it never shows up in debug output.
+    auth: Option<HeaderValue>,
 }
 
 impl Client {
@@ -74,7 +79,26 @@ impl Client {
         Ok(Self {
             http,
             base: base_url.into().trim_end_matches('/').to_owned(),
+            auth: None,
         })
+    }
+
+    /// Sends `token` with every request, for an orchestrator started with `API_TOKEN`.
+    pub fn with_token(mut self, token: &str) -> Result<Self, ClientError> {
+        let mut auth = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| ClientError::InvalidToken)?;
+        auth.set_sensitive(true);
+        self.auth = Some(auth);
+        Ok(self)
+    }
+
+    /// Like [`Client::new`], with the token from the environment variable `API_TOKEN` if set.
+    pub fn from_env(base_url: impl Into<String>) -> Result<Self, ClientError> {
+        let client = Self::new(base_url)?;
+        match std::env::var("API_TOKEN") {
+            Ok(token) => client.with_token(&token),
+            Err(_) => Ok(client),
+        }
     }
 
     fn url(&self, path: &str) -> String {
@@ -86,6 +110,9 @@ impl Client {
         req: RequestBuilder,
     ) -> Result<(StatusCode, T), ClientError> {
         let mut req = req;
+        if let Some(auth) = &self.auth {
+            req = req.header(AUTHORIZATION, auth.clone());
+        }
         for (k, v) in propagation::current_headers() {
             req = req.header(k, v);
         }

@@ -1,0 +1,23 @@
+name: Audit
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # New vulnerabilities appear without any change here.
+  schedule:
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Known vulnerabilities
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: >-
+          docker run --rm -v "$PWD:/src:ro" ghcr.io/google/osv-scanner:v2
+          scan source -L /src/Cargo.lock --config /src/osv-scanner.toml
