@@ -111,6 +111,10 @@ refund, release, alert.
 - **Cancel**: cancelling the task does not stop these steps. To stop one, cancel its execution
   (`run_id` of the block).
 
+`on_failure` needs server 0.2.0 or newer. Older servers ignore it without an error, so upgrade the server
+before the clients. Going back to 0.1 is only possible once no such task is stored any more; 0.1 refuses to
+start otherwise.
+
 A failed block may have done its work: the worker can die, or an answer can get lost, right after the
 payment. Do not take "failed" for "did not happen". Ask the other system, using the key the sub-block used:
 `<run_id>:<sub-block name>`.
