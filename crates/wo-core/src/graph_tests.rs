@@ -755,3 +755,100 @@ fn keeping_place_in_line_shortens_multi_block_tasks_under_load() {
     );
     assert!(native_graph * 2 < chained_graph);
 }
+
+/// Two tasks of one key, each with parallel blocks x and y; both blocks of the first run.
+fn two_keyed_parallel_tasks(join: Join) -> (Scheduler, Instant, [TaskId; 2], Vec<LeasedTask>) {
+    let (mut s, now) = sched();
+    let ids = [(); 2].map(|()| {
+        let req = SubmitRequest {
+            concurrency_key: Some("acct".into()),
+            ..task(par(vec![block("x"), block("y")], join, OnFailure::FailFast))
+        };
+        s.submit(req, now).unwrap().0.id
+    });
+    let leased = s.poll("q", 10, now);
+    assert_eq!(leased.len(), 2, "only the first task runs");
+    assert!(leased.iter().all(|t| t.parent_id == Some(ids[0])));
+    (s, now, ids, leased)
+}
+
+fn fatal() -> Outcome {
+    Outcome::Failure {
+        error: "no".into(),
+        retryable: false,
+    }
+}
+
+#[test]
+fn a_decided_task_keeps_its_key_until_its_running_blocks_stop() {
+    for (case, join, decided) in [
+        ("fail fast", Join::All, TaskState::Failed),
+        ("any", Join::Any, TaskState::Succeeded),
+        ("cancel", Join::All, TaskState::Cancelled),
+    ] {
+        for restart in [false, true] {
+            let (mut s, now, [t1, t2], leased) = two_keyed_parallel_tasks(join);
+            let mut running = leased;
+            match case {
+                "cancel" => {
+                    s.cancel(t1, now).unwrap();
+                }
+                _ => {
+                    let x = running.remove(0);
+                    let outcome = if case == "any" {
+                        ok(Value::Null)
+                    } else {
+                        fatal()
+                    };
+                    s.complete(x.id, x.lease_token, outcome, now).unwrap();
+                }
+            }
+            if restart {
+                let mut db = Fake::default();
+                db.apply(s.drain_changes());
+                s = db.restore(now);
+            }
+            assert_eq!(s.get(t1).unwrap().state, decided, "{case}");
+            for b in running {
+                assert!(s.poll("q", 10, now).is_empty(), "{case}: key still held");
+                assert_eq!(s.get(t2).unwrap().state, TaskState::Queued, "{case}");
+                s.complete(b.id, b.lease_token, fatal(), now).unwrap();
+            }
+            let next = s.poll("q", 10, now);
+            assert_eq!(next.len(), 2, "{case}: key released once");
+            assert!(next.iter().all(|t| t.parent_id == Some(t2)), "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_dead_worker_does_not_hold_a_decided_tasks_key_forever() {
+    let (mut s, now, [t1, t2], _) = two_keyed_parallel_tasks(Join::All);
+    s.cancel(t1, now).unwrap();
+    s.tick(now + Duration::from_millis(500));
+    assert_eq!(s.get(t2).unwrap().state, TaskState::Queued);
+    s.tick(now + Duration::from_millis(1_100)); // the leases expire
+    assert_eq!(s.get(t2).unwrap().state, TaskState::Running);
+}
+
+#[test]
+fn retention_does_not_forget_a_task_that_still_holds_its_key() {
+    let (mut s, now, [t1, t2], leased) = two_keyed_parallel_tasks(Join::All);
+    s.cancel(t1, now).unwrap();
+    // The workers keep their leases alive for longer than the 60 s retention.
+    let mut at = now;
+    for _ in 0..130 {
+        at += Duration::from_millis(500);
+        for b in &leased {
+            s.heartbeat(b.id, b.lease_token, at).unwrap();
+        }
+        s.tick(at);
+    }
+    assert!(s.get(t1).is_some());
+    for b in &leased {
+        s.complete(b.id, b.lease_token, fatal(), at).unwrap();
+    }
+    assert_eq!(s.get(t2).unwrap().state, TaskState::Running);
+    s.tick(at + Duration::from_secs(61));
+    assert!(s.get(t1).is_none(), "forgotten once the key is free");
+}

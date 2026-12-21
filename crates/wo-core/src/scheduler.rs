@@ -854,6 +854,19 @@ impl Scheduler {
             state: g.state,
             total_time: now.saturating_duration_since(g.created_at),
         });
+        self.release_key_if_idle(id, now);
+    }
+
+    /// Releases a finished task's key once none of its blocks is active. A task can be
+    /// decided while cancelled blocks still run on their workers; until those stop, the
+    /// next task of the key must wait.
+    fn release_key_if_idle(&mut self, id: TaskId, now: Instant) {
+        let Some(g) = self.graphs.get_mut(&id) else {
+            return;
+        };
+        if !g.state.is_terminal() || g.graph.has_active_blocks() {
+            return;
+        }
         if std::mem::replace(&mut g.holds_key, false)
             && let Some(key) = g.concurrency_key.clone()
         {
@@ -892,6 +905,8 @@ impl Scheduler {
             }
             self.dirty_graphs.insert(gid);
             self.advance_graph(gid, now);
+            // The last block of an already decided task may have just stopped.
+            self.release_key_if_idle(gid, now);
         }
     }
 
@@ -1393,11 +1408,17 @@ impl Scheduler {
         self.pump(now);
 
         // Retention of finished multi-block tasks.
+        let mut still_held = Vec::new();
         while let Some(&(at, id)) = self.finished_graphs.front() {
             if now.saturating_duration_since(at) < self.retention {
                 break;
             }
             self.finished_graphs.pop_front();
+            if self.graphs.get(&id).is_some_and(|g| g.holds_key) {
+                // A cancelled block still runs; forgetting the task would leak its key.
+                still_held.push((now, id));
+                continue;
+            }
             if let Some(g) = self.graphs.remove(&id) {
                 self.dirty_graphs.remove(&id);
                 self.deleted_graphs.push(id);
@@ -1406,6 +1427,7 @@ impl Scheduler {
                 }
             }
         }
+        self.finished_graphs.extend(still_held);
 
         // Retention of finished tasks.
         while let Some(&(at, id)) = self.finished.front() {
@@ -1491,6 +1513,12 @@ impl Scheduler {
         let mut graphs = graphs;
         graphs.sort_by_key(|g| g.seq);
         let mut queued_graphs = Vec::new();
+        // Tasks with an unfinished block: they keep their key even if already decided.
+        let with_live_blocks: HashSet<TaskId> = records
+            .iter()
+            .filter(|r| !r.state.is_terminal())
+            .filter_map(|r| r.parent_id)
+            .collect();
         for r in graphs {
             let mut g = GraphTask::from_record(r, clock)?;
             if let Some(key) = &g.idempotency_key {
@@ -1499,18 +1527,20 @@ impl Scheduler {
             }
             match g.state {
                 TaskState::Queued => queued_graphs.push(g.id),
-                TaskState::Running => {
-                    if let Some(key) = &g.concurrency_key {
-                        s.graph_keys
-                            .entry((g.queue.clone(), key.clone()))
-                            .or_default()
-                            .active += 1;
-                        g.holds_key = true;
-                    }
-                }
+                TaskState::Running => {}
                 _ => s
                     .finished_graphs
                     .push_back((g.finished_at.unwrap_or(now), g.id)),
+            }
+            if (g.state == TaskState::Running
+                || (g.state.is_terminal() && with_live_blocks.contains(&g.id)))
+                && let Some(key) = &g.concurrency_key
+            {
+                s.graph_keys
+                    .entry((g.queue.clone(), key.clone()))
+                    .or_default()
+                    .active += 1;
+                g.holds_key = true;
             }
             s.next_seq = s.next_seq.max(g.seq);
             s.graphs.insert(g.id, g);

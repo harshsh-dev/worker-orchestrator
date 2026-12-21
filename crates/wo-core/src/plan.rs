@@ -242,6 +242,11 @@ impl Graph {
         &self.states
     }
 
+    /// True while a block is queued, running or waiting for a retry.
+    pub fn has_active_blocks(&self) -> bool {
+        self.states.contains(&BlockState::Active)
+    }
+
     pub fn decided(&self) -> &[Option<NodeStatus>] {
         &self.decided
     }
