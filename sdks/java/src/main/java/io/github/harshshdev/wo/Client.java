@@ -1,0 +1,226 @@
+package io.github.harshshdev.wo;
+
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.IOException;
+import java.net.URI;
+import java.net.URLEncoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.net.http.HttpResponse.BodyHandlers;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.Map;
+import java.util.Objects;
+
+/** Talks to the orchestrator. Safe to share between threads. */
+public final class Client {
+    /** Longest the server lets one request wait for a result. */
+    private static final long MAX_WAIT_MS = 30_000;
+
+    private final String base;
+    private final String token;
+    private final HttpClient http;
+    final ObjectMapper mapper;
+
+    /** For a server without a token. */
+    public Client(String url) {
+        this(url, null);
+    }
+
+    /** @param token the server's {@code API_TOKEN}, or null */
+    public Client(String url, String token) {
+        this(url, token, new ObjectMapper().findAndRegisterModules()
+                .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES));
+    }
+
+    /** @param mapper turns payloads and results into JSON and back */
+    public Client(String url, String token, ObjectMapper mapper) {
+        this.base = url.replaceAll("/+$", "");
+        this.token = token;
+        this.mapper = Objects.requireNonNull(mapper);
+        this.http = HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_1_1)
+                .connectTimeout(Duration.ofSeconds(5))
+                .build();
+    }
+
+    /** Address from {@code ORCH_URL} and token from {@code API_TOKEN}. */
+    public static Client fromEnv() {
+        return new Client(System.getenv().getOrDefault("ORCH_URL", "http://localhost:8080"),
+                System.getenv("API_TOKEN"));
+    }
+
+    /**
+     * Creates a queue or replaces its settings: {@code max_running}, {@code max_per_key},
+     * {@code lease_ms}, {@code max_attempts}, {@code retry_backoff_ms}. What is left out gets its
+     * default.
+     */
+    public void configureQueue(String name, Map<String, ? extends Number> settings) {
+        call("PUT", "/v1/queues/" + encode(name), mapper.valueToTree(settings), null);
+    }
+
+    /** Submits a task of one step, handled by the handler with the queue's name. */
+    public Task submit(String queue, Object payload) {
+        return submit(queue, payload, null, new TaskOptions());
+    }
+
+    public Task submit(String queue, Object payload, Step plan) {
+        return submit(queue, payload, plan, new TaskOptions());
+    }
+
+    /**
+     * Stores a task and returns at once.
+     *
+     * <p>Connection problems are retried. That cannot create a second task: without an idempotency
+     * key a random one is used.
+     *
+     * @param plan the blocks to run, or null for a task of one step
+     */
+    public Task submit(String queue, Object payload, Step plan, TaskOptions options) {
+        return submit(queue, payload, plan, options, null);
+    }
+
+    /** Submits a task and waits up to 30 seconds for its end. */
+    public Task run(String queue, Object payload) {
+        return run(queue, payload, null);
+    }
+
+    public Task run(String queue, Object payload, Step plan) {
+        return run(queue, payload, plan, new TaskOptions(), Duration.ofSeconds(30));
+    }
+
+    /**
+     * Submits a task and waits for its end.
+     *
+     * @throws TaskFailedException if it ends without success
+     * @throws TaskTimeoutException if it takes longer; it keeps running
+     */
+    public Task run(String queue, Object payload, Step plan, TaskOptions options, Duration timeout) {
+        long end = System.nanoTime() + timeout.toNanos();
+        long wait = Math.max(0, Math.min(timeout.toMillis(), MAX_WAIT_MS));
+        Task task = submit(queue, payload, plan, options, wait);
+        long pause = 50;
+        while (!task.done()) {
+            long left = (end - System.nanoTime()) / 1_000_000;
+            if (left <= 0) {
+                throw new TaskTimeoutException(task);
+            }
+            sleep(Math.min(pause, left));
+            pause = Math.min(pause * 2, 1000);
+            try {
+                task = get(task.id());
+            } catch (OrchestratorException e) {
+                if (e.rejected() || Thread.currentThread().isInterrupted()) {
+                    throw e;
+                }
+            }
+        }
+        if (!task.succeeded()) {
+            throw new TaskFailedException(task);
+        }
+        return task;
+    }
+
+    /** The task's current state. Finished tasks are kept for a limited time. */
+    public Task get(String id) {
+        return new Task(call("GET", "/v1/tasks/" + encode(id), null, null), mapper);
+    }
+
+    public Task cancel(String id) {
+        return new Task(call("POST", "/v1/tasks/" + encode(id) + "/cancel", null, null), mapper);
+    }
+
+    private Task submit(String queue, Object payload, Step plan, TaskOptions options, Long waitMs) {
+        ObjectNode body = mapper.createObjectNode();
+        body.put("queue", queue);
+        body.set("payload", mapper.valueToTree(payload));
+        if (plan != null) {
+            body.set("plan", mapper.valueToTree(plan));
+        }
+        options.writeTo(body);
+        if (waitMs != null) {
+            body.put("wait_ms", waitMs);
+        }
+        long backoff = 100;
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return new Task(call("POST", "/v1/tasks", body, options.traceparent), mapper);
+            } catch (OrchestratorException e) {
+                if (attempt > 5 || e.rejected() || Thread.currentThread().isInterrupted()) {
+                    throw e;
+                }
+            }
+            sleep(backoff);
+            backoff *= 2;
+        }
+    }
+
+    JsonNode call(String method, String path, JsonNode body, String traceparent) {
+        try {
+            return read(http.send(request(method, path, body, traceparent), BodyHandlers.ofByteArray()));
+        } catch (IOException e) {
+            throw new OrchestratorException(method + " " + path + ": " + e, e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new OrchestratorException("interrupted", e);
+        }
+    }
+
+    HttpClient http() {
+        return http;
+    }
+
+    HttpRequest request(String method, String path, JsonNode body, String traceparent) {
+        try {
+            HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(base + path))
+                    .timeout(Duration.ofSeconds(40))
+                    .header("content-type", "application/json")
+                    .method(method, body == null
+                            ? HttpRequest.BodyPublishers.noBody()
+                            : HttpRequest.BodyPublishers.ofByteArray(mapper.writeValueAsBytes(body)));
+            if (token != null) {
+                request.header("authorization", "Bearer " + token);
+            }
+            if (traceparent != null) {
+                request.header("traceparent", traceparent);
+            }
+            return request.build();
+        } catch (IOException e) {
+            throw new IllegalArgumentException("cannot write the request as JSON", e);
+        }
+    }
+
+    JsonNode read(HttpResponse<byte[]> response) throws IOException {
+        int status = response.statusCode();
+        if (status >= 200 && status < 300) {
+            return mapper.readTree(response.body());
+        }
+        String code = "unknown";
+        String message = new String(response.body(), StandardCharsets.UTF_8);
+        try {
+            JsonNode error = mapper.readTree(response.body()).path("error");
+            code = error.path("code").asText(code);
+            message = error.path("message").asText(message);
+        } catch (IOException e) {
+            // Not from the orchestrator, for example from a proxy: keep the text.
+        }
+        throw new ApiException(status, code, message);
+    }
+
+    static void sleep(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new OrchestratorException("interrupted", e);
+        }
+    }
+
+    private static String encode(String part) {
+        return URLEncoder.encode(part, StandardCharsets.UTF_8).replace("+", "%20");
+    }
+}

@@ -1,0 +1,159 @@
+"""Runs against a real orchestrator: ORCH_URL, and API_TOKEN if it has one."""
+
+import os
+import threading
+import time
+import unittest
+import uuid
+
+from worker_orchestrator import (
+    ApiError, Client, FatalError, TaskFailed, TaskTimeout, TransportError, Worker, block, parallel, sequence,
+)
+
+
+@unittest.skipUnless(os.environ.get("ORCH_URL"), "needs ORCH_URL")
+class SdkTest(unittest.TestCase):
+    def setUp(self):
+        self.client = Client.from_env()
+        self.queue = f"py-{uuid.uuid4().hex[:12]}"
+        self.client.configure_queue(self.queue, retry_backoff_ms=10, lease_ms=1000, max_attempts=3)
+        self.worker = Worker(self.client, self.queue, concurrency=16)
+        self.addCleanup(self.client.close)
+        self.addCleanup(self.worker.stop)
+
+    def test_plain_task(self):
+        self.worker.on(self.queue, lambda ctx: {"got": ctx.payload, "same": ctx.input == ctx.payload})
+        self.worker.start()
+        task = self.client.run(self.queue, {"a": [1, "ü"]})
+        self.assertEqual(task.result, {"got": {"a": [1, "ü"]}, "same": True})
+
+    def test_plan_passes_input_payload_and_results(self):
+        self.worker.on("a", lambda ctx: ctx.input["n"] + 1)
+
+        @self.worker.on("b")
+        async def b(ctx):
+            return ctx.results["a"] * ctx.payload
+
+        self.worker.on("c", lambda ctx: ctx.results["a"] * 100)
+        self.worker.on("d", lambda ctx: [ctx.results["b"], ctx.results["c"]])
+        self.worker.start()
+        plan = sequence("a", parallel(block("b", payload=10), "c"), "d")
+        task = self.client.run(self.queue, {"n": 1}, plan=plan)
+        self.assertEqual(task.result["d"], [20, 200])
+        self.assertEqual([b["state"] for b in task.blocks], ["succeeded"] * 4)
+
+    def test_errors_are_retried_but_fatal_ones_are_not(self):
+        attempts = []
+
+        def flaky(ctx):
+            attempts.append(ctx.attempt)
+            if ctx.attempt < 3:
+                raise ValueError("not\0yet")
+            return "ok"
+
+        def fatal(ctx):
+            attempts.append(ctx.attempt)
+            raise FatalError("no such order")
+
+        self.worker.on("flaky", flaky)
+        self.worker.on("fatal", fatal)
+        self.worker.on("bad", lambda ctx: object())
+        self.worker.start()
+        self.assertEqual(self.client.run(self.queue, plan=block("flaky")).result, {"flaky": "ok"})
+        self.assertEqual(attempts, [1, 2, 3])
+        attempts.clear()
+        with self.assertRaises(TaskFailed) as e:
+            self.client.run(self.queue, plan=sequence("fatal", "flaky"))
+        self.assertIn("no such order", e.exception.task.error)
+        self.assertEqual(attempts, [1])
+        with self.assertRaisesRegex(TaskFailed, "not JSON"):
+            self.client.run(self.queue, plan=block("bad"))
+        with self.assertRaisesRegex(TaskFailed, "no handler"):
+            self.client.run(self.queue, plan=block("nobody"))
+
+    def test_sub_blocks_resume(self):
+        ran = []
+
+        def ship(ctx):
+            first = ctx.sub_block("pick", lambda key: ran.append(key) or (1, 2))
+            if ctx.attempt == 1:
+                raise RuntimeError("crash")
+            return [first, ctx.sub_block("pack", lambda key: ran.append(key) or "packed")]
+
+        self.worker.on(self.queue, ship)
+        self.worker.start()
+        task = self.client.run(self.queue)
+        self.assertEqual(task.result, [[1, 2], "packed"])
+        self.assertEqual(ran, [f"{task.id}:pick", f"{task.id}:pack"])
+
+    def test_heartbeats_keep_a_long_task(self):
+        def slow(ctx):
+            time.sleep(2.5)  # the lease is 1 s
+            return ctx.attempt
+
+        self.worker.on(self.queue, slow)
+        self.worker.start()
+        self.assertEqual(self.client.run(self.queue).result, 1)
+
+    def test_cancel_reaches_the_handler(self):
+        started, stopped = threading.Event(), threading.Event()
+
+        def wait(ctx):
+            started.set()
+            if ctx.wait_cancelled(10):
+                stopped.set()
+
+        self.worker.on(self.queue, wait)
+        self.worker.start()
+        with self.assertRaises(TaskTimeout) as late:
+            self.client.run(self.queue, timeout=0.3)
+        self.assertTrue(started.wait(5))
+        self.client.cancel(late.exception.task.id)
+        self.assertTrue(stopped.wait(5))
+
+    def test_one_key_runs_in_order(self):
+        seen, busy = [], threading.Lock()
+
+        def handler(ctx):
+            self.assertTrue(busy.acquire(blocking=False), "two at once")
+            time.sleep(0.005)
+            seen.append(ctx.payload)
+            busy.release()
+
+        self.worker.on(self.queue, handler)
+        self.worker.start()
+        for i in range(20):
+            last = self.client.submit(self.queue, i, concurrency_key="k", idempotency_key=f"{self.queue}-{i}")
+        again = self.client.submit(self.queue, 0, idempotency_key=f"{self.queue}-19")
+        self.assertEqual((again.id, again.created), (last.id, False))
+        while not self.client.get(last.id).done:
+            time.sleep(0.02)
+        self.assertEqual(seen, list(range(20)))
+
+    def test_stop_finishes_running_work_quickly(self):
+        self.worker.on(self.queue, lambda ctx: time.sleep(0.5) or "done")
+        self.worker.start()
+        time.sleep(0.2)
+        task = self.client.submit(self.queue)
+        time.sleep(0.2)
+        started = time.monotonic()
+        self.assertTrue(self.worker.stop())
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertEqual(self.client.get(task.id).result, "done")
+
+    def test_client_errors(self):
+        with self.assertRaises(ApiError) as e:
+            self.client.submit("not a queue name")
+        self.assertEqual(e.exception.status, 400)
+        with self.assertRaises(ValueError):
+            self.client.submit(self.queue, float("nan"))
+        with self.assertRaises(TransportError):
+            Client("http://127.0.0.1:1").get("x")
+        if os.environ.get("API_TOKEN"):
+            with self.assertRaises(ApiError) as e:
+                Client(os.environ["ORCH_URL"], token="wrong").queues()
+            self.assertEqual(e.exception.status, 401)
+
+
+if __name__ == "__main__":
+    unittest.main()

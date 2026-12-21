@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "worker-orchestrator"
+version = "0.1.1"
+description = "Client and worker for the worker orchestrator"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "Apache-2.0"
+
+[tool.setuptools]
+packages = ["worker_orchestrator"]
+
+[tool.setuptools.package-data]
+worker_orchestrator = ["py.typed"]

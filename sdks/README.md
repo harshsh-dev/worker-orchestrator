@@ -1,0 +1,44 @@
+# SDKs
+
+The [Java](java), [Python](python) and [Go](go) SDKs work the same way. The Rust one is in
+[`crates/wo-sdk`](../crates/wo-sdk).
+
+| In a handler | Java | Python | Go |
+| --- | --- | --- | --- |
+| What the task was submitted with | `ctx.input(Order.class)` | `ctx.input` | `e.Input(&order)` |
+| Result of an earlier block | `ctx.result("load", Order.class)` | `ctx.results["load"]` | `e.Result("load", &order)` |
+| The block's own payload | `ctx.payload(X.class)` | `ctx.payload` | `e.Payload(&x)` |
+| A step that is saved | `ctx.subBlock("pay", String.class, key -> ...)` | `ctx.sub_block("pay", lambda key: ...)` | `wo.SubBlock(ctx, e, "pay", func(key string) ...)` |
+| Fail without another try | `throw new FatalException("...")` | `raise FatalError("...")` | `return nil, wo.Fatal(err)` |
+| Was the task cancelled? | `ctx.cancelled()` | `ctx.cancelled` | `ctx.Done()` |
+
+What they do for you:
+
+- Take only as many tasks as there are free slots, and keep their leases while the handlers run.
+- Any error is retried until the attempts run out, unless it is marked as fatal.
+- A finished result is reported again after a short outage, as long as the lease lasts.
+- When the worker stops (SIGTERM), it takes no new tasks and finishes the running ones.
+- Submitting is safe to retry: without an idempotency key, a random one is sent.
+
+**A step can run twice** if its worker dies before the result is saved. The `key` a sub-block gets is
+the same on every attempt: pass it to the system you call, such as a payment provider, so that it can
+drop the duplicate.
+
+Handlers get the submitter's `traceparent`, but unlike the Rust SDK these do not send spans of their
+own. The orchestrator's part of a trace is there either way.
+
+## Tests
+
+Start an orchestrator and set `ORCH_URL` (and `API_TOKEN` if it has one). Without `ORCH_URL` the tests
+skip themselves.
+
+```sh
+cd sdks
+(cd java && mvn test)
+(cd go && go test -race ./...)
+(cd python && PYTHONPATH=. python3 tests/test_sdk.py)
+
+# Every SDK must pass this: speed, broken connections, killed workers.
+(cd go && go build -o /tmp/go-worker ./internal/conformance)
+PYTHONPATH=python python3 conformance/crash.py /tmp/go-worker
+```

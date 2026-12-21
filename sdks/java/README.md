@@ -1,0 +1,51 @@
+# Java SDK
+
+Java 17 or newer. Its only dependency is Jackson. It is not on Maven Central yet, so install it from a
+clone with `cd sdks/java && mvn install`, then:
+
+```xml
+<dependency>
+  <groupId>io.github.harshsh-dev</groupId>
+  <artifactId>worker-orchestrator</artifactId>
+  <version>0.1.1</version>
+</dependency>
+```
+
+```java
+import static io.github.harshshdev.wo.Step.sequence;
+
+Client client = new Client("http://localhost:8080"); // or new Client(url, token)
+
+Worker worker = new Worker(client, "orders")
+        .on("load", ctx -> orders.load(ctx.input("orderId")))
+        .on("price", ctx -> pricing.price(ctx.result("load", Order.class)))
+        .start(); // close() finishes the running tasks
+
+Task task = client.run("orders", Map.of("orderId", "o-123"), sequence("load", "price"));
+Price price = task.result("price", Price.class);
+```
+
+A complete program is in [`Hello.java`](src/test/java/io/github/harshshdev/wo/Hello.java).
+[What all SDKs have in common](../README.md)
+
+## Coming from Temporal
+
+Activities can stay as they are; the workflow class becomes a plan.
+
+| Temporal | Here |
+| --- | --- |
+| Activity method | A block handler that calls it: `.on("charge", ctx -> payments.charge(...))` |
+| Activities called one after another | `sequence("reserve", "charge")` |
+| `Async.function` and `Promise.allOf` | `parallel("reserve", "charge")` |
+| Task queue | Queue, which also has limits (`configureQueue`) |
+| Workflow id | `new TaskOptions().idempotencyKey(id)` |
+| `RetryOptions.maximumAttempts` | `block("charge").maxAttempts(5)` |
+| `ApplicationFailure.newNonRetryableFailure` | `throw new FatalException("...")` |
+| Heartbeat | Automatic |
+
+Not available yet: signals and queries, durable timers (`Workflow.sleep`), child workflows, cron
+schedules, compensation (`Saga`), and choosing the next step from a result. A plan is fixed when it is
+submitted. A handler can branch inside one block, or submit another task. Leave workflows that depend
+on these in Temporal for now.
+
+Let running workflows finish in Temporal, and send only new ones here.

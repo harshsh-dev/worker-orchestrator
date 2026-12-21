@@ -1,0 +1,176 @@
+package io.github.harshshdev.wo;
+
+import static io.github.harshshdev.wo.Step.block;
+import static io.github.harshshdev.wo.Step.parallel;
+import static io.github.harshshdev.wo.Step.sequence;
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+
+/** Runs against a real orchestrator: ORCH_URL, and API_TOKEN if it has one. */
+@EnabledIfEnvironmentVariable(named = "ORCH_URL", matches = ".+")
+class SdkTest {
+    record Item(int n) {}
+
+    private final Client client = Client.fromEnv();
+    private final String queue = "java-" + UUID.randomUUID();
+    private final Worker worker = new Worker(client, queue).concurrency(16);
+
+    @BeforeEach
+    void configure() {
+        client.configureQueue(queue, Map.of("retry_backoff_ms", 10, "lease_ms", 1000, "max_attempts", 3));
+    }
+
+    @AfterEach
+    void stop() {
+        worker.close();
+    }
+
+    @Test
+    void planPassesInputPayloadAndResults() {
+        worker.on("a", ctx -> new Item(ctx.input(Item.class).n() + 1))
+                .on("b", ctx -> ctx.result("a", Item.class).n() * ctx.payload(Integer.class))
+                .on("c", ctx -> ctx.result("a", Item.class).n() * 100)
+                .on("d", ctx -> List.of(ctx.result("b", Integer.class), ctx.result("c", Integer.class)))
+                .on(queue, ctx -> ctx.input(Item.class).n() + ctx.payload(Item.class).n())
+                .start();
+        Task task = client.run(queue, new Item(1),
+                sequence(block("a"), parallel(block("b").payload(10), block("c")), block("d")));
+        assertArrayEquals(new int[] {20, 200}, task.result("d", int[].class));
+        assertEquals(8, client.run(queue, new Item(4)).result(Integer.class));
+    }
+
+    @Test
+    void errorsAreRetriedButFatalOnesAreNot() {
+        AtomicInteger tries = new AtomicInteger();
+        worker.on("flaky", ctx -> {
+            tries.incrementAndGet();
+            switch (ctx.attempt()) {
+                case 1 -> throw new java.io.IOException("not\0yet");
+                case 2 -> throw new StackOverflowError();
+                default -> { }
+            }
+            return "ok";
+        }).on("fatal", ctx -> {
+            tries.incrementAndGet();
+            throw new FatalException("no such order");
+        }).on("bad", ctx -> new Object()).start();
+        assertEquals("ok", client.run(queue, null, block("flaky")).result("flaky", String.class));
+        assertEquals(3, tries.getAndSet(0));
+        Map.of("fatal", "no such order", "bad", "JSON", "nobody", "no handler").forEach((name, want) -> {
+            var e = assertThrows(TaskFailedException.class, () -> client.run(queue, null, sequence(name, "flaky")));
+            assertTrue(e.task().error().contains(want), e.task().error());
+        });
+        assertEquals(1, tries.get());
+    }
+
+    @Test
+    void subBlocksResume() {
+        List<String> ran = new CopyOnWriteArrayList<>();
+        worker.on(queue, ctx -> {
+            Item first = ctx.subBlock("pick", Item.class, key -> {
+                ran.add(key);
+                return new Item(7);
+            });
+            if (ctx.attempt() == 1) {
+                throw new IllegalStateException("crash");
+            }
+            return ctx.subBlock("pack", String.class, key -> {
+                ran.add(key);
+                return "packed" + first.n();
+            });
+        }).start();
+        Task task = client.run(queue, null);
+        assertEquals("packed7", task.result(String.class));
+        assertEquals(List.of(task.id() + ":pick", task.id() + ":pack"), ran);
+    }
+
+    @Test
+    void heartbeatsKeepALongTask() {
+        worker.on(queue, ctx -> {
+            Thread.sleep(2500); // the lease is 1 s
+            return ctx.attempt();
+        }).start();
+        assertEquals(1, client.run(queue, null).result(Integer.class));
+    }
+
+    @Test
+    void cancelReachesTheHandler() throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch stopped = new CountDownLatch(1);
+        worker.on(queue, ctx -> {
+            started.countDown();
+            if (ctx.awaitCancelled(Duration.ofSeconds(10))) {
+                stopped.countDown();
+            }
+            return null;
+        }).start();
+        var late = assertThrows(TaskTimeoutException.class,
+                () -> client.run(queue, null, null, new TaskOptions(), Duration.ofMillis(300)));
+        assertTrue(started.await(5, TimeUnit.SECONDS));
+        client.cancel(late.task().id());
+        assertTrue(stopped.await(5, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void oneKeyRunsInOrder() throws Exception {
+        List<Integer> seen = new CopyOnWriteArrayList<>();
+        AtomicInteger busy = new AtomicInteger();
+        CountDownLatch done = new CountDownLatch(20);
+        worker.on(queue, ctx -> {
+            int now = busy.incrementAndGet();
+            Thread.sleep(5);
+            seen.add(now == 1 ? ctx.payload(Integer.class) : -1);
+            busy.decrementAndGet();
+            done.countDown();
+            return null;
+        }).start();
+        Task last = null;
+        for (int i = 0; i < 20; i++) {
+            last = client.submit(queue, i, null, new TaskOptions().concurrencyKey("k").idempotencyKey(queue + i));
+        }
+        Task again = client.submit(queue, 0, null, new TaskOptions().idempotencyKey(queue + 19));
+        assertEquals(last.id(), again.id());
+        assertFalse(again.created());
+        assertTrue(done.await(10, TimeUnit.SECONDS));
+        assertEquals(java.util.stream.IntStream.range(0, 20).boxed().toList(), seen);
+    }
+
+    @Test
+    void closeFinishesRunningWork() throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        worker.on(queue, ctx -> {
+            started.countDown();
+            Thread.sleep(500);
+            return "done";
+        }).start();
+        Task task = client.submit(queue, null);
+        assertTrue(started.await(5, TimeUnit.SECONDS));
+        long before = System.nanoTime();
+        worker.close();
+        assertTrue(System.nanoTime() - before < 3_000_000_000L);
+        assertEquals("done", client.get(task.id()).result(String.class));
+    }
+
+    @Test
+    void clientErrors() {
+        assertEquals(400, assertThrows(ApiException.class, () -> client.submit("not a queue", null)).status());
+        assertThrows(IllegalArgumentException.class, () -> client.submit(queue, new Object()));
+        assertThrows(OrchestratorException.class, () -> new Client("http://127.0.0.1:1").get("x"));
+        if (System.getenv("API_TOKEN") != null) {
+            Client wrong = new Client(System.getenv("ORCH_URL"), "wrong");
+            assertEquals(401, assertThrows(ApiException.class, () -> wrong.get("x")).status());
+        }
+    }
+}

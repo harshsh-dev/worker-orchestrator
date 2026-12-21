@@ -107,6 +107,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Java, Python and Go
+
+The [SDKs](sdks/README.md) for [Java](sdks/java), [Python](sdks/python) and [Go](sdks/go) all work the
+same way. In Python, the same workflow is:
+
+```python
+from worker_orchestrator import Client, Worker, sequence
+
+client = Client.from_env()  # ORCH_URL and API_TOKEN
+worker = Worker(client, "greetings")
+
+@worker.on("load")
+def load(ctx):
+    return {"name": ctx.input["name"]}
+
+@worker.on("greet")
+def greet(ctx):
+    return f"Hello, {ctx.results['load']['name']}!"
+
+with worker:
+    task = client.run("greetings", {"name": "Ada"}, plan=sequence("load", "greet"))
+    print(task.result["greet"])
+```
+
+Moving a Java project from Temporal? See [what maps to what](sdks/java/README.md#coming-from-temporal).
 Workers in other languages use the [HTTP API](#api): poll, send heartbeats, complete.
 
 ## What you see
@@ -221,7 +246,8 @@ Migrations run on start.
 
 - One active orchestrator per database: no automatic failover and no sharding yet.
 - Unfinished tasks are held in memory: 1 GB is enough for a little over 200,000 waiting three-block workflows.
-- The SDK is in Rust only. Version 0.1: the API may still change.
+- The Java, Python and Go SDKs are installed from this repository, not from Maven Central or PyPI yet.
+- Version 0.1: the API may still change.
 
 Next steps are in the [development plan](docs/DEVELOPMENT_PLAN.md).
 
@@ -239,6 +265,7 @@ cargo clippy --workspace --all-targets
 | `crates/wo-store` | PostgreSQL storage and migrations |
 | `crates/wo-server` | HTTP API, metrics, the `wo-server` binary |
 | `crates/wo-sdk` | Rust client and worker |
+| `sdks/` | Java, Python and Go SDKs and the test they share |
 | `crates/wo-telemetry` | Logging and OpenTelemetry setup |
 | `crates/wo-bench` | Load generator |
 | `crates/demo-client`, `crates/mongo-demo` | Example clients |

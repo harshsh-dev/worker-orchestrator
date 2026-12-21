@@ -1,0 +1,258 @@
+package wo
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// setup runs against a real orchestrator: ORCH_URL, and API_TOKEN if it has one.
+func setup(t *testing.T) (context.Context, *Client, *Worker) {
+	if os.Getenv("ORCH_URL") == "" {
+		t.Skip("needs ORCH_URL")
+	}
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	client := ClientFromEnv()
+	queue := fmt.Sprintf("go-%d", time.Now().UnixNano())
+	config := QueueConfig{RetryBackoffMs: 10, LeaseMs: 1000, MaxAttempts: 3}
+	if err := client.ConfigureQueue(ctx, queue, config); err != nil {
+		t.Fatal(err)
+	}
+	return ctx, client, NewWorker(client, queue)
+}
+
+// start returns a function that stops the worker and gives Run's answer.
+func start(t *testing.T, w *Worker) func() error {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+	stop := sync.OnceValue(func() error { cancel(); return <-done })
+	t.Cleanup(func() { stop() })
+	return stop
+}
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPlanPassesInputPayloadAndResults(t *testing.T) {
+	ctx, client, w := setup(t)
+	number := func(from func(any) error) int {
+		var n int
+		check(t, from(&n))
+		return n
+	}
+	result := func(e *Execution, block string) int {
+		return number(func(v any) error { return e.Result(block, v) })
+	}
+	w.On("a", func(_ context.Context, e *Execution) (any, error) { return number(e.Input) + 1, nil })
+	w.On("b", func(_ context.Context, e *Execution) (any, error) { return result(e, "a") * number(e.Payload), nil })
+	w.On("c", func(_ context.Context, e *Execution) (any, error) { return result(e, "a") * 100, nil })
+	w.On("d", func(_ context.Context, e *Execution) (any, error) { return []int{result(e, "b"), result(e, "c")}, nil })
+	w.On(w.queue, func(_ context.Context, e *Execution) (any, error) { return number(e.Input) + number(e.Payload), nil })
+	start(t, w)
+	task, err := client.Run(ctx, Request{Queue: w.queue, Payload: 1,
+		Plan: Sequence(Block("a"), Parallel(Block("b", Payload(10)), Block("c")), Block("d"))})
+	check(t, err)
+	var d []int
+	check(t, task.BlockResult("d", &d))
+	if !reflect.DeepEqual(d, []int{20, 200}) || !task.Created {
+		t.Fatal(d, task)
+	}
+	plain, err := client.Run(ctx, Request{Queue: w.queue, Payload: 4})
+	check(t, err)
+	if string(plain.Result) != "8" {
+		t.Fatal(string(plain.Result))
+	}
+}
+
+func TestErrorsAreRetriedButFatalOnesAreNot(t *testing.T) {
+	ctx, client, w := setup(t)
+	var tries atomic.Int32
+	w.On("flaky", func(_ context.Context, e *Execution) (any, error) {
+		tries.Add(1)
+		switch e.Attempt {
+		case 1:
+			return nil, errors.New("not\x00yet")
+		case 2:
+			panic("oops")
+		}
+		return "ok", nil
+	})
+	w.On("fatal", func(context.Context, *Execution) (any, error) {
+		tries.Add(1)
+		return nil, fmt.Errorf("load: %w", Fatal(errors.New("no such order")))
+	})
+	w.On("bad", func(context.Context, *Execution) (any, error) { return func() {}, nil })
+	start(t, w)
+	_, err := client.Run(ctx, Request{Queue: w.queue, Plan: Block("flaky")})
+	check(t, err)
+	if tries.Swap(0) != 3 {
+		t.Fatal("expected 3 tries")
+	}
+	for block, want := range map[string]string{"fatal": "no such order", "bad": "not JSON", "nobody": "no handler"} {
+		_, err := client.Run(ctx, Request{Queue: w.queue, Plan: Sequence(Block(block), Block("flaky"))})
+		var failed *TaskFailedError
+		if !errors.As(err, &failed) || !strings.Contains(failed.Task.Error, want) {
+			t.Fatal(block, err)
+		}
+	}
+	if tries.Load() != 1 {
+		t.Fatal("a fatal error was tried again")
+	}
+}
+
+func TestSubBlocksResume(t *testing.T) {
+	ctx, client, w := setup(t)
+	var ran []string
+	step := func(out string) func(string) (string, error) {
+		return func(key string) (string, error) { ran = append(ran, key); return out, nil }
+	}
+	w.On(w.queue, func(ctx context.Context, e *Execution) (any, error) {
+		first, err := SubBlock(ctx, e, "pick", step("picked"))
+		if err != nil {
+			return nil, err
+		}
+		if e.Attempt == 1 {
+			return nil, errors.New("crash")
+		}
+		second, err := SubBlock(ctx, e, "pack", step("packed"))
+		return first + second, err
+	})
+	start(t, w)
+	task, err := client.Run(ctx, Request{Queue: w.queue})
+	check(t, err)
+	want := []string{task.ID + ":pick", task.ID + ":pack"}
+	if string(task.Result) != `"pickedpacked"` || !reflect.DeepEqual(ran, want) {
+		t.Fatal(string(task.Result), ran)
+	}
+}
+
+func TestHeartbeatsKeepALongTask(t *testing.T) {
+	ctx, client, w := setup(t)
+	w.On(w.queue, func(_ context.Context, e *Execution) (any, error) {
+		time.Sleep(2500 * time.Millisecond) // the lease is 1 s
+		return e.Attempt, nil
+	})
+	start(t, w)
+	task, err := client.Run(ctx, Request{Queue: w.queue})
+	check(t, err)
+	if string(task.Result) != "1" {
+		t.Fatal(string(task.Result))
+	}
+}
+
+func TestCancelReachesTheHandler(t *testing.T) {
+	ctx, client, w := setup(t)
+	started, stopped := make(chan struct{}), make(chan struct{})
+	w.On(w.queue, func(ctx context.Context, _ *Execution) (any, error) {
+		close(started)
+		<-ctx.Done()
+		close(stopped)
+		return nil, ctx.Err()
+	})
+	start(t, w)
+	short, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	task, err := client.Run(short, Request{Queue: w.queue})
+	if !errors.Is(err, context.DeadlineExceeded) || task == nil {
+		t.Fatal(task, err)
+	}
+	<-started
+	_, err = client.Cancel(ctx, task.ID)
+	check(t, err)
+	select {
+	case <-stopped:
+	case <-ctx.Done():
+		t.Fatal("the handler was not told")
+	}
+}
+
+func TestOneKeyRunsInOrder(t *testing.T) {
+	ctx, client, w := setup(t)
+	var busy atomic.Int32
+	var seen []int
+	done := make(chan struct{})
+	w.On(w.queue, func(_ context.Context, e *Execution) (any, error) {
+		if busy.Add(1) > 1 {
+			t.Error("two at once")
+		}
+		defer busy.Add(-1)
+		var n int
+		err := e.Payload(&n)
+		time.Sleep(5 * time.Millisecond)
+		seen = append(seen, n)
+		if n == 19 {
+			close(done)
+		}
+		return nil, err
+	})
+	start(t, w)
+	var last *Task
+	for i := range [20]struct{}{} {
+		var err error
+		last, err = client.Submit(ctx, Request{Queue: w.queue, Payload: i, ConcurrencyKey: "k",
+			IdempotencyKey: fmt.Sprint(w.queue, i)})
+		check(t, err)
+	}
+	again, err := client.Submit(ctx, Request{Queue: w.queue, IdempotencyKey: fmt.Sprint(w.queue, 19)})
+	check(t, err)
+	if again.ID != last.ID || again.Created {
+		t.Fatal("a second task was made")
+	}
+	<-done
+	for i, n := range seen {
+		if i != n {
+			t.Fatal(seen)
+		}
+	}
+}
+
+func TestRunFinishesRunningWorkAtTheEnd(t *testing.T) {
+	ctx, client, w := setup(t)
+	started := make(chan struct{})
+	w.On(w.queue, func(ctx context.Context, _ *Execution) (any, error) {
+		close(started)
+		time.Sleep(500 * time.Millisecond)
+		return "done", ctx.Err()
+	})
+	stop := start(t, w)
+	task, err := client.Submit(ctx, Request{Queue: w.queue})
+	check(t, err)
+	<-started
+	check(t, stop())
+	task, err = client.Get(ctx, task.ID)
+	check(t, err)
+	if string(task.Result) != `"done"` {
+		t.Fatal(task)
+	}
+}
+
+func TestClientErrors(t *testing.T) {
+	ctx, client, w := setup(t)
+	var e *APIError
+	if _, err := client.Submit(ctx, Request{Queue: "not a queue"}); !errors.As(err, &e) || e.Status != 400 {
+		t.Fatal(err)
+	}
+	if _, err := client.Submit(ctx, Request{Queue: w.queue, Payload: func() {}}); err == nil {
+		t.Fatal("a function is not JSON")
+	}
+	if os.Getenv("API_TOKEN") != "" {
+		_, err := NewClient(os.Getenv("ORCH_URL"), WithToken("wrong")).Get(ctx, "x")
+		if !errors.As(err, &e) || e.Status != 401 {
+			t.Fatal(err)
+		}
+	}
+}
