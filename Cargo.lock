@@ -371,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "demo-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rand 0.10.5",
  "serde_json",
@@ -1242,7 +1242,7 @@ dependencies = [
 
 [[package]]
 name = "mongo-demo"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "futures",
@@ -3251,7 +3251,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wo-bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "tokio",
@@ -3260,7 +3260,7 @@ dependencies = [
 
 [[package]]
 name = "wo-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3270,7 +3270,7 @@ dependencies = [
 
 [[package]]
 name = "wo-sdk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "opentelemetry",
  "reqwest",
@@ -3285,7 +3285,7 @@ dependencies = [
 
 [[package]]
 name = "wo-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "mimalloc",
@@ -3308,7 +3308,7 @@ dependencies = [
 
 [[package]]
 name = "wo-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "sqlx",
@@ -3321,7 +3321,7 @@ dependencies = [
 
 [[package]]
 name = "wo-telemetry"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "opentelemetry",
  "opentelemetry-appender-tracing",
