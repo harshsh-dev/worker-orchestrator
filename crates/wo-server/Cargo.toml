@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 axum = "0.8.9"
+mimalloc = "0.1.52"
 opentelemetry = "0.33.1"
 prometheus = "0.14.0"
 serde = { version = "1.0.230", features = ["derive"] }

@@ -10,6 +10,10 @@ use wo_core::{QueueConfig, Scheduler};
 use wo_server::api;
 use wo_server::state::AppState;
 
+/// The system allocator keeps the memory of a backlog long after the backlog is gone.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name)
         .ok()

@@ -263,6 +263,19 @@ fn invalid_queue_name_is_rejected() {
     assert!(matches!(s.submit(bad, now), Err(Error::Invalid(_))));
 }
 
+#[test]
+fn memory_for_many_tasks_is_given_back_after_retention() {
+    let (mut s, now) = sched(1);
+    for _ in 0..20_000 {
+        let id = s.submit(req(), now).unwrap().0.id;
+        s.cancel(id, now).unwrap();
+    }
+    s.drain_changes();
+    s.tick(now + Duration::from_secs(61));
+    assert_eq!(s.task_count(), 0);
+    assert!(s.spare_slots() < 5_000, "{} slots kept", s.spare_slots());
+}
+
 pub(crate) mod persistence {
     use std::collections::HashMap;
 

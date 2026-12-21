@@ -971,3 +971,66 @@ fn a_block_created_again_after_a_crash_keeps_its_id() {
     all.dedup();
     assert_eq!(all.len(), 4);
 }
+
+#[test]
+fn finished_tasks_stay_queryable_and_stored_in_full_after_compaction() {
+    let (mut s, now) = sched();
+    let mut db = Fake::default();
+    let step = Step::Block(BlockSpec {
+        name: "a".into(),
+        payload: json!({"in": 1}),
+        ..BlockSpec::default()
+    });
+    let req = SubmitRequest {
+        payload: json!({"order": 7}),
+        idempotency_key: Some("once".into()),
+        ..task(Step::sequence([step, block("b")]))
+    };
+    let id = s.submit(req.clone(), now).unwrap().0.id;
+    db.apply(s.drain_changes());
+    let mut runs = Vec::new();
+    for _ in 0..2 {
+        let b = s.poll("q", 1, now).pop().unwrap();
+        assert_eq!(b.task_payload, json!({"order": 7}));
+        s.complete(b.id, b.lease_token, ok(json!({"out": 2})), now)
+            .unwrap();
+        runs.push(b.id);
+    }
+    let before: Vec<_> = [id, runs[0], runs[1]].map(|i| s.get(i).unwrap()).into();
+    db.apply(s.drain_changes()); // compacts
+    let stored = db.graphs[&id].clone();
+    assert_eq!(stored.payload, json!({"order": 7}));
+    assert_eq!(stored.state, TaskState::Succeeded);
+
+    // Late calls change neither the views nor the stored record.
+    s.cancel(id, now).unwrap();
+    s.cancel(runs[0], now).unwrap();
+    assert!(!s.submit(req.clone(), now).unwrap().1, "deduplicated");
+    db.apply(s.drain_changes());
+    assert_eq!(db.graphs[&id], stored);
+
+    // The full record still restores, twice in a row.
+    let mut r = db.restore(now);
+    db.apply(r.drain_changes());
+    let mut r = db.restore(now);
+    assert!(!r.submit(req, now).unwrap().1, "deduplicated");
+    for s in [&s, &r] {
+        let after: Vec<_> = [id, runs[0], runs[1]].map(|i| s.get(i).unwrap()).into();
+        assert_eq!(after, before);
+    }
+}
+
+#[test]
+fn a_decided_task_with_a_running_block_is_stored_in_full_when_it_stops() {
+    let (mut s, now, [t1, _], leased) = two_keyed_parallel_tasks(Join::All);
+    let mut db = Fake::default();
+    s.cancel(t1, now).unwrap();
+    db.apply(s.drain_changes());
+    for b in leased {
+        s.complete(b.id, b.lease_token, fatal(), now).unwrap();
+    }
+    db.apply(s.drain_changes());
+    let g = &db.graphs[&t1];
+    assert!(g.block_states.iter().all(|b| *b == BlockState::Cancelled));
+    assert!(matches!(&g.plan, Step::Parallel(p) if p.steps.len() == 2));
+}
