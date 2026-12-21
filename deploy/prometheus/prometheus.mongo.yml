@@ -19,6 +19,19 @@ scrape_configs:
         type: A
         port: 9100
         refresh_interval: 5s
+  # Lien management demo (docker-compose.lien.yml).
+  - job_name: cbs
+    dns_sd_configs:
+      - names: ["cbs"]
+        type: A
+        port: 9100
+        refresh_interval: 5s
+  - job_name: lien-worker
+    dns_sd_configs:
+      - names: ["lien-worker"]
+        type: A
+        port: 9100
+        refresh_interval: 5s
   # CPU and memory per container: scripts/docker_stats_exporter.py on the host.
   - job_name: containers
     static_configs:

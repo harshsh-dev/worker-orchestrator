@@ -47,6 +47,7 @@ docker compose -f deploy/docker-compose.yml up --build
 | --- | --- |
 | Grafana dashboard "Worker Orchestrator" (no login) | http://localhost:3000 |
 | Grafana: every workflow, its timeline and logs ([how](docs/WORKFLOW_UI.md)) | http://localhost:3000/d/workflows |
+| [docs/LIENS.md](docs/LIENS.md) | Demo: bank liens, ordered per account, in two services |
 | Jaeger traces | http://localhost:16686 |
 | Prometheus | http://localhost:9090 |
 | Orchestrator API | http://localhost:8080 |

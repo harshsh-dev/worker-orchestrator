@@ -1,0 +1,100 @@
+# Two bank services on the orchestrator, on top of docker-compose.yml and
+# docker-compose.mongo.yml (limits, metrics):
+#   scripts/e2e_lien.sh up              start everything
+#   scripts/e2e_lien.sh load 20000 2000 send 20,000 operations on 2,000 accounts, check all
+# See docs/LIENS.md.
+
+x-lien-env: &lien-env
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+  OTEL_TRACES_SAMPLER: parentbased_traceidratio
+  OTEL_TRACES_SAMPLER_ARG: ${TRACE_SHARE:-1}
+  RUST_LOG: info
+  ORCH_URL: http://orchestrator:8080
+  MONGO_URL: mongodb://lien-mongo:27017/?replicaSet=rs0
+  LMS_URL: http://lms:8090
+  CBS_URL: http://cbs:9100
+
+services:
+  # A replica set of one: transactions over two collections need one.
+  lien-mongo:
+    image: mongo:8
+    # A worker killed inside a transaction leaves it open, and with it the account blocked.
+    # MongoDB ends it after 60 s by default; 5 s is less than the workers' lease of 10 s, so
+    # the first retry finds the account free.
+    command:
+      - mongod
+      - --replSet=rs0
+      - --bind_ip_all
+      - --wiredTigerCacheSizeGB=0.25
+      - --setParameter=transactionLifetimeLimitSeconds=5
+      - --quiet
+    cpus: 1
+    mem_limit: 768m
+    healthcheck:
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - |
+          try { rs.status() } catch (e) { rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "lien-mongo:27017" }] }) }
+          quit(db.hello().isWritablePrimary ? 0 : 1)
+      interval: 60s
+      timeout: 20s
+      start_period: 60s
+      start_interval: 2s
+
+  # Central banking system: slow (50 to 150 ms) and failing for 2% of the requests.
+  cbs:
+    image: worker-orchestrator:dev
+    command: ["lien-demo", "cbs"]
+    environment:
+      <<: *lien-env
+      OTEL_SERVICE_NAME: cbs
+    ports: ["8091:9100"]
+    cpus: 1
+    mem_limit: 128m
+    depends_on:
+      lien-mongo: { condition: service_healthy }
+    restart: unless-stopped
+
+  # Lien management system: the API.
+  lms:
+    image: worker-orchestrator:dev
+    command: ["lien-demo", "lms"]
+    environment:
+      <<: *lien-env
+      OTEL_SERVICE_NAME: lms
+      # Most CBS calls at once, whatever the number of workers.
+      CBS_LIMIT: ${CBS_LIMIT:-200}
+    ports: ["8090:8090"]
+    cpus: 0.5
+    mem_limit: 128m
+    depends_on:
+      lien-mongo: { condition: service_healthy }
+      orchestrator: { condition: service_started }
+    restart: unless-stopped
+
+  lien-worker:
+    image: worker-orchestrator:dev
+    command: ["lien-demo", "worker"]
+    environment:
+      <<: *lien-env
+      OTEL_SERVICE_NAME: lien-worker
+    cpus: 0.5
+    mem_limit: 128m
+    deploy:
+      replicas: ${LIEN_WORKERS:-3}
+    depends_on: [lms, cbs]
+    restart: unless-stopped
+
+  lien-load:
+    image: worker-orchestrator:dev
+    profiles: ["load"]
+    entrypoint: ["lien-demo"]
+    environment:
+      <<: *lien-env
+      OTEL_SERVICE_NAME: lien-load
+      OTEL_TRACES_SAMPLER_ARG: ${LOAD_TRACE_SHARE:-1}
+    cpus: 1
+    mem_limit: 256m

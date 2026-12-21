@@ -1217,6 +1217,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "lien-demo"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures",
+ "mongodb",
+ "prometheus",
+ "rand 0.10.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-opentelemetry",
+ "wo-sdk",
+ "wo-telemetry",
+]
+
+[[package]]
 name = "litemap"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
