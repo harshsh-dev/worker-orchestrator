@@ -561,7 +561,10 @@ impl Scheduler {
             .or_insert_with(|| QueueState::new(default_config));
         let max_attempts = new.max_attempts.unwrap_or(queue.config.max_attempts).max(1);
 
-        let id = Uuid::new_v4();
+        let id = match new.parent {
+            Some((task, block)) => block_run_id(task, block),
+            None => Uuid::new_v4(),
+        };
         // Blocks of a multi-block task take the task's place in line, so work already
         // started finishes ahead of tasks submitted after it.
         let seq = match new.seq {
@@ -1722,6 +1725,15 @@ struct NewTask {
     block: Option<String>,
     /// Ordering position; `None` takes the next one.
     seq: Option<u64>,
+}
+
+/// Id of a block's execution, derived from its task. A worker can start a block before the
+/// change that created it is committed; if the orchestrator crashes in between, the block is
+/// created again and must get the same id, because sub-block idempotency keys contain it.
+///
+/// Task ids are random, so flipping a few low bits stays unique across tasks.
+fn block_run_id(task: TaskId, block: usize) -> TaskId {
+    Uuid::from_u128(task.as_u128() ^ (block as u128 + 1))
 }
 
 fn validate_name(name: &str) -> Result<(), Error> {

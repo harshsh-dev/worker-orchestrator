@@ -932,3 +932,42 @@ fn a_task_that_got_its_key_in_time_is_not_expired() {
     s.tick(now + Duration::from_millis(600));
     assert_eq!(s.get(t2).unwrap().state, TaskState::Succeeded);
 }
+
+#[test]
+fn a_block_created_again_after_a_crash_keeps_its_id() {
+    let (mut s, now) = sched();
+    let mut db = Fake::default();
+    let plan = Step::sequence([
+        block("a"),
+        Step::parallel([block("b"), block("c")]),
+        block("d"),
+    ]);
+    let id = s.submit(task(plan), now).unwrap().0.id;
+    let a = s.poll("q", 1, now).pop().unwrap();
+    db.apply(s.drain_changes());
+
+    // a completes and workers start b and c, but the crash comes before the commit.
+    let finish_a = |s: &mut Scheduler| {
+        s.complete(a.id, a.lease_token, ok(Value::Null), now)
+            .unwrap();
+        s.poll("q", 10, now)
+    };
+    let lost = finish_a(&mut s);
+    drop(s);
+    // Lease tokens restart from the clock, so a restart takes at least a millisecond.
+    std::thread::sleep(Duration::from_millis(5));
+    let mut r = db.restore(now);
+    let again = finish_a(&mut r);
+    let ids = |l: &[LeasedTask]| l.iter().map(|t| t.id).collect::<Vec<_>>();
+    assert_eq!(names(&lost), ["b", "c"]);
+    assert_eq!(ids(&lost), ids(&again), "same idempotency keys");
+
+    // The worker of the lost execution is fenced off, even though the id is the same.
+    let stale = r.complete(lost[0].id, lost[0].lease_token, ok(Value::Null), now);
+    assert_eq!(stale.unwrap_err(), Error::LeaseLost(lost[0].id));
+
+    let mut all = vec![id, a.id, lost[0].id, lost[1].id];
+    all.sort();
+    all.dedup();
+    assert_eq!(all.len(), 4);
+}
