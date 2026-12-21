@@ -2,8 +2,8 @@
 //! is refused instead of blocking every later write.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
@@ -22,16 +22,22 @@ use wo_store::{PgStore, Store};
 
 /// Answers 503 to the first `failures` completion reports.
 struct Outage {
-    failures: AtomicU32,
+    failures: Mutex<u32>,
     /// Apply the report before failing, as when only the response is lost.
     applied: bool,
 }
 
+impl Outage {
+    fn take(&self) -> bool {
+        let mut left = self.failures.lock().unwrap();
+        let fail = *left > 0;
+        *left = left.saturating_sub(1);
+        fail
+    }
+}
+
 async fn outage(State(o): State<Arc<Outage>>, req: Request, next: Next) -> Response {
-    let hit = req.uri().path().ends_with("/complete")
-        && o.failures
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok();
+    let hit = req.uri().path().ends_with("/complete") && o.take();
     if !hit {
         return next.run(req).await;
     }
@@ -72,7 +78,7 @@ impl Handler for Work {
 /// Runs one task to its end; returns it and how often the handler ran.
 async fn run_one(payload: &str, failures: u32, applied: bool) -> (TaskView, u32) {
     let o = Outage {
-        failures: AtomicU32::new(failures),
+        failures: Mutex::new(failures),
         applied,
     };
     let client = serve(AppState::in_memory(scheduler()), o).await;
@@ -145,7 +151,7 @@ async fn unstorable_input_does_not_block_the_store() {
         .unwrap();
     store.load().await.unwrap();
     let o = Outage {
-        failures: AtomicU32::new(0),
+        failures: Mutex::new(0),
         applied: false,
     };
     let client = serve(AppState::with_store(scheduler(), store), o).await;

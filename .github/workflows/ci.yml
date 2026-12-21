@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A newer push to the same pull request replaces the run in progress.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  lint:
+    name: Format and clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: lint-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: lint-${{ runner.os }}-
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: tests
+            name: Tests on Postgres
+            command: cargo test --workspace --locked
+          - id: crash
+            name: Crash test
+            command: cargo test --release --locked -p wo-server --test blocks_crash -- --ignored --nocapture
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: wo
+          POSTGRES_PASSWORD: wo
+          POSTGRES_DB: wo
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U wo"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      # Without this the Postgres tests skip themselves.
+      DATABASE_URL: postgres://wo:wo@localhost:5432/wo
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ matrix.id }}-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ matrix.id }}-${{ runner.os }}-
+      - run: ${{ matrix.command }}

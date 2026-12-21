@@ -87,7 +87,8 @@ fails, `error` names the first failed block. `wait_ms` waits for the whole task.
 - **Task key**: `concurrency_key` on a task with a plan is held from its first block to the end of its
   last. Tasks with the same key run one whole task at a time (up to the queue's `max_per_key`), in
   arrival order; different keys run in parallel. A task that is decided early (fail-fast, `any`,
-  `at_least`, cancel) keeps its key until its cancelled blocks have stopped on their workers. The task shows `queued` while it waits for its key.
+  `at_least`, cancel) keeps its key until its cancelled blocks have stopped on their workers. The task shows `queued` while it waits for its key,
+  and ends as `expired` if its `start_deadline_ms` passes first.
 - **Block key**: `concurrency_key` on a block limits only that block on its queue, for example one call at
   a time to a fragile downstream.
 

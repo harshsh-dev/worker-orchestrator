@@ -852,3 +852,122 @@ fn retention_does_not_forget_a_task_that_still_holds_its_key() {
     s.tick(at + Duration::from_secs(61));
     assert!(s.get(t1).is_none(), "forgotten once the key is free");
 }
+
+/// A task holding key `k` and one waiting for it with a 500 ms start deadline.
+fn waiting_with_deadline() -> (Scheduler, Instant, TaskId, TaskId) {
+    let (mut s, now) = sched();
+    let t1 = s.submit(keyed_task("k"), now).unwrap().0.id;
+    let req = SubmitRequest {
+        start_deadline_ms: Some(500),
+        ..keyed_task("k")
+    };
+    let t2 = s.submit(req, now).unwrap().0.id;
+    (s, now, t1, t2)
+}
+
+fn assert_expired(s: &Scheduler, id: TaskId) {
+    let v = s.get(id).unwrap();
+    assert_eq!(v.state, TaskState::Expired);
+    assert_eq!(v.error.as_deref(), Some("start deadline passed"));
+    let blocks = v.blocks.unwrap();
+    assert!(blocks.iter().all(|b| b.state == BlockState::Skipped));
+}
+
+#[test]
+fn a_task_waiting_for_its_key_expires_at_its_start_deadline() {
+    for restart in [false, true] {
+        let (mut s, now, t1, t2) = waiting_with_deadline();
+        let t3 = s.submit(keyed_task("k"), now).unwrap().0.id;
+        if restart {
+            let mut db = Fake::default();
+            db.apply(s.drain_changes());
+            s = db.restore(now);
+        }
+        s.tick(now + Duration::from_millis(400));
+        assert_eq!(s.get(t2).unwrap().state, TaskState::Queued);
+        s.drain_events();
+        let late = now + Duration::from_millis(600);
+        s.tick(late);
+        assert_expired(&s, t2);
+        let finished = |e: &Event| matches!(e, Event::TaskFinished { id, state: TaskState::Expired, .. } if *id == t2);
+        assert_eq!(s.drain_events().iter().filter(|e| finished(e)).count(), 1);
+        assert_eq!(
+            s.get(t3).unwrap().state,
+            TaskState::Queued,
+            "t1 has the key"
+        );
+        run_all(&mut s, late);
+        for id in [t1, t3] {
+            assert_eq!(s.get(id).unwrap().state, TaskState::Succeeded);
+        }
+        assert_expired(&s, t2);
+    }
+}
+
+#[test]
+fn a_key_freed_after_the_deadline_does_not_start_the_late_task() {
+    // The key is freed before any tick notices the deadline.
+    let (mut s, now, t1, t2) = waiting_with_deadline();
+    let t3 = s.submit(keyed_task("k"), now).unwrap().0.id;
+    run_all(&mut s, now + Duration::from_millis(600));
+    assert_eq!(s.get(t1).unwrap().state, TaskState::Succeeded);
+    assert_expired(&s, t2);
+    assert_eq!(s.get(t3).unwrap().state, TaskState::Succeeded);
+
+    // Everything was down while the deadline passed.
+    let (mut s, now, t1, t2) = waiting_with_deadline();
+    let mut db = Fake::default();
+    db.apply(s.drain_changes());
+    let saved = db.graphs.get_mut(&t2).unwrap();
+    saved.start_deadline_ms = saved.start_deadline_ms.map(|ms| ms - 5_000);
+    let r = db.restore(now);
+    assert_eq!(r.get(t1).unwrap().state, TaskState::Running);
+    assert_expired(&r, t2);
+}
+
+#[test]
+fn a_task_that_got_its_key_in_time_is_not_expired() {
+    let (mut s, now, _, t2) = waiting_with_deadline();
+    run_all(&mut s, now + Duration::from_millis(100));
+    s.tick(now + Duration::from_millis(600));
+    assert_eq!(s.get(t2).unwrap().state, TaskState::Succeeded);
+}
+
+#[test]
+fn a_block_created_again_after_a_crash_keeps_its_id() {
+    let (mut s, now) = sched();
+    let mut db = Fake::default();
+    let plan = Step::sequence([
+        block("a"),
+        Step::parallel([block("b"), block("c")]),
+        block("d"),
+    ]);
+    let id = s.submit(task(plan), now).unwrap().0.id;
+    let a = s.poll("q", 1, now).pop().unwrap();
+    db.apply(s.drain_changes());
+
+    // a completes and workers start b and c, but the crash comes before the commit.
+    let finish_a = |s: &mut Scheduler| {
+        s.complete(a.id, a.lease_token, ok(Value::Null), now)
+            .unwrap();
+        s.poll("q", 10, now)
+    };
+    let lost = finish_a(&mut s);
+    drop(s);
+    // Lease tokens restart from the clock, so a restart takes at least a millisecond.
+    std::thread::sleep(Duration::from_millis(5));
+    let mut r = db.restore(now);
+    let again = finish_a(&mut r);
+    let ids = |l: &[LeasedTask]| l.iter().map(|t| t.id).collect::<Vec<_>>();
+    assert_eq!(names(&lost), ["b", "c"]);
+    assert_eq!(ids(&lost), ids(&again), "same idempotency keys");
+
+    // The worker of the lost execution is fenced off, even though the id is the same.
+    let stale = r.complete(lost[0].id, lost[0].lease_token, ok(Value::Null), now);
+    assert_eq!(stale.unwrap_err(), Error::LeaseLost(lost[0].id));
+
+    let mut all = vec![id, a.id, lost[0].id, lost[1].id];
+    all.sort();
+    all.dedup();
+    assert_eq!(all.len(), 4);
+}

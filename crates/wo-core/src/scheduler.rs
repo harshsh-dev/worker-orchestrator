@@ -561,7 +561,10 @@ impl Scheduler {
             .or_insert_with(|| QueueState::new(default_config));
         let max_attempts = new.max_attempts.unwrap_or(queue.config.max_attempts).max(1);
 
-        let id = Uuid::new_v4();
+        let id = match new.parent {
+            Some((task, block)) => block_run_id(task, block),
+            None => Uuid::new_v4(),
+        };
         // Blocks of a multi-block task take the task's place in line, so work already
         // started finishes ahead of tasks submitted after it.
         let seq = match new.seq {
@@ -713,6 +716,9 @@ impl Scheduler {
                 .or_default();
             if gate.active >= limit {
                 gate.waiting.push_back(id);
+                if let Some(deadline) = g.start_deadline {
+                    self.deadlines.insert((deadline, id));
+                }
                 return;
             }
             gate.active += 1;
@@ -741,19 +747,18 @@ impl Scheduler {
             return;
         };
         gate.active = gate.active.saturating_sub(1);
-        // Skip tasks cancelled while they waited.
+        // Skip tasks cancelled or expired while they waited, including those whose
+        // deadline passed since the last tick.
+        let mut late = Vec::new();
         let next = loop {
-            match gate.waiting.pop_front() {
-                Some(next)
-                    if self
-                        .graphs
-                        .get(&next)
-                        .is_some_and(|g| g.state == TaskState::Queued) =>
-                {
-                    break Some(next);
-                }
-                Some(_) => {}
-                None => break None,
+            let Some(next) = gate.waiting.pop_front() else {
+                break None;
+            };
+            match self.graphs.get(&next) {
+                Some(g) if g.state != TaskState::Queued => {}
+                Some(g) if g.start_deadline.is_some_and(|d| d <= now) => late.push(next),
+                Some(_) => break Some(next),
+                None => {}
             }
         };
         match next {
@@ -769,6 +774,22 @@ impl Scheduler {
             }
             None => {}
         }
+        for id in late {
+            self.expire_graph(id, now);
+        }
+    }
+
+    /// Ends a task whose start deadline passed while it waited for its key.
+    fn expire_graph(&mut self, id: TaskId, now: Instant) {
+        let Some(g) = self.graphs.get_mut(&id) else {
+            return;
+        };
+        if g.state != TaskState::Queued {
+            return;
+        }
+        g.graph.cancel(); // nothing started, so this only marks the blocks skipped
+        g.error = Some("start deadline passed".into());
+        self.close_graph(id, TaskState::Expired, now);
     }
 
     /// Re-evaluates a task's plan and carries out what it decides.
@@ -828,12 +849,12 @@ impl Scheduler {
         if g.state.is_terminal() {
             return;
         }
-        g.state = match status {
+        let state = match status {
             _ if g.cancel_requested => TaskState::Cancelled,
             NodeStatus::Succeeded => TaskState::Succeeded,
             NodeStatus::Failed | NodeStatus::Running => TaskState::Failed,
         };
-        if g.state == TaskState::Failed && g.error.is_none() {
+        if state == TaskState::Failed && g.error.is_none() {
             g.error = g
                 .graph
                 .blocks()
@@ -849,6 +870,15 @@ impl Scheduler {
                     )
                 });
         }
+        self.close_graph(id, state, now);
+    }
+
+    /// Moves a multi-block task to a terminal state and frees its key if it is idle.
+    fn close_graph(&mut self, id: TaskId, state: TaskState, now: Instant) {
+        let Some(g) = self.graphs.get_mut(&id) else {
+            return;
+        };
+        g.state = state;
         g.finished_at = Some(now);
         self.dirty_graphs.insert(id);
         self.finished_graphs.push_back((now, id));
@@ -1408,6 +1438,9 @@ impl Scheduler {
                     Some("start deadline passed".into()),
                     now,
                 );
+            } else {
+                // Only does something for a multi-block task still waiting for its key.
+                self.expire_graph(id, now);
             }
         }
 
@@ -1624,7 +1657,15 @@ impl Scheduler {
         }
         // Waiting multi-block tasks come last: starting one submits its first blocks.
         for id in queued_graphs {
-            s.admit_graph(id, now);
+            if s.graphs
+                .get(&id)
+                .and_then(|g| g.start_deadline)
+                .is_some_and(|d| d <= now)
+            {
+                s.expire_graph(id, now);
+            } else {
+                s.admit_graph(id, now);
+            }
         }
         Ok(s)
     }
@@ -1684,6 +1725,15 @@ struct NewTask {
     block: Option<String>,
     /// Ordering position; `None` takes the next one.
     seq: Option<u64>,
+}
+
+/// Id of a block's execution, derived from its task. A worker can start a block before the
+/// change that created it is committed; if the orchestrator crashes in between, the block is
+/// created again and must get the same id, because sub-block idempotency keys contain it.
+///
+/// Task ids are random, so flipping a few low bits stays unique across tasks.
+fn block_run_id(task: TaskId, block: usize) -> TaskId {
+    Uuid::from_u128(task.as_u128() ^ (block as u128 + 1))
 }
 
 fn validate_name(name: &str) -> Result<(), Error> {
