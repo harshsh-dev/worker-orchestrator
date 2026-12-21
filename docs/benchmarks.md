@@ -73,5 +73,9 @@ Three runs: restart in about 100 ms, all 2,000 tasks succeeded within 1.9 s afte
 checkpoint had not committed at the kill; the idempotency key handed to each sub-block is for exactly
 this case. Workers kept their leases across the restart.
 
+A second test in the same file kills the server while 50 clients are submitting, with commits slowed to
+20 ms, and lets them resubmit with the same idempotency keys. None of the 3,000 tasks may run under two
+execution ids. Before workers had to wait for a task's submit to commit, 49 to 50 of them did.
+
 Same thing on the Docker stack under the demo load (20% of requests are 4-block orders): `docker kill`
 of the orchestrator, restored 68,990 executions and 8,739 tasks with plans in 617 ms; no task failed.

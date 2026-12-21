@@ -486,3 +486,31 @@ fn values_the_store_cannot_hold_are_refused() {
     );
     assert_eq!(done.unwrap().state, TaskState::Succeeded);
 }
+
+#[test]
+fn poll_can_pass_over_recent_submits() {
+    let now = Instant::now();
+    let mut s = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
+    let mut submit = |priority| {
+        let req = SubmitRequest {
+            queue: "q".into(),
+            priority,
+            ..SubmitRequest::default()
+        };
+        let id = s.submit(req, now).unwrap().0.id;
+        (id, s.last_submit_seq())
+    };
+    let (low, _) = submit(1);
+    let (high, up_to) = submit(5);
+    let (late_high, _) = submit(5);
+    let (late_top, _) = submit(9);
+    let (late_low, last) = submit(1);
+
+    let mut poll = |up_to| {
+        let leased = s.poll_submitted("q", 10, up_to, now);
+        leased.iter().map(|t| t.id).collect::<Vec<_>>()
+    };
+    assert!(poll(0).is_empty());
+    assert_eq!(poll(up_to), [high, low], "later submits do not block these");
+    assert_eq!(poll(last), [late_top, late_high, late_low]);
+}
