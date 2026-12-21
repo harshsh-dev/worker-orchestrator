@@ -12,7 +12,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use sqlx::Connection;
-use wo_core::Scheduler;
+use wo_core::{QueueConfig, Scheduler};
 use wo_sdk::{
     Client, Handler, HandlerError, SubmitRequest, TaskContext, TaskState, TaskView, Worker,
     WorkerConfig,
@@ -176,4 +176,55 @@ async fn unstorable_input_does_not_block_the_store() {
     }
     // Acknowledged only once committed, so this fails if the writer is stuck.
     client.submit(&req(json!(1), key(2_048))).await.unwrap();
+}
+
+#[tokio::test]
+async fn with_a_token_only_its_holders_can_use_the_api() {
+    let sched = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
+    let app = api::router_with_token(AppState::in_memory(sched), Some("s3cret".into()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let request = SubmitRequest {
+        queue: "q".into(),
+        ..SubmitRequest::default()
+    };
+
+    let open = Client::new(&base).unwrap();
+    for client in [
+        open.clone(),
+        open.clone().with_token("s3cre").unwrap(),
+        open.clone().with_token("s3cret2").unwrap(),
+    ] {
+        let err = client.submit(&request).await.unwrap_err().to_string();
+        assert!(err.contains("401"), "{err}");
+    }
+    let client = open.with_token("s3cret").unwrap();
+    let task = client.submit(&request).await.unwrap();
+    assert_eq!(client.get(task.id).await.unwrap().id, task.id);
+    assert_eq!(client.queues().await.unwrap().len(), 1);
+    assert!(!format!("{client:?}").contains("s3cret"));
+
+    for path in ["healthz", "metrics"] {
+        let r = reqwest::get(format!("{base}/{path}")).await.unwrap();
+        assert_eq!(r.status(), 200, "{path} needs no token");
+    }
+}
+
+#[tokio::test]
+async fn polling_made_up_queues_adds_no_metrics() {
+    let sched = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
+    let st = AppState::in_memory(sched);
+    let app = api::router(std::sync::Arc::clone(&st));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/workers/poll", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for i in 0..3 {
+        let body = serde_json::json!({ "queue": format!("junk{i}"), "max_tasks": 1 });
+        let r = reqwest::Client::new().post(&url).json(&body).send().await;
+        assert_eq!(r.unwrap().status(), 200);
+    }
+    let page = st.metrics.render();
+    assert!(!page.contains("junk"), "{page}");
+    assert!(page.contains("(unknown)"));
 }

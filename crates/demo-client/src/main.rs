@@ -215,7 +215,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _telemetry = wo_telemetry::init("demo-client");
     let cfg = Config::from_env();
     tracing::info!(?cfg, "demo client starting");
-    let client = Client::new(&cfg.url)?;
+    let client = Client::from_env(&cfg.url)?;
 
     // Wait for the orchestrator, then set the queue's concurrency limit.
     let queue_config = QueueConfig {

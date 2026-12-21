@@ -48,7 +48,7 @@ pub async fn orders() -> Result<Collection<Document>, AnyError> {
 }
 
 pub fn orchestrator() -> Result<wo_sdk::Client, wo_sdk::ClientError> {
-    wo_sdk::Client::new(env("ORCH_URL", "http://localhost:8080".to_owned()))
+    wo_sdk::Client::from_env(env("ORCH_URL", "http://localhost:8080".to_owned()))
 }
 
 #[tokio::main]

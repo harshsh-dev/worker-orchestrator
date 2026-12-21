@@ -1,5 +1,6 @@
 //! Worker orchestrator server.
 
+use std::future::IntoFuture;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,10 @@ use wo_server::state::AppState;
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// How long requests in progress, mostly workers waiting for tasks, may go on at shutdown.
+/// Well below the 10 s `docker stop` allows, so the final flush still happens.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+
 fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name)
         .ok()
@@ -24,6 +29,15 @@ fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     let _telemetry = wo_telemetry::init("wo-orchestrator");
+
+    let token = std::env::var("API_TOKEN").ok();
+    if token.as_ref().is_some_and(|t| t.trim().is_empty()) {
+        // Do not run open by accident when the secret was not filled in.
+        return Err(std::io::Error::other("API_TOKEN is set but empty"));
+    }
+    if token.is_none() {
+        tracing::warn!("API_TOKEN not set: anyone who can reach this port can use the API");
+    }
 
     let bind = std::env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into());
     let default_config = QueueConfig {
@@ -93,9 +107,23 @@ async fn main() -> std::io::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     tracing::info!(%bind, "orchestrator listening");
-    axum::serve(listener, api::router(Arc::clone(&state)))
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let stopping = Arc::new(tokio::sync::Notify::new());
+    let signal = {
+        let stopping = Arc::clone(&stopping);
+        async move {
+            shutdown_signal().await;
+            stopping.notify_one();
+        }
+    };
+    let app = api::router_with_token(Arc::clone(&state), token);
+    let server = axum::serve(listener, app).with_graceful_shutdown(signal);
+    tokio::select! {
+        served = server.into_future() => served?,
+        () = async {
+            stopping.notified().await;
+            tokio::time::sleep(SHUTDOWN_GRACE).await;
+        } => tracing::info!("closing requests still in progress"),
+    }
     ticker.abort();
     if state.flush().await.is_err() {
         tracing::error!("final flush to the store did not complete");

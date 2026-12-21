@@ -2,6 +2,7 @@
 #   docker compose -f deploy/docker-compose.yml up --build
 # Grafana http://localhost:3000 (dashboard "Worker Orchestrator"), Jaeger http://localhost:16686,
 # Prometheus http://localhost:9090, orchestrator API http://localhost:8080
+# Ports are open to this machine only: Grafana has no login and the passwords are defaults.
 name: worker-orchestrator
 
 x-otel-env: &otel-env
@@ -24,7 +25,7 @@ services:
       # Remove to run in memory only (nothing survives a restart).
       DATABASE_URL: postgres://wo:wo@postgres:5432/wo
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     depends_on:
       - otel-collector
       - postgres
@@ -66,7 +67,7 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
 
   otel-collector:
     image: otel/opentelemetry-collector-contrib:latest
@@ -74,8 +75,8 @@ services:
     volumes:
       - ./otel/collector.yaml:/etc/otelcol/config.yaml:ro
     ports:
-      - "4317:4317"
-      - "4318:4318"
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
     depends_on:
       - jaeger
       - loki
@@ -88,14 +89,14 @@ services:
       - ./loki/loki.yaml:/etc/loki/loki.yaml:ro
       - lokidata:/loki
     ports:
-      - "3100:3100"
+      - "127.0.0.1:3100:3100"
 
   jaeger:
     image: jaegertracing/jaeger:latest
     # Traces are kept in memory: the oldest go once there are this many.
     command: ["--set=extensions.jaeger_storage.backends.some_storage.memory.max_traces=15000"]
     ports:
-      - "16686:16686"
+      - "127.0.0.1:16686:16686"
 
   prometheus:
     image: prom/prometheus:latest
@@ -106,7 +107,7 @@ services:
     volumes:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
 
   grafana:
     image: grafana/grafana:latest
@@ -119,7 +120,7 @@ services:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       - prometheus
       - jaeger

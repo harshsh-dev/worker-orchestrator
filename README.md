@@ -33,7 +33,18 @@ memory. Migrations run on start.
 | --- | --- | --- |
 | `DATABASE_URL` | unset (in memory) | PostgreSQL connection string |
 | `DATABASE_POOL_SIZE` | 8 | Connection pool size |
+| `API_TOKEN` | unset (open) | If set, every `/v1` request must send `Authorization: Bearer <token>` |
 | `RETENTION_SECS` | 300 | How long finished tasks are kept (memory and database) |
+
+## Security
+
+- Set `API_TOKEN` to a long random value, for example from `openssl rand -hex 32`. Without it anyone who can
+  reach the port can submit, read and cancel tasks. In the SDK use `Client::new(url)?.with_token(token)?`, or
+  `Client::from_env(url)?` to read `API_TOKEN`. There is one token for everything, no users or roles.
+- The server speaks plain HTTP. Put a TLS proxy in front of it when traffic leaves a trusted network.
+- `/healthz` and `/metrics` need no token. Metrics contain queue names, no payloads.
+- Payloads, results and errors are stored unencrypted in PostgreSQL, and task errors go to the logs.
+- The compose stack is for local use: default passwords, Grafana without login, ports on 127.0.0.1 only.
 
 ## Run the demo stack
 

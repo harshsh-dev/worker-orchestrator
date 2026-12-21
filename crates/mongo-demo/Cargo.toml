@@ -6,7 +6,8 @@ edition.workspace = true
 [dependencies]
 axum = "0.8.9"
 futures = "0.3"
-mongodb = "3"
+# Without "dns-resolver" (only for mongodb+srv:// addresses): its hickory has known vulnerabilities.
+mongodb = { version = "3", default-features = false, features = ["compat-3-0-0", "rustls-tls"] }
 prometheus = "0.14.0"
 rand = "0.10.5"
 reqwest = { version = "0.13.5", default-features = false, features = ["json"] }
