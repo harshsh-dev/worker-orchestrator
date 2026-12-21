@@ -1,0 +1,13 @@
+[package]
+name = "wo-bench"
+version.workspace = true
+edition.workspace = true
+description = "Load generator that measures submit throughput/latency and end-to-end task throughput."
+
+[dependencies]
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["full"] }
+wo-sdk = { version = "0.1.0", path = "../wo-sdk" }
+
+[lints]
+workspace = true

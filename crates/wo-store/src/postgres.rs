@@ -1,0 +1,345 @@
+use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
+use sqlx::{Row, types::Json};
+use wo_core::{Change, GraphRecord, QueueConfig, TaskRecord, TaskState};
+
+use crate::{Snapshot, Store, StoreError};
+
+/// PostgreSQL store. Batches are written in one transaction with array-based upserts,
+/// so a batch of thousands of changes costs a handful of round trips.
+#[derive(Clone, Debug)]
+pub struct PgStore {
+    pool: PgPool,
+}
+
+impl PgStore {
+    /// Connects and runs migrations.
+    pub async fn connect(url: &str, max_connections: u32) -> Result<Self, StoreError> {
+        let pool = PgPoolOptions::new()
+            .max_connections(max_connections)
+            .connect(url)
+            .await?;
+        sqlx::migrate!("./migrations").run(&pool).await?;
+        Ok(Self { pool })
+    }
+
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+}
+
+fn i64_of(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn u64_of(v: i64) -> u64 {
+    u64::try_from(v).unwrap_or(0)
+}
+
+fn parse_state(s: &str) -> Option<TaskState> {
+    Some(match s {
+        "queued" => TaskState::Queued,
+        "running" => TaskState::Running,
+        "retry_wait" => TaskState::RetryWait,
+        "succeeded" => TaskState::Succeeded,
+        "failed" => TaskState::Failed,
+        "cancelled" => TaskState::Cancelled,
+        "expired" => TaskState::Expired,
+        _ => return None,
+    })
+}
+
+fn record_from_row(row: &PgRow) -> Result<TaskRecord, StoreError> {
+    let id: uuid::Uuid = row.try_get("id")?;
+    let state: String = row.try_get("state")?;
+    let corrupt = |reason: String| StoreError::Corrupt {
+        id: id.to_string(),
+        reason,
+    };
+    let priority: i16 = row.try_get("priority")?;
+    let attempt: i32 = row.try_get("attempt")?;
+    let max_attempts: i32 = row.try_get("max_attempts")?;
+    Ok(TaskRecord {
+        id,
+        queue: row.try_get("queue")?,
+        state: parse_state(&state).ok_or_else(|| corrupt(format!("unknown state {state}")))?,
+        payload: row.try_get::<Json<serde_json::Value>, _>("payload")?.0,
+        concurrency_key: row.try_get("concurrency_key")?,
+        idempotency_key: row.try_get("idempotency_key")?,
+        priority: u8::try_from(priority).map_err(|e| corrupt(e.to_string()))?,
+        attempt: u32::try_from(attempt).map_err(|e| corrupt(e.to_string()))?,
+        max_attempts: u32::try_from(max_attempts).map_err(|e| corrupt(e.to_string()))?,
+        seq: u64_of(row.try_get("seq")?),
+        created_at_ms: u64_of(row.try_get("created_at_ms")?),
+        start_deadline_ms: row
+            .try_get::<Option<i64>, _>("start_deadline_ms")?
+            .map(u64_of),
+        retry_at_ms: row.try_get::<Option<i64>, _>("retry_at_ms")?.map(u64_of),
+        lease_token: row.try_get::<Option<i64>, _>("lease_token")?.map(u64_of),
+        lease_expires_ms: row
+            .try_get::<Option<i64>, _>("lease_expires_ms")?
+            .map(u64_of),
+        cancel_requested: row.try_get("cancel_requested")?,
+        result: row
+            .try_get::<Option<Json<serde_json::Value>>, _>("result")?
+            .map(|j| j.0),
+        error: row.try_get("error")?,
+        trace_context: row.try_get("trace_context")?,
+        finished_at_ms: row.try_get::<Option<i64>, _>("finished_at_ms")?.map(u64_of),
+        parent_id: row.try_get("parent_id")?,
+        block: row.try_get("block")?,
+        checkpoints: row
+            .try_get::<Json<Vec<wo_core::Checkpoint>>, _>("checkpoints")?
+            .0,
+    })
+}
+
+/// Column-oriented batch for an UNNEST upsert.
+#[derive(Default)]
+struct Columns {
+    id: Vec<uuid::Uuid>,
+    queue: Vec<String>,
+    state: Vec<String>,
+    payload: Vec<String>,
+    concurrency_key: Vec<Option<String>>,
+    idempotency_key: Vec<Option<String>>,
+    priority: Vec<i16>,
+    attempt: Vec<i32>,
+    max_attempts: Vec<i32>,
+    seq: Vec<i64>,
+    created_at_ms: Vec<i64>,
+    start_deadline_ms: Vec<Option<i64>>,
+    retry_at_ms: Vec<Option<i64>>,
+    lease_token: Vec<Option<i64>>,
+    lease_expires_ms: Vec<Option<i64>>,
+    cancel_requested: Vec<bool>,
+    result: Vec<Option<String>>,
+    error: Vec<Option<String>>,
+    trace_context: Vec<Option<String>>,
+    finished_at_ms: Vec<Option<i64>>,
+    parent_id: Vec<Option<uuid::Uuid>>,
+    block: Vec<Option<String>>,
+    checkpoints: Vec<String>,
+}
+
+impl Columns {
+    fn push(&mut self, r: &TaskRecord) {
+        self.id.push(r.id);
+        self.queue.push(r.queue.clone());
+        self.state.push(r.state.as_str().to_owned());
+        self.payload.push(r.payload.to_string());
+        self.concurrency_key.push(r.concurrency_key.clone());
+        self.idempotency_key.push(r.idempotency_key.clone());
+        self.priority.push(i16::from(r.priority));
+        self.attempt
+            .push(i32::try_from(r.attempt).unwrap_or(i32::MAX));
+        self.max_attempts
+            .push(i32::try_from(r.max_attempts).unwrap_or(i32::MAX));
+        self.seq.push(i64_of(r.seq));
+        self.created_at_ms.push(i64_of(r.created_at_ms));
+        self.start_deadline_ms.push(r.start_deadline_ms.map(i64_of));
+        self.retry_at_ms.push(r.retry_at_ms.map(i64_of));
+        self.lease_token.push(r.lease_token.map(i64_of));
+        self.lease_expires_ms.push(r.lease_expires_ms.map(i64_of));
+        self.cancel_requested.push(r.cancel_requested);
+        self.result.push(r.result.as_ref().map(ToString::to_string));
+        self.error.push(r.error.clone());
+        self.trace_context.push(r.trace_context.clone());
+        self.finished_at_ms.push(r.finished_at_ms.map(i64_of));
+        self.parent_id.push(r.parent_id);
+        self.block.push(r.block.clone());
+        self.checkpoints
+            .push(serde_json::to_string(&r.checkpoints).unwrap_or_else(|_| "[]".into()));
+    }
+}
+
+const UPSERT_TASKS: &str = r"
+INSERT INTO wo_tasks (
+    id, queue, state, payload, concurrency_key, idempotency_key, priority, attempt, max_attempts,
+    seq, created_at_ms, start_deadline_ms, retry_at_ms, lease_token, lease_expires_ms,
+    cancel_requested, result, error, trace_context, finished_at_ms, parent_id, block, checkpoints,
+    updated_at)
+SELECT id, queue, state, payload::jsonb, concurrency_key, idempotency_key, priority, attempt,
+    max_attempts, seq, created_at_ms, start_deadline_ms, retry_at_ms, lease_token, lease_expires_ms,
+    cancel_requested, result::jsonb, error, trace_context, finished_at_ms, parent_id, block,
+    checkpoints::jsonb, now()
+FROM UNNEST(
+    $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::smallint[],
+    $8::int[], $9::int[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[],
+    $14::bigint[], $15::bigint[], $16::bool[], $17::text[], $18::text[], $19::text[], $20::bigint[],
+    $21::uuid[], $22::text[], $23::text[]
+) AS u(id, queue, state, payload, concurrency_key, idempotency_key, priority, attempt,
+    max_attempts, seq, created_at_ms, start_deadline_ms, retry_at_ms, lease_token,
+    lease_expires_ms, cancel_requested, result, error, trace_context, finished_at_ms,
+    parent_id, block, checkpoints)
+ON CONFLICT (id) DO UPDATE SET
+    state = EXCLUDED.state,
+    attempt = EXCLUDED.attempt,
+    retry_at_ms = EXCLUDED.retry_at_ms,
+    lease_token = EXCLUDED.lease_token,
+    lease_expires_ms = EXCLUDED.lease_expires_ms,
+    cancel_requested = EXCLUDED.cancel_requested,
+    result = EXCLUDED.result,
+    error = EXCLUDED.error,
+    finished_at_ms = EXCLUDED.finished_at_ms,
+    checkpoints = EXCLUDED.checkpoints,
+    updated_at = now()
+";
+
+const UPSERT_GRAPHS: &str = r"
+INSERT INTO wo_task_graphs (id, queue, state, idempotency_key, created_at_ms, finished_at_ms,
+    record, updated_at)
+SELECT id, queue, state, idempotency_key, created_at_ms, finished_at_ms, record::jsonb, now()
+FROM UNNEST($1::uuid[], $2::text[], $3::text[], $4::text[], $5::bigint[], $6::bigint[], $7::text[])
+    AS u(id, queue, state, idempotency_key, created_at_ms, finished_at_ms, record)
+ON CONFLICT (id) DO UPDATE SET
+    state = EXCLUDED.state,
+    finished_at_ms = EXCLUDED.finished_at_ms,
+    record = EXCLUDED.record,
+    updated_at = now()
+";
+
+/// Column-oriented batch of graph snapshots.
+#[derive(Default)]
+struct GraphColumns {
+    id: Vec<uuid::Uuid>,
+    queue: Vec<String>,
+    state: Vec<String>,
+    idempotency_key: Vec<Option<String>>,
+    created_at_ms: Vec<i64>,
+    finished_at_ms: Vec<Option<i64>>,
+    record: Vec<String>,
+}
+
+impl GraphColumns {
+    fn push(&mut self, r: &GraphRecord) -> Result<(), StoreError> {
+        let record = serde_json::to_string(r).map_err(|e| StoreError::Corrupt {
+            id: r.id.to_string(),
+            reason: e.to_string(),
+        })?;
+        self.id.push(r.id);
+        self.queue.push(r.queue.clone());
+        self.state.push(r.state.as_str().to_owned());
+        self.idempotency_key.push(r.idempotency_key.clone());
+        self.created_at_ms.push(i64_of(r.created_at_ms));
+        self.finished_at_ms.push(r.finished_at_ms.map(i64_of));
+        self.record.push(record);
+        Ok(())
+    }
+}
+
+impl Store for PgStore {
+    async fn load(&self) -> Result<Snapshot, StoreError> {
+        let queues = sqlx::query("SELECT name, config FROM wo_queues")
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|row| {
+                Ok((
+                    row.try_get::<String, _>("name")?,
+                    row.try_get::<Json<QueueConfig>, _>("config")?.0,
+                ))
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()?;
+        let rows = sqlx::query("SELECT * FROM wo_tasks ORDER BY seq")
+            .fetch_all(&self.pool)
+            .await?;
+        let tasks = rows
+            .iter()
+            .map(record_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        let graphs = sqlx::query("SELECT record FROM wo_task_graphs ORDER BY created_at_ms")
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|row| Ok(row.try_get::<Json<GraphRecord>, _>("record")?.0))
+            .collect::<Result<Vec<_>, sqlx::Error>>()?;
+        Ok(Snapshot {
+            queues,
+            tasks,
+            graphs,
+        })
+    }
+
+    async fn apply(&self, changes: &[Change]) -> Result<(), StoreError> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut deletes = Vec::new();
+        let mut graph_deletes = Vec::new();
+        let mut cols = Columns::default();
+        let mut graphs = GraphColumns::default();
+        let mut tx = self.pool.begin().await?;
+        for c in changes {
+            match c {
+                Change::UpsertQueue { name, config } => {
+                    sqlx::query(
+                        "INSERT INTO wo_queues (name, config) VALUES ($1, $2)
+                         ON CONFLICT (name) DO UPDATE SET config = EXCLUDED.config, updated_at = now()",
+                    )
+                    .bind(name)
+                    .bind(Json(config))
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                Change::DeleteTask(id) => deletes.push(*id),
+                Change::UpsertTask(r) => cols.push(r),
+                Change::DeleteGraph(id) => graph_deletes.push(*id),
+                Change::UpsertGraph(r) => graphs.push(r)?,
+            }
+        }
+        if !graph_deletes.is_empty() {
+            sqlx::query("DELETE FROM wo_task_graphs WHERE id = ANY($1)")
+                .bind(&graph_deletes)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if !graphs.id.is_empty() {
+            sqlx::query(UPSERT_GRAPHS)
+                .bind(&graphs.id)
+                .bind(&graphs.queue)
+                .bind(&graphs.state)
+                .bind(&graphs.idempotency_key)
+                .bind(&graphs.created_at_ms)
+                .bind(&graphs.finished_at_ms)
+                .bind(&graphs.record)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if !deletes.is_empty() {
+            sqlx::query("DELETE FROM wo_tasks WHERE id = ANY($1)")
+                .bind(&deletes)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if !cols.id.is_empty() {
+            sqlx::query(UPSERT_TASKS)
+                .bind(&cols.id)
+                .bind(&cols.queue)
+                .bind(&cols.state)
+                .bind(&cols.payload)
+                .bind(&cols.concurrency_key)
+                .bind(&cols.idempotency_key)
+                .bind(&cols.priority)
+                .bind(&cols.attempt)
+                .bind(&cols.max_attempts)
+                .bind(&cols.seq)
+                .bind(&cols.created_at_ms)
+                .bind(&cols.start_deadline_ms)
+                .bind(&cols.retry_at_ms)
+                .bind(&cols.lease_token)
+                .bind(&cols.lease_expires_ms)
+                .bind(&cols.cancel_requested)
+                .bind(&cols.result)
+                .bind(&cols.error)
+                .bind(&cols.trace_context)
+                .bind(&cols.finished_at_ms)
+                .bind(&cols.parent_id)
+                .bind(&cols.block)
+                .bind(&cols.checkpoints)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}

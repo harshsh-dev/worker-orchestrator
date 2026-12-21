@@ -27,6 +27,12 @@ pub struct Metrics {
     key_blocked: IntGaugeVec,
     retry_wait: IntGaugeVec,
     tasks_in_memory: IntGauge,
+    task_graphs_finished: IntCounterVec,
+    task_graph_time: HistogramVec,
+    checkpoints: IntCounterVec,
+    store_writes: IntCounterVec,
+    store_write_time: HistogramVec,
+    store_batch_size: HistogramVec,
 }
 
 fn counter(registry: &Registry, name: &str, help: &str, labels: &[&str]) -> IntCounterVec {
@@ -57,6 +63,12 @@ fn histogram(registry: &Registry, name: &str, help: &str, labels: &[&str]) -> Hi
         .register(Box::new(h.clone()))
         .unwrap_or_else(|e| panic!("cannot register {name}: {e}"));
     h
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Metrics {
@@ -130,6 +142,52 @@ impl Metrics {
             ),
             retry_wait: gauge(&r, "queue_retry_wait", "Tasks waiting for retry backoff"),
             tasks_in_memory,
+            task_graphs_finished: counter(
+                &r,
+                "task_graphs_finished_total",
+                "Multi-block tasks reaching a terminal state",
+                &["state"],
+            ),
+            task_graph_time: histogram(
+                &r,
+                "task_graph_total_seconds",
+                "Time from submit to terminal state of multi-block tasks",
+                &["state"],
+            ),
+            checkpoints: counter(
+                &r,
+                "checkpoints_total",
+                "Sub-block checkpoints recorded",
+                &["queue"],
+            ),
+            store_writes: counter(
+                &r,
+                "store_writes_total",
+                "Store transactions by result",
+                &["result"],
+            ),
+            store_write_time: histogram(
+                &r,
+                "store_write_seconds",
+                "Time to commit one store batch",
+                &[],
+            ),
+            store_batch_size: {
+                let h = HistogramVec::new(
+                    HistogramOpts::new(
+                        "store_batch_changes",
+                        "Changes merged into one store transaction",
+                    )
+                    .buckets(vec![
+                        1.0, 5.0, 10.0, 50.0, 100.0, 500.0, 1_000.0, 5_000.0, 20_000.0,
+                    ]),
+                    &[],
+                )
+                .unwrap_or_else(|e| panic!("invalid metric: {e}"));
+                r.register(Box::new(h.clone()))
+                    .unwrap_or_else(|e| panic!("cannot register: {e}"));
+                h
+            },
             registry: r,
         }
     }
@@ -164,6 +222,32 @@ impl Metrics {
                     .with_label_values(&labels)
                     .observe(total_time.as_secs_f64());
             }
+            Event::TaskFinished {
+                state, total_time, ..
+            } => {
+                self.task_graphs_finished
+                    .with_label_values(&[state.as_str()])
+                    .inc();
+                self.task_graph_time
+                    .with_label_values(&[state.as_str()])
+                    .observe(total_time.as_secs_f64());
+            }
+            Event::Checkpointed { queue } => self.checkpoints.with_label_values(&[queue]).inc(),
+        }
+    }
+
+    pub fn record_store_write(&self, changes: usize, took: std::time::Duration, ok: bool) {
+        self.store_writes
+            .with_label_values(&[if ok { "ok" } else { "error" }])
+            .inc();
+        if ok {
+            self.store_write_time
+                .with_label_values(&[] as &[&str])
+                .observe(took.as_secs_f64());
+            #[allow(clippy::cast_precision_loss)]
+            self.store_batch_size
+                .with_label_values(&[] as &[&str])
+                .observe(changes as f64);
         }
     }
 

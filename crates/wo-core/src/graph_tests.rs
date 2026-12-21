@@ -1,0 +1,854 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+use crate::plan::{Graph, NodeStatus};
+use crate::tests::persistence::Fake;
+use crate::{
+    BlockSpec, BlockState, Error, Event, Join, LeasedTask, OnFailure, Outcome, ParallelSpec,
+    QueueConfig, Scheduler, Step, SubmitRequest, TaskId, TaskState,
+};
+
+fn block(name: &str) -> Step {
+    Step::Block(BlockSpec {
+        name: name.into(),
+        ..BlockSpec::default()
+    })
+}
+
+fn par(steps: Vec<Step>, join: Join, on_failure: OnFailure) -> Step {
+    Step::Parallel(ParallelSpec {
+        steps,
+        join,
+        on_failure,
+    })
+}
+
+fn idx(g: &Graph, names: &[usize]) -> Vec<String> {
+    names.iter().map(|&i| g.blocks()[i].name.clone()).collect()
+}
+
+fn started(g: &mut Graph) -> Vec<String> {
+    let a = g.advance();
+    idx(g, &a.start)
+}
+
+// ---------- the pure plan state machine ----------
+
+#[test]
+fn sequence_runs_one_block_at_a_time() {
+    let mut g = Graph::compile(&Step::Sequence(vec![block("a"), block("b"), block("c")])).unwrap();
+    let a = g.advance();
+    assert_eq!(idx(&g, &a.start), ["a"]);
+    assert!(g.advance().start.is_empty(), "nothing new while a runs");
+    g.block_finished(0, BlockState::Succeeded);
+    assert_eq!(started(&mut g), ["b"]);
+    g.block_finished(1, BlockState::Failed);
+    let end = g.advance();
+    assert_eq!(end.finished, Some(NodeStatus::Failed));
+    assert_eq!(g.states()[2], BlockState::Skipped, "c never runs");
+}
+
+#[test]
+fn parallel_all_starts_together_and_waits_for_every_branch() {
+    let mut g = Graph::compile(&Step::Sequence(vec![
+        par(vec![block("a"), block("b")], Join::All, OnFailure::FailFast),
+        block("c"),
+    ]))
+    .unwrap();
+    assert_eq!(started(&mut g), ["a", "b"]);
+    g.block_finished(0, BlockState::Succeeded);
+    assert!(g.advance().start.is_empty());
+    g.block_finished(1, BlockState::Succeeded);
+    assert_eq!(started(&mut g), ["c"]);
+    g.block_finished(2, BlockState::Succeeded);
+    assert_eq!(g.advance().finished, Some(NodeStatus::Succeeded));
+}
+
+#[test]
+fn fail_fast_cancels_running_branches_and_skips_pending_ones() {
+    let mut g = Graph::compile(&par(
+        vec![block("a"), Step::Sequence(vec![block("b1"), block("b2")])],
+        Join::All,
+        OnFailure::FailFast,
+    ))
+    .unwrap();
+    g.advance();
+    g.block_finished(0, BlockState::Failed);
+    let r = g.advance();
+    assert_eq!(r.finished, Some(NodeStatus::Failed));
+    assert_eq!(idx(&g, &r.cancel), ["b1"]);
+    assert_eq!(g.states()[2], BlockState::Skipped);
+}
+
+#[test]
+fn wait_all_lets_branches_finish_before_failing() {
+    let mut g = Graph::compile(&par(
+        vec![block("a"), Step::Sequence(vec![block("b1"), block("b2")])],
+        Join::All,
+        OnFailure::WaitAll,
+    ))
+    .unwrap();
+    g.advance();
+    g.block_finished(0, BlockState::Failed);
+    let r = g.advance();
+    assert_eq!(r.finished, None, "still waiting for branch b");
+    assert!(r.cancel.is_empty());
+    g.block_finished(1, BlockState::Succeeded);
+    assert_eq!(started(&mut g), ["b2"], "the branch runs to its end");
+    g.block_finished(2, BlockState::Succeeded);
+    assert_eq!(g.advance().finished, Some(NodeStatus::Failed));
+}
+
+#[test]
+fn any_takes_the_first_success_and_cancels_the_rest() {
+    let mut g = Graph::compile(&par(
+        vec![block("a"), block("b"), block("c")],
+        Join::Any,
+        OnFailure::FailFast,
+    ))
+    .unwrap();
+    g.advance();
+    g.block_finished(0, BlockState::Failed);
+    assert_eq!(g.advance().finished, None, "one failure is fine for any");
+    g.block_finished(2, BlockState::Succeeded);
+    let r = g.advance();
+    assert_eq!(r.finished, Some(NodeStatus::Succeeded));
+    assert_eq!(idx(&g, &r.cancel), ["b"]);
+}
+
+#[test]
+fn at_least_fails_once_the_quorum_is_out_of_reach() {
+    let mut g = Graph::compile(&par(
+        vec![block("a"), block("b"), block("c")],
+        Join::AtLeast(2),
+        OnFailure::FailFast,
+    ))
+    .unwrap();
+    g.advance();
+    g.block_finished(0, BlockState::Failed);
+    assert_eq!(g.advance().finished, None);
+    g.block_finished(1, BlockState::Failed);
+    let r = g.advance();
+    assert_eq!(r.finished, Some(NodeStatus::Failed));
+    assert_eq!(idx(&g, &r.cancel), ["c"]);
+}
+
+#[test]
+fn a_decided_group_never_flips() {
+    // Outer any over an inner fail-fast group; a late success inside the decided inner
+    // group must not count.
+    let mut g = Graph::compile(&par(
+        vec![
+            par(vec![block("a"), block("b")], Join::All, OnFailure::FailFast),
+            block("c"),
+        ],
+        Join::Any,
+        OnFailure::FailFast,
+    ))
+    .unwrap();
+    g.advance();
+    g.block_finished(0, BlockState::Failed);
+    let r = g.advance();
+    assert_eq!(idx(&g, &r.cancel), ["b"]);
+    assert_eq!(r.finished, None, "c can still win");
+    // b's worker finished before it saw the cancel.
+    g.block_finished(1, BlockState::Succeeded);
+    assert_eq!(g.advance().finished, None, "inner group stays failed");
+    g.block_finished(2, BlockState::Failed);
+    assert_eq!(g.advance().finished, Some(NodeStatus::Failed));
+}
+
+#[test]
+fn invalid_plans_are_rejected() {
+    let bad = [
+        Step::Sequence(vec![]),
+        Step::Sequence(vec![block("a"), block("a")]),
+        par(vec![block("a")], Join::AtLeast(2), OnFailure::FailFast),
+        par(vec![block("a")], Join::AtLeast(0), OnFailure::FailFast),
+        block("has space"),
+    ];
+    for plan in bad {
+        assert!(
+            matches!(Graph::compile(&plan), Err(Error::Invalid(_))),
+            "{plan:?}"
+        );
+    }
+}
+
+#[test]
+fn plan_json_shape() {
+    let plan: Step = serde_json::from_value(json!({
+        "sequence": [
+            {"block": {"name": "validate"}},
+            {"parallel": {"steps": [{"block": {"name": "a", "queue": "q2"}}, {"block": {"name": "b"}}],
+                          "join": {"at_least": 1}, "on_failure": "wait_all"}},
+            {"block": {"name": "settle", "payload": {"x": 1}}}
+        ]
+    }))
+    .unwrap();
+    let g = Graph::compile(&plan).unwrap();
+    assert_eq!(g.blocks().len(), 4);
+    assert_eq!(g.blocks()[1].queue.as_deref(), Some("q2"));
+}
+
+// ---------- the scheduler running plans ----------
+
+fn sched() -> (Scheduler, Instant) {
+    let mut s = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
+    for q in ["q", "q2"] {
+        s.configure_queue(
+            q,
+            QueueConfig {
+                max_running: 10,
+                lease_ms: 1_000,
+                retry_backoff_ms: 100,
+                max_attempts: 2,
+                ..QueueConfig::default()
+            },
+        )
+        .unwrap();
+    }
+    (s, Instant::now())
+}
+
+fn task(plan: Step) -> SubmitRequest {
+    SubmitRequest {
+        queue: "q".into(),
+        payload: json!({"account": "A1"}),
+        plan: Some(plan),
+        ..SubmitRequest::default()
+    }
+}
+
+fn ok(v: Value) -> Outcome {
+    Outcome::Success { result: v }
+}
+
+fn names(leased: &[LeasedTask]) -> Vec<&str> {
+    leased
+        .iter()
+        .map(|t| t.block.as_deref().unwrap_or(""))
+        .collect()
+}
+
+#[test]
+fn blocks_run_on_their_queues_and_see_earlier_results() {
+    let (mut s, now) = sched();
+    let plan = Step::Sequence(vec![
+        block("a"),
+        Step::Block(BlockSpec {
+            name: "b".into(),
+            queue: Some("q2".into()),
+            payload: json!({"step": "b"}),
+            ..BlockSpec::default()
+        }),
+    ]);
+    let (view, created) = s.submit(task(plan), now).unwrap();
+    assert!(created);
+    assert_eq!(view.state, TaskState::Running);
+    let blocks = view.blocks.unwrap();
+    assert_eq!(
+        (blocks[0].state, blocks[1].state),
+        (BlockState::Active, BlockState::Pending)
+    );
+
+    let a = s.poll("q", 10, now);
+    assert_eq!(names(&a), ["a"]);
+    assert_eq!(a[0].parent_id, Some(view.id));
+    assert_eq!(a[0].task_payload, json!({"account": "A1"}));
+    assert!(s.poll("q2", 10, now).is_empty(), "b waits for a");
+    s.complete(a[0].id, a[0].lease_token, ok(json!(1)), now)
+        .unwrap();
+
+    let b = s.poll("q2", 10, now);
+    assert_eq!(names(&b), ["b"]);
+    assert_eq!(b[0].payload, json!({"step": "b"}));
+    assert_eq!(b[0].results.get("a"), Some(&json!(1)));
+    s.complete(b[0].id, b[0].lease_token, ok(json!(2)), now)
+        .unwrap();
+
+    let done = s.get(view.id).unwrap();
+    assert_eq!(done.state, TaskState::Succeeded);
+    assert_eq!(done.result, Some(json!({"a": 1, "b": 2})));
+    assert!(s.drain_events().iter().any(|e| matches!(e,
+        Event::TaskFinished { id, state: TaskState::Succeeded, .. } if *id == view.id)));
+}
+
+#[test]
+fn a_block_uses_its_retries_before_failing_the_task() {
+    let (mut s, now) = sched();
+    let plan = par(
+        vec![block("a"), block("b"), block("c")],
+        Join::All,
+        OnFailure::FailFast,
+    );
+    let id = s.submit(task(plan), now).unwrap().0.id;
+    let leased = s.poll("q", 2, now); // c stays queued
+    let fail = Outcome::Failure {
+        error: "boom".into(),
+        retryable: true,
+    };
+    s.complete(leased[0].id, leased[0].lease_token, fail.clone(), now)
+        .unwrap();
+    assert_eq!(
+        s.get(id).unwrap().state,
+        TaskState::Running,
+        "a is retried first"
+    );
+
+    let later = now + Duration::from_millis(200);
+    s.tick(later);
+    // A retry keeps its place in arrival order, so a runs again before c.
+    let a2 = s.poll("q", 1, later);
+    assert_eq!((names(&a2)[0], a2[0].attempt), ("a", 2));
+    let c = s.poll("q", 1, later);
+    assert_eq!(names(&c), ["c"]);
+    s.complete(a2[0].id, a2[0].lease_token, fail, later)
+        .unwrap();
+
+    let view = s.get(id).unwrap();
+    assert_eq!(view.state, TaskState::Failed);
+    assert_eq!(view.error.as_deref(), Some("block a failed: boom"));
+    // b and c were running: their workers are told to stop.
+    for run in [&leased[1], &c[0]] {
+        let hb = s.heartbeat(run.id, run.lease_token, later).unwrap();
+        assert!(hb.cancel_requested);
+    }
+}
+
+#[test]
+fn cancelling_a_task_cancels_its_blocks() {
+    let (mut s, now) = sched();
+    let plan = Step::Sequence(vec![
+        par(vec![block("a"), block("b")], Join::All, OnFailure::FailFast),
+        block("c"),
+    ]);
+    let id = s.submit(task(plan), now).unwrap().0.id;
+    let a = s.poll("q", 1, now); // b stays queued
+    let view = s.cancel(id, now).unwrap();
+    assert_eq!(view.state, TaskState::Cancelled);
+    let states: Vec<_> = view.blocks.unwrap().iter().map(|b| b.state).collect();
+    assert_eq!(
+        states,
+        [
+            BlockState::Active,
+            BlockState::Cancelled,
+            BlockState::Skipped
+        ]
+    );
+    assert!(
+        s.heartbeat(a[0].id, a[0].lease_token, now)
+            .unwrap()
+            .cancel_requested
+    );
+    // The worker stops; the block ends cancelled and the task stays cancelled.
+    let stop = Outcome::Failure {
+        error: "cancelled".into(),
+        retryable: false,
+    };
+    s.complete(a[0].id, a[0].lease_token, stop, now).unwrap();
+    let view = s.get(id).unwrap();
+    assert_eq!(view.state, TaskState::Cancelled);
+    assert_eq!(view.blocks.unwrap()[0].state, BlockState::Cancelled);
+}
+
+#[test]
+fn submitting_twice_with_one_idempotency_key_returns_the_same_task() {
+    let (mut s, now) = sched();
+    let req = SubmitRequest {
+        idempotency_key: Some("order-7".into()),
+        ..task(block("a"))
+    };
+    let (first, c1) = s.submit(req.clone(), now).unwrap();
+    let (second, c2) = s.submit(req, now).unwrap();
+    assert!(c1 && !c2);
+    assert_eq!(first.id, second.id);
+    assert_eq!(s.poll("q", 10, now).len(), 1, "one block, not two");
+}
+
+// ---------- sub-blocks: checkpoints, fencing, resume ----------
+
+#[test]
+fn checkpoints_are_fenced_by_the_lease_and_resume_the_next_attempt() {
+    let (mut s, now) = sched();
+    let id = s
+        .submit(
+            SubmitRequest {
+                queue: "q".into(),
+                ..SubmitRequest::default()
+            },
+            now,
+        )
+        .unwrap()
+        .0
+        .id;
+    let first = s.poll("q", 1, now).pop().unwrap();
+    assert!(first.checkpoints.is_empty());
+    let ack = s
+        .checkpoint(id, first.lease_token, "reserve", json!({"hold": 9}), now)
+        .unwrap();
+    assert!(ack.recorded);
+    let again = s
+        .checkpoint(id, first.lease_token, "reserve", json!("other"), now)
+        .unwrap();
+    assert!(
+        !again.recorded,
+        "a repeated checkpoint keeps the first output"
+    );
+
+    // The worker stalls past its lease; the task is leased again.
+    let later = now + Duration::from_millis(1_100);
+    s.tick(later);
+    let second = s.poll("q", 1, later).pop().unwrap();
+    assert_eq!(second.attempt, 2);
+    assert!(second.lease_token > first.lease_token);
+    assert_eq!(second.checkpoints.len(), 1);
+    assert_eq!(second.checkpoints[0].output, json!({"hold": 9}));
+
+    // The stale worker wakes up: every write it tries is fenced off.
+    assert_eq!(
+        s.checkpoint(id, first.lease_token, "debit", json!(1), later),
+        Err(Error::LeaseLost(id))
+    );
+    assert_eq!(
+        s.complete(id, first.lease_token, ok(json!("late")), later)
+            .map(|v| v.state),
+        Err(Error::LeaseLost(id))
+    );
+
+    s.checkpoint(id, second.lease_token, "debit", json!(1), later)
+        .unwrap();
+    let done = s
+        .complete(id, second.lease_token, ok(json!("done")), later)
+        .unwrap();
+    assert_eq!(done.state, TaskState::Succeeded);
+    let cps: Vec<_> = done
+        .checkpoints
+        .iter()
+        .map(|c| (c.name.as_str(), c.attempt))
+        .collect();
+    assert_eq!(cps, [("reserve", 1), ("debit", 2)]);
+}
+
+#[test]
+fn a_checkpoint_extends_the_lease() {
+    let (mut s, now) = sched();
+    let id = s.submit(task(block("a")), now).unwrap().0.id;
+    let run = s.poll("q", 1, now).pop().unwrap();
+    let t = now + Duration::from_millis(900);
+    s.checkpoint(run.id, run.lease_token, "x", Value::Null, t)
+        .unwrap();
+    s.tick(now + Duration::from_millis(1_500));
+    assert_eq!(s.get(id).unwrap().state, TaskState::Running);
+    assert_eq!(
+        s.get(run.id).unwrap().state,
+        TaskState::Running,
+        "lease was extended"
+    );
+}
+
+#[test]
+fn a_task_resumes_mid_block_after_an_orchestrator_restart() {
+    let (mut s, now) = sched();
+    let mut db = Fake::default();
+    let plan = Step::Sequence(vec![block("a"), block("b"), block("c")]);
+    let id = s.submit(task(plan), now).unwrap().0.id;
+    let a = s.poll("q", 1, now).pop().unwrap();
+    s.complete(a.id, a.lease_token, ok(json!("A")), now)
+        .unwrap();
+    let b = s.poll("q", 1, now).pop().unwrap();
+    s.checkpoint(b.id, b.lease_token, "step-1", json!(1), now)
+        .unwrap();
+    db.apply(s.drain_changes());
+    assert_eq!(db.graphs.len(), 1);
+    drop(s); // crash
+
+    let mut r = db.restore(now);
+    let view = r.get(id).unwrap();
+    let states: Vec<_> = view.blocks.unwrap().iter().map(|b| b.state).collect();
+    assert_eq!(
+        states,
+        [
+            BlockState::Succeeded,
+            BlockState::Active,
+            BlockState::Pending
+        ]
+    );
+
+    // b's worker died with the old node; its lease runs out and b resumes elsewhere.
+    let later = now + Duration::from_millis(1_100);
+    r.tick(later);
+    let b2 = r.poll("q", 1, later).pop().unwrap();
+    assert_eq!((b2.block.as_deref(), b2.attempt), (Some("b"), 2));
+    assert_eq!(b2.checkpoints[0].name, "step-1");
+    assert_eq!(b2.results.get("a"), Some(&json!("A")));
+    r.complete(b2.id, b2.lease_token, ok(json!("B")), later)
+        .unwrap();
+    let c = r.poll("q", 1, later).pop().unwrap();
+    r.complete(c.id, c.lease_token, ok(json!("C")), later)
+        .unwrap();
+    assert_eq!(r.get(id).unwrap().state, TaskState::Succeeded);
+    db.apply(r.drain_changes());
+    assert_eq!(db.graphs[&id].state, TaskState::Succeeded);
+}
+
+#[test]
+fn finished_tasks_are_forgotten_after_retention() {
+    let (mut s, now) = sched();
+    let id: TaskId = s.submit(task(block("a")), now).unwrap().0.id;
+    let a = s.poll("q", 1, now).pop().unwrap();
+    s.complete(a.id, a.lease_token, ok(Value::Null), now)
+        .unwrap();
+    s.tick(now + Duration::from_secs(61));
+    assert!(s.get(id).is_none());
+    assert_eq!(s.graph_count(), 0);
+    assert!(
+        s.drain_changes()
+            .iter()
+            .any(|c| matches!(c, crate::Change::DeleteGraph(g) if *g == id))
+    );
+}
+
+// ---------- task-level concurrency keys ----------
+
+fn keyed_task(key: &str) -> SubmitRequest {
+    SubmitRequest {
+        concurrency_key: Some(key.into()),
+        ..task(Step::sequence([block("a"), block("b")]))
+    }
+}
+
+fn run_all(s: &mut Scheduler, now: Instant) -> Vec<String> {
+    let mut seen = Vec::new();
+    loop {
+        let leased = s.poll("q", 100, now);
+        if leased.is_empty() {
+            return seen;
+        }
+        for t in leased {
+            seen.push(format!(
+                "{}:{}",
+                t.parent_id.unwrap(),
+                t.block.clone().unwrap()
+            ));
+            s.complete(t.id, t.lease_token, ok(Value::Null), now)
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_task_key_is_held_from_the_first_block_to_the_last() {
+    let (mut s, now) = sched();
+    let t1 = s.submit(keyed_task("acct-1"), now).unwrap().0;
+    let t2 = s.submit(keyed_task("acct-1"), now).unwrap().0;
+    let other = s.submit(keyed_task("acct-2"), now).unwrap().0;
+    assert_eq!(t1.state, TaskState::Running);
+    assert_eq!(
+        t2.state,
+        TaskState::Queued,
+        "same key waits for the whole of t1"
+    );
+    assert_eq!(
+        other.state,
+        TaskState::Running,
+        "other keys run in parallel"
+    );
+
+    // a of t1 and a of `other` run; b of t1 runs before anything of t2.
+    let order = run_all(&mut s, now);
+    let pos = |id: TaskId, b: &str| {
+        order
+            .iter()
+            .position(|x| *x == format!("{id}:{b}"))
+            .unwrap()
+    };
+    assert!(pos(t1.id, "b") < pos(t2.id, "a"), "{order:?}");
+    for id in [t1.id, t2.id, other.id] {
+        assert_eq!(s.get(id).unwrap().state, TaskState::Succeeded);
+    }
+}
+
+#[test]
+fn a_waiting_keyed_task_can_be_cancelled() {
+    let (mut s, now) = sched();
+    let t1 = s.submit(keyed_task("k"), now).unwrap().0;
+    let t2 = s.submit(keyed_task("k"), now).unwrap().0;
+    let t3 = s.submit(keyed_task("k"), now).unwrap().0;
+    assert_eq!(s.cancel(t2.id, now).unwrap().state, TaskState::Cancelled);
+    run_all(&mut s, now);
+    assert_eq!(s.get(t1.id).unwrap().state, TaskState::Succeeded);
+    assert_eq!(
+        s.get(t3.id).unwrap().state,
+        TaskState::Succeeded,
+        "t3 skips the cancelled t2"
+    );
+}
+
+#[test]
+fn keyed_tasks_keep_their_order_across_a_restart() {
+    let (mut s, now) = sched();
+    let mut db = Fake::default();
+    let t1 = s.submit(keyed_task("k"), now).unwrap().0;
+    let t2 = s.submit(keyed_task("k"), now).unwrap().0;
+    let a = s.poll("q", 1, now).pop().unwrap();
+    db.apply(s.drain_changes());
+    drop(s);
+
+    let mut r = db.restore(now);
+    assert_eq!(r.get(t1.id).unwrap().state, TaskState::Running);
+    assert_eq!(r.get(t2.id).unwrap().state, TaskState::Queued);
+    r.complete(a.id, a.lease_token, ok(Value::Null), now)
+        .unwrap();
+    let order = run_all(&mut r, now);
+    assert_eq!(
+        order,
+        [
+            format!("{}:b", t1.id),
+            format!("{}:a", t2.id),
+            format!("{}:b", t2.id)
+        ]
+    );
+}
+
+#[test]
+fn started_tasks_finish_ahead_of_newer_ones() {
+    let mut s = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
+    s.configure_queue(
+        "q",
+        QueueConfig {
+            max_running: 1,
+            ..QueueConfig::default()
+        },
+    )
+    .unwrap();
+    let now = Instant::now();
+    let g = s
+        .submit(task(Step::sequence([block("a"), block("b")])), now)
+        .unwrap()
+        .0;
+    let a = s.poll("q", 1, now).pop().unwrap();
+    // A burst of new work arrives while a runs.
+    for _ in 0..3 {
+        s.submit(
+            SubmitRequest {
+                queue: "q".into(),
+                ..SubmitRequest::default()
+            },
+            now,
+        )
+        .unwrap();
+    }
+    s.complete(a.id, a.lease_token, ok(Value::Null), now)
+        .unwrap();
+    let next = s.poll("q", 1, now).pop().unwrap();
+    assert_eq!(
+        (next.parent_id, next.block.as_deref()),
+        (Some(g.id), Some("b")),
+        "b keeps its task's place in line"
+    );
+}
+
+/// A queue under sustained overload (about 115% of its limit for 200 ticks) receiving
+/// plain tasks and 4-block tasks, simulated in ticks (every execution takes one tick).
+/// Compares blocks keeping their task's place in line with chaining each next step as a
+/// fresh task, which is what a client does without plans (and what this scheduler did
+/// at first).
+#[test]
+fn keeping_place_in_line_shortens_multi_block_tasks_under_load() {
+    const LIMIT: usize = 7;
+    const STEPS: usize = 4;
+    const TICKS: u64 = 200;
+
+    /// Returns (median multi-block latency, median plain latency) in ticks.
+    fn simulate(native: bool) -> (u64, u64) {
+        let mut s = Scheduler::new(QueueConfig::default(), Duration::from_secs(3_600));
+        s.configure_queue(
+            "q",
+            QueueConfig {
+                max_running: LIMIT as u32,
+                ..QueueConfig::default()
+            },
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        let plain = |s: &mut Scheduler, now: Instant| {
+            s.submit(
+                SubmitRequest {
+                    queue: "q".into(),
+                    ..SubmitRequest::default()
+                },
+                now,
+            )
+            .unwrap()
+            .0
+            .id
+        };
+        let mut submitted: HashMap<TaskId, u64> = HashMap::new(); // task -> tick
+        let mut plain_ids = Vec::new();
+        let mut graph_ids = Vec::new();
+        let mut run_owner: HashMap<TaskId, (TaskId, usize)> = HashMap::new(); // chained step -> (first id, step)
+        let mut lat_graph = Vec::new();
+        let mut lat_plain = Vec::new();
+        for tick in 0..10_000u64 {
+            let now = t0 + Duration::from_millis(tick);
+            if tick < TICKS {
+                // Offered: 4 plain + one 4-step task = 8 executions per tick, limit 7.
+                for _ in 0..4 {
+                    let id = plain(&mut s, now);
+                    submitted.insert(id, tick);
+                    plain_ids.push(id);
+                }
+                let id = if native {
+                    let plan = Step::sequence((0..STEPS).map(|k| block(&format!("s{k}"))));
+                    s.submit(task(plan), now).unwrap().0.id
+                } else {
+                    let id = plain(&mut s, now);
+                    run_owner.insert(id, (id, 0));
+                    id
+                };
+                submitted.insert(id, tick);
+                graph_ids.push(id);
+            }
+            let leased = s.poll("q", LIMIT, now);
+            if leased.is_empty() && tick >= TICKS {
+                break;
+            }
+            for t in leased {
+                s.complete(t.id, t.lease_token, ok(Value::Null), now)
+                    .unwrap();
+                if let Some(g) = t.parent_id {
+                    if s.get(g).unwrap().state == TaskState::Succeeded {
+                        lat_graph.push(tick - submitted[&g]);
+                    }
+                } else if let Some((first, step)) = run_owner.remove(&t.id) {
+                    if step + 1 < STEPS {
+                        let next = plain(&mut s, now);
+                        run_owner.insert(next, (first, step + 1));
+                    } else {
+                        lat_graph.push(tick - submitted[&first]);
+                    }
+                } else {
+                    lat_plain.push(tick - submitted[&t.id]);
+                }
+            }
+        }
+        assert_eq!(lat_graph.len(), graph_ids.len());
+        assert_eq!(lat_plain.len(), plain_ids.len());
+        lat_graph.sort_unstable();
+        lat_plain.sort_unstable();
+        (
+            lat_graph[lat_graph.len() / 2],
+            lat_plain[lat_plain.len() / 2],
+        )
+    }
+
+    let (chained_graph, chained_plain) = simulate(false);
+    let (native_graph, native_plain) = simulate(true);
+    eprintln!(
+        "median latency in ticks: 4-step tasks chained {chained_graph}, in line {native_graph}; \
+         plain tasks with chaining {chained_plain}, with in-line blocks {native_plain}"
+    );
+    assert!(native_graph * 2 < chained_graph);
+}
+
+/// Two tasks of one key, each with parallel blocks x and y; both blocks of the first run.
+fn two_keyed_parallel_tasks(join: Join) -> (Scheduler, Instant, [TaskId; 2], Vec<LeasedTask>) {
+    let (mut s, now) = sched();
+    let ids = [(); 2].map(|()| {
+        let req = SubmitRequest {
+            concurrency_key: Some("acct".into()),
+            ..task(par(vec![block("x"), block("y")], join, OnFailure::FailFast))
+        };
+        s.submit(req, now).unwrap().0.id
+    });
+    let leased = s.poll("q", 10, now);
+    assert_eq!(leased.len(), 2, "only the first task runs");
+    assert!(leased.iter().all(|t| t.parent_id == Some(ids[0])));
+    (s, now, ids, leased)
+}
+
+fn fatal() -> Outcome {
+    Outcome::Failure {
+        error: "no".into(),
+        retryable: false,
+    }
+}
+
+#[test]
+fn a_decided_task_keeps_its_key_until_its_running_blocks_stop() {
+    for (case, join, decided) in [
+        ("fail fast", Join::All, TaskState::Failed),
+        ("any", Join::Any, TaskState::Succeeded),
+        ("cancel", Join::All, TaskState::Cancelled),
+    ] {
+        for restart in [false, true] {
+            let (mut s, now, [t1, t2], leased) = two_keyed_parallel_tasks(join);
+            let mut running = leased;
+            match case {
+                "cancel" => {
+                    s.cancel(t1, now).unwrap();
+                }
+                _ => {
+                    let x = running.remove(0);
+                    let outcome = if case == "any" {
+                        ok(Value::Null)
+                    } else {
+                        fatal()
+                    };
+                    s.complete(x.id, x.lease_token, outcome, now).unwrap();
+                }
+            }
+            if restart {
+                let mut db = Fake::default();
+                db.apply(s.drain_changes());
+                s = db.restore(now);
+            }
+            assert_eq!(s.get(t1).unwrap().state, decided, "{case}");
+            for b in running {
+                assert!(s.poll("q", 10, now).is_empty(), "{case}: key still held");
+                assert_eq!(s.get(t2).unwrap().state, TaskState::Queued, "{case}");
+                s.complete(b.id, b.lease_token, fatal(), now).unwrap();
+            }
+            let next = s.poll("q", 10, now);
+            assert_eq!(next.len(), 2, "{case}: key released once");
+            assert!(next.iter().all(|t| t.parent_id == Some(t2)), "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_dead_worker_does_not_hold_a_decided_tasks_key_forever() {
+    let (mut s, now, [t1, t2], _) = two_keyed_parallel_tasks(Join::All);
+    s.cancel(t1, now).unwrap();
+    s.tick(now + Duration::from_millis(500));
+    assert_eq!(s.get(t2).unwrap().state, TaskState::Queued);
+    s.tick(now + Duration::from_millis(1_100)); // the leases expire
+    assert_eq!(s.get(t2).unwrap().state, TaskState::Running);
+}
+
+#[test]
+fn retention_does_not_forget_a_task_that_still_holds_its_key() {
+    let (mut s, now, [t1, t2], leased) = two_keyed_parallel_tasks(Join::All);
+    s.cancel(t1, now).unwrap();
+    // The workers keep their leases alive for longer than the 60 s retention.
+    let mut at = now;
+    for _ in 0..130 {
+        at += Duration::from_millis(500);
+        for b in &leased {
+            s.heartbeat(b.id, b.lease_token, at).unwrap();
+        }
+        s.tick(at);
+    }
+    assert!(s.get(t1).is_some());
+    for b in &leased {
+        s.complete(b.id, b.lease_token, fatal(), at).unwrap();
+    }
+    assert_eq!(s.get(t2).unwrap().state, TaskState::Running);
+    s.tick(at + Duration::from_secs(61));
+    assert!(s.get(t1).is_none(), "forgotten once the key is free");
+}

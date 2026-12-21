@@ -2,7 +2,11 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde_json::Value;
+use std::collections::HashMap;
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value};
 use tokio::sync::{Semaphore, watch};
 use tracing::{Instrument, field};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -14,15 +18,106 @@ use crate::propagation;
 /// What a handler receives for one execution.
 #[derive(Debug, Clone)]
 pub struct TaskContext {
+    /// Id of this execution. Stable across retries.
     pub id: TaskId,
     pub queue: String,
     /// 1 for the first execution, 2 for the first retry, and so on.
     pub attempt: u32,
     pub payload: Value,
+    /// For a block of a multi-block task: the task's id.
+    pub parent_id: Option<TaskId>,
+    /// For a block of a multi-block task: the block's name. Dispatch on it.
+    pub block: Option<String>,
+    /// For a block: the task's input.
+    pub task_payload: Value,
+    /// For a block: results of the task's blocks that already succeeded, by name.
+    pub results: Map<String, Value>,
+    /// Lease token of this attempt, also usable as a fencing token downstream: it is
+    /// strictly larger for every new lease, so a system that remembers the largest token
+    /// it has seen can reject writes from a stale worker.
+    pub fencing_token: u64,
+    checkpoints: HashMap<String, Value>,
+    client: Client,
     cancel: watch::Receiver<bool>,
 }
 
 impl TaskContext {
+    /// Runs one sub-block: a step whose completion is recorded durably before the handler
+    /// moves on. If an earlier attempt already completed it, `f` is not run and the saved
+    /// output is returned instead, so a retried execution resumes after its last
+    /// completed sub-block.
+    ///
+    /// `f` receives an idempotency key that is the same on every attempt. Pass it to the
+    /// system the sub-block writes to: if the worker crashes after the write but before
+    /// the checkpoint is saved, the sub-block runs again and the key lets that system
+    /// drop the duplicate.
+    ///
+    /// Sub-blocks of one execution run one after another (this takes `&mut self`), and
+    /// their names must be unique within the execution.
+    pub async fn sub_block<T, F, Fut>(&mut self, name: &str, f: F) -> Result<T, HandlerError>
+    where
+        T: Serialize + DeserializeOwned,
+        F: FnOnce(String) -> Fut,
+        Fut: Future<Output = Result<T, HandlerError>>,
+    {
+        if let Some(saved) = self.checkpoints.get(name) {
+            tracing::debug!(sub_block = name, "sub-block already completed; skipping");
+            return serde_json::from_value(saved.clone()).map_err(|e| {
+                HandlerError::fatal(format!("checkpoint {name} does not decode: {e}"))
+            });
+        }
+        let span = tracing::info_span!(
+            "task.sub_block",
+            otel.name = format!("sub-block {name}"),
+            sub_block = name
+        );
+        let out = f(self.idempotency_key(name)).instrument(span).await?;
+        let value = serde_json::to_value(&out)
+            .map_err(|e| HandlerError::fatal(format!("sub-block {name} output: {e}")))?;
+        let mut backoff = Duration::from_millis(100);
+        let mut tries = 0;
+        loop {
+            match self
+                .client
+                .checkpoint(self.id, self.fencing_token, name, &value)
+                .await
+            {
+                Ok(_) => break,
+                Err(err) if err.is_lease_lost() => {
+                    return Err(HandlerError::lease_lost());
+                }
+                Err(err) if err.is_rejected() => {
+                    return Err(HandlerError::fatal(format!(
+                        "checkpoint {name} was rejected: {err}"
+                    )));
+                }
+                Err(err) => {
+                    tries += 1;
+                    if tries >= 5 {
+                        return Err(HandlerError::retryable(format!(
+                            "could not save checkpoint {name}: {err}"
+                        )));
+                    }
+                    tracing::warn!(%err, sub_block = name, "checkpoint failed; retrying");
+                    tokio::time::sleep(backoff).await;
+                    backoff *= 2;
+                }
+            }
+        }
+        self.checkpoints.insert(name.to_owned(), value);
+        Ok(out)
+    }
+
+    /// Output of a sub-block completed by this or an earlier attempt.
+    pub fn checkpoint(&self, name: &str) -> Option<&Value> {
+        self.checkpoints.get(name)
+    }
+
+    /// Idempotency key for a sub-block: identical on every attempt of this execution.
+    pub fn idempotency_key(&self, sub_block: &str) -> String {
+        format!("{}:{sub_block}", self.id)
+    }
+
     /// True once the task's cancellation was requested. Handlers should stop early when possible.
     pub fn is_cancelled(&self) -> bool {
         *self.cancel.borrow()
@@ -39,13 +134,25 @@ impl TaskContext {
 pub struct HandlerError {
     pub message: String,
     pub retryable: bool,
+    /// The lease was lost: another worker may own the execution now, so this one must
+    /// stop without reporting.
+    lease_lost: bool,
 }
 
 impl HandlerError {
+    fn lease_lost() -> Self {
+        Self {
+            message: "lease lost".into(),
+            retryable: true,
+            lease_lost: true,
+        }
+    }
+
     pub fn retryable(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             retryable: true,
+            lease_lost: false,
         }
     }
 
@@ -53,6 +160,7 @@ impl HandlerError {
         Self {
             message: message.into(),
             retryable: false,
+            lease_lost: false,
         }
     }
 }
@@ -176,7 +284,12 @@ impl Worker {
 async fn execute<H: Handler>(client: Client, handler: Arc<H>, task: LeasedTask) {
     let span = tracing::info_span!(
         "task.execute",
-        otel.name = format!("execute {}", task.queue),
+        otel.name = match &task.block {
+            Some(b) => format!("execute {} {b}", task.queue),
+            None => format!("execute {}", task.queue),
+        },
+        task.block = task.block.as_deref().unwrap_or(""),
+        task.parent_id = task.parent_id.map(|p| p.to_string()).unwrap_or_default(),
         otel.kind = "consumer",
         task.id = %task.id,
         task.queue = %task.queue,
@@ -192,11 +305,28 @@ async fn execute<H: Handler>(client: Client, handler: Arc<H>, task: LeasedTask) 
 
     async move {
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        if !task.checkpoints.is_empty() {
+            tracing::info!(
+                completed = task.checkpoints.len(),
+                "resuming after earlier attempts"
+            );
+        }
         let ctx = TaskContext {
             id: task.id,
             queue: task.queue.clone(),
             attempt: task.attempt,
             payload: task.payload.clone(),
+            parent_id: task.parent_id,
+            block: task.block.clone(),
+            task_payload: task.task_payload.clone(),
+            results: task.results.clone(),
+            fencing_token: task.lease_token,
+            checkpoints: task
+                .checkpoints
+                .iter()
+                .map(|c| (c.name.clone(), c.output.clone()))
+                .collect(),
+            client: client.clone(),
             cancel: cancel_rx,
         };
         let every = Duration::from_millis(task.lease_ms / 3).max(Duration::from_millis(100));
@@ -221,25 +351,87 @@ async fn execute<H: Handler>(client: Client, handler: Arc<H>, task: LeasedTask) 
         let Some(result) = result else { return };
 
         let span = tracing::Span::current();
+        if let Err(e) = &result
+            && e.lease_lost
+        {
+            tracing::warn!("lease lost during a sub-block; abandoning execution");
+            return;
+        }
         let outcome = match result {
             Ok(value) => {
                 span.record("task.outcome", "success");
                 Outcome::Success { result: value }
             }
             Err(e) => {
-                span.record("task.outcome", if e.retryable { "retryable_error" } else { "fatal_error" });
+                span.record(
+                    "task.outcome",
+                    if e.retryable {
+                        "retryable_error"
+                    } else {
+                        "fatal_error"
+                    },
+                );
                 span.record("otel.status_code", "ERROR");
                 tracing::warn!(error = %e.message, retryable = e.retryable, "handler failed");
                 Outcome::Failure {
-                    error: e.message,
+                    // The orchestrator refuses NUL characters, which it cannot store.
+                    error: e.message.replace('\0', "\u{FFFD}"),
                     retryable: e.retryable,
                 }
             }
         };
-        if let Err(err) = client.complete(task.id, task.lease_token, &outcome).await {
-            tracing::warn!(%err, "could not report completion; the task will be retried after its lease expires");
-        }
+        report(&client, &task, outcome).await;
     }
     .instrument(span)
     .await;
+}
+
+/// Reports an outcome. Finished work must not be lost to a brief outage, so this retries
+/// for as long as the lease can still be held. If the orchestrator refuses the outcome
+/// itself, the execution is reported as failed instead of running again to the same end.
+async fn report(client: &Client, task: &LeasedTask, mut outcome: Outcome) {
+    let give_up = tokio::time::Instant::now() + Duration::from_millis(task.lease_ms);
+    let mut backoff = Duration::from_millis(100);
+    let mut retried = false;
+    let mut rejected = false;
+    loop {
+        match client.complete(task.id, task.lease_token, &outcome).await {
+            Ok(_) => return,
+            Err(err) if err.is_lease_lost() => {
+                if retried {
+                    tracing::info!("lease no longer held; an earlier report was probably recorded");
+                } else {
+                    tracing::warn!("lease lost before the outcome was reported");
+                }
+                return;
+            }
+            Err(err) if err.is_rejected() => {
+                tracing::warn!(%err, "the orchestrator rejected the outcome");
+                if rejected {
+                    return;
+                }
+                rejected = true;
+                outcome = Outcome::Failure {
+                    error: format!("outcome rejected: {err}"),
+                    retryable: matches!(
+                        outcome,
+                        Outcome::Failure {
+                            retryable: true,
+                            ..
+                        }
+                    ),
+                };
+            }
+            Err(err) => {
+                if tokio::time::Instant::now() + backoff >= give_up {
+                    tracing::warn!(%err, "could not report completion; the task will be retried after its lease expires");
+                    return;
+                }
+                tracing::warn!(%err, ?backoff, "could not report completion; retrying");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(2));
+                retried = true;
+            }
+        }
+    }
 }

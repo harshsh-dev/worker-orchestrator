@@ -1,0 +1,78 @@
+//! Input checks that keep every accepted change storable.
+//!
+//! The store writes changes in order and retries a failed write forever, so a value the
+//! database can never accept would block all later writes. Such values are refused here.
+
+use serde_json::Value;
+
+use crate::error::Error;
+use crate::model::{Outcome, SubmitRequest};
+use crate::plan::Step;
+
+/// Longest idempotency key. The key is in a unique index together with the queue name,
+/// and PostgreSQL limits an index entry to about 2,700 bytes.
+pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 2_048;
+
+/// PostgreSQL cannot store NUL characters in `text` or `jsonb`.
+pub(crate) fn text(what: &str, s: &str) -> Result<(), Error> {
+    if s.contains('\0') {
+        return Err(Error::Invalid(format!(
+            "{what} must not contain NUL characters (\\u0000)"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn json(what: &str, v: &Value) -> Result<(), Error> {
+    match v {
+        Value::String(s) => text(what, s),
+        Value::Array(items) => items.iter().try_for_each(|v| json(what, v)),
+        Value::Object(map) => map.iter().try_for_each(|(k, v)| {
+            text(what, k)?;
+            json(what, v)
+        }),
+        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
+    }
+}
+
+pub(crate) fn submit(req: &SubmitRequest) -> Result<(), Error> {
+    json("payload", &req.payload)?;
+    if let Some(key) = &req.concurrency_key {
+        text("concurrency_key", key)?;
+    }
+    if let Some(key) = &req.idempotency_key {
+        text("idempotency_key", key)?;
+        if key.len() > MAX_IDEMPOTENCY_KEY_BYTES {
+            return Err(Error::Invalid(format!(
+                "idempotency_key must be at most {MAX_IDEMPOTENCY_KEY_BYTES} bytes"
+            )));
+        }
+    }
+    if let Some(trace) = &req.trace_context {
+        text("trace_context", trace)?;
+    }
+    Ok(())
+}
+
+/// Checks the values inside a plan. Call after `Graph::compile`, which bounds its depth
+/// and checks block names.
+pub(crate) fn plan(step: &Step) -> Result<(), Error> {
+    match step {
+        Step::Block(b) => {
+            json("block payload", &b.payload)?;
+            if let Some(key) = &b.concurrency_key {
+                text("block concurrency_key", key)?;
+            }
+            Ok(())
+        }
+        Step::Sequence(steps) => steps.iter().try_for_each(plan),
+        Step::Parallel(p) => p.steps.iter().try_for_each(plan),
+    }
+}
+
+pub(crate) fn outcome(outcome: &Outcome) -> Result<(), Error> {
+    match outcome {
+        Outcome::Success { result } => json("result", result),
+        Outcome::Failure { error, .. } => text("error", error),
+    }
+}
