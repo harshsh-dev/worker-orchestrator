@@ -140,3 +140,7 @@ DATABASE_URL=postgres://wo:wo@localhost:5432/wo cargo test -p wo-store
 cargo clippy --workspace --all-targets
 python3 scripts/gen_dashboard.py   # after editing the dashboard definition
 ```
+
+## License
+
+[Apache-2.0](LICENSE)
