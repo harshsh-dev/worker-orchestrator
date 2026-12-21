@@ -91,3 +91,46 @@ async fn committed_work_continues_while_the_store_is_stuck() {
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].block.as_deref(), Some("b"));
 }
+
+/// Another orchestrator has taken over the database.
+struct TakenStore;
+
+impl Store for TakenStore {
+    async fn load(&self) -> Result<Snapshot, StoreError> {
+        Ok(Snapshot::default())
+    }
+
+    async fn apply(&self, _: &[Change]) -> Result<(), StoreError> {
+        Err(StoreError::NotOwner)
+    }
+}
+
+#[tokio::test]
+async fn a_replaced_orchestrator_stops_and_says_so() {
+    let sched = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
+    let st = AppState::with_store(sched, TakenStore);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = api::router(Arc::clone(&st));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::new();
+    let health = || async {
+        let r = http.get(format!("{base}/healthz")).send().await.unwrap();
+        r.status().as_u16()
+    };
+    assert_eq!(health().await, 200);
+
+    let started = Instant::now();
+    for _ in 0..2 {
+        let r = http
+            .post(format!("{base}/v1/tasks"))
+            .json(&json!({"queue": "q"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 503);
+    }
+    assert!(started.elapsed() < Duration::from_secs(5), "no timeout");
+    assert_eq!(health().await, 503);
+    assert!(st.lease("q", 10).is_empty());
+}

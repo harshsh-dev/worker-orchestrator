@@ -35,8 +35,16 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/workers/poll", post(poll))
         .route_layer(middleware::from_fn(trace_requests))
         .route("/metrics", get(metrics))
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/healthz", get(healthz))
         .with_state(state)
+}
+
+async fn healthz(State(st): State<Arc<AppState>>) -> (StatusCode, &'static str) {
+    if st.is_replaced() {
+        let why = "another orchestrator has taken over the database";
+        return (StatusCode::SERVICE_UNAVAILABLE, why);
+    }
+    (StatusCode::OK, "ok")
 }
 
 /// Starts a server span per request, continuing the caller's trace from its `traceparent`.

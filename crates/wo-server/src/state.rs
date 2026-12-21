@@ -3,13 +3,13 @@
 //! durable writes.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, mpsc, oneshot};
 use wo_core::{Change, Event, LeasedTask, RunRef, Scheduler, TaskId, TaskView};
-use wo_store::{Store, coalesce};
+use wo_store::{Store, StoreError, coalesce};
 
 use crate::history;
 use crate::metrics::Metrics;
@@ -63,6 +63,8 @@ pub struct AppState {
     persist: Option<mpsc::UnboundedSender<Batch>>,
     /// Every submit up to this number is committed.
     committed: Arc<AtomicU64>,
+    /// Set once another orchestrator has taken over the database.
+    replaced: Arc<AtomicBool>,
     /// Woken whenever capacity or ready work may have changed, so long-polling workers re-check.
     pub work_changed: Arc<Notify>,
     pub metrics: Arc<Metrics>,
@@ -79,6 +81,7 @@ impl AppState {
             persist: None,
             // Without a store there is nothing to wait for.
             committed: Arc::new(AtomicU64::new(u64::MAX)),
+            replaced: Arc::default(),
             work_changed: Arc::new(Notify::new()),
             metrics: Arc::new(Metrics::new()),
         })
@@ -91,11 +94,13 @@ impl AppState {
         let metrics = Arc::new(Metrics::new());
         // Everything restored from the store is committed.
         let committed = Arc::new(AtomicU64::new(sched.last_submit_seq()));
+        let replaced = Arc::new(AtomicBool::new(false));
         let work_changed = Arc::new(Notify::new());
         tokio::spawn(writer(
             store,
             rx,
             Arc::clone(&committed),
+            Arc::clone(&replaced),
             Arc::clone(&work_changed),
             Arc::clone(&metrics),
         ));
@@ -106,6 +111,7 @@ impl AppState {
             }),
             persist: Some(tx),
             committed,
+            replaced,
             work_changed,
             metrics,
         })
@@ -120,8 +126,16 @@ impl AppState {
     /// blocks of a task get the same ids when they are created again, and a lost lease just
     /// means the same execution is handed out again.
     pub fn lease(&self, queue: &str, max: usize) -> Vec<LeasedTask> {
+        if self.is_replaced() {
+            return Vec::new(); // the new owner hands them out
+        }
         let committed = self.committed.load(Ordering::Acquire);
         self.run(|inner, now| inner.sched.poll_submitted(queue, max, committed, now))
+    }
+
+    /// True once another orchestrator owns the database: nothing done here is kept.
+    pub fn is_replaced(&self) -> bool {
+        self.replaced.load(Ordering::Acquire)
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -236,11 +250,13 @@ impl AppState {
 
 /// The single store writer. Takes everything queued since its last write, merges it and
 /// commits it in one transaction (group commit). Retries forever on failure so no change
-/// is skipped; callers waiting on durability get 503 meanwhile.
+/// is skipped; callers waiting on durability get 503 meanwhile. Gives up only when another
+/// orchestrator has taken over the database.
 async fn writer<S: Store>(
     store: S,
     mut rx: mpsc::UnboundedReceiver<Batch>,
     committed: Arc<AtomicU64>,
+    replaced: Arc<AtomicBool>,
     work_changed: Arc<Notify>,
     metrics: Arc<Metrics>,
 ) {
@@ -266,6 +282,15 @@ async fn writer<S: Store>(
                 Ok(()) => {
                     metrics.record_store_write(batch.len(), started.elapsed(), true);
                     break;
+                }
+                Err(err @ StoreError::NotOwner) => {
+                    metrics.record_store_write(batch.len(), started.elapsed(), false);
+                    tracing::error!(%err, "this orchestrator stops working; restart it to take over again");
+                    replaced.store(true, Ordering::Release);
+                    drop(acks);
+                    // Dropping the acks answers callers at once instead of after a timeout.
+                    while rx.recv().await.is_some() {}
+                    return;
                 }
                 Err(err) => {
                     metrics.record_store_write(batch.len(), started.elapsed(), false);

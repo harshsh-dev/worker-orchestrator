@@ -28,6 +28,9 @@ pub enum StoreError {
     Migrate(#[from] sqlx::migrate::MigrateError),
     #[error("corrupt row for task {id}: {reason}")]
     Corrupt { id: String, reason: String },
+    /// Permanent: this store will never write again.
+    #[error("another orchestrator has taken over this database")]
+    NotOwner,
 }
 
 /// Port for durable storage. Implementations must apply a batch atomically.
