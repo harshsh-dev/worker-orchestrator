@@ -57,11 +57,32 @@ One workflow in Jaeger; nearly all of its 1.5 minutes is waiting for the API que
 
 ## Limits found
 
-- **Orchestrator memory.** One run of 100,000 fills the 1 GB: finished tasks stay in memory for
-  `RETENTION_SECS` (120 here), and the memory is not given back afterwards. A second 100,000 right after the
-  first got the orchestrator killed. It restarted, restored 309,846 executions in 5.9 s and finished the run.
-  Give it more memory or a shorter retention for backlogs of this size.
+- **Orchestrator memory (fixed since).** In the runs above, 100,000 workflows filled the 1 GB and a second
+  100,000 right after got the orchestrator killed. It restarted, restored 309,846 executions in 5.9 s and
+  finished the run. See below.
 - **Grafana's Jaeger data source** gets 404 from the current Jaeger image, which no longer has the API it
   uses. Jaeger's own UI works.
 
 ![Out of memory: the gap near the end is the restart](img/e2e-mongo-out-of-memory.png)
+
+## After the memory fix
+
+Even with every task gone, the orchestrator kept over 1 GB. Four changes, none of which shorten how long
+finished tasks can be queried:
+
+- The server uses the mimalloc allocator, which returns freed memory to the system.
+- Payloads and results are held as JSON text; as parsed objects, even a one-field one takes over 600 bytes.
+- A finished task keeps only what the API shows; the rest is in PostgreSQL.
+- Tables that grew for a backlog shrink after it.
+
+| 50,000 workflows | Peak | After all expired |
+| --- | ---: | ---: |
+| Before | 519 MB | 518 MB |
+| Finished tasks trimmed, tables shrink | 392 MB | 380 MB |
+| Same, with mimalloc | 418 MB | 74 MB |
+
+With all four changes, two runs of 100,000 back to back (`API_LIMIT=300`, so all 600,000 executions were in
+memory at once) peaked at 859 MB, without swap or restart, and fell to 124 MB after they expired. Roughly 4 KB per workflow
+kept is still the limit: 1 GB does not hold much more than 200,000 workflows of this size.
+
+![Two runs of 100,000 after the fix](img/e2e-mongo-memory-fixed.png)

@@ -24,6 +24,7 @@ use crate::model::{
     BlockView, Change, Checkpoint, GraphRecord, LeasedTask, Outcome, QueueConfig, QueueStats,
     SubmitRequest, TaskId, TaskRecord, TaskState, TaskView,
 };
+use crate::packed::Packed;
 use crate::plan::{Actions, BlockState, Graph, NodeStatus, Step};
 use crate::validate;
 
@@ -74,7 +75,7 @@ pub enum Event {
 struct Task {
     id: TaskId,
     queue: String,
-    payload: Value,
+    payload: Packed,
     concurrency_key: Option<String>,
     idempotency_key: Option<String>,
     priority: u8,
@@ -96,7 +97,7 @@ struct Task {
     cancel_requested: bool,
     /// True while the task counts against its key's `max_per_key`.
     holds_key_slot: bool,
-    result: Option<Value>,
+    result: Option<Packed>,
     error: Option<String>,
     trace_context: Option<String>,
     finished_at: Option<Instant>,
@@ -104,6 +105,8 @@ struct Task {
     parent: Option<(TaskId, usize)>,
     block: Option<String>,
     checkpoints: Vec<Checkpoint>,
+    /// See `Task::compact`.
+    compacted: bool,
 }
 
 impl Task {
@@ -116,7 +119,7 @@ impl Task {
             max_attempts: self.max_attempts,
             priority: self.priority,
             concurrency_key: self.concurrency_key.clone(),
-            result: self.result.clone(),
+            result: self.result.as_ref().map(Packed::get),
             error: self.error.clone(),
             created_at_ms: self.created_at_ms,
             parent_id: self.parent.map(|(p, _)| p),
@@ -131,7 +134,7 @@ impl Task {
             id: self.id,
             queue: self.queue.clone(),
             state: self.state,
-            payload: self.payload.clone(),
+            payload: self.payload.get(),
             concurrency_key: self.concurrency_key.clone(),
             idempotency_key: self.idempotency_key.clone(),
             priority: self.priority,
@@ -144,7 +147,7 @@ impl Task {
             lease_token: self.lease_token,
             lease_expires_ms: self.lease_expires.map(|t| clock.ms_of(t)),
             cancel_requested: self.cancel_requested,
-            result: self.result.clone(),
+            result: self.result.as_ref().map(Packed::get),
             error: self.error.clone(),
             trace_context: self.trace_context.clone(),
             finished_at_ms: self.finished_at.map(|t| clock.ms_of(t)),
@@ -158,7 +161,7 @@ impl Task {
         Self {
             id: r.id,
             queue: r.queue,
-            payload: r.payload,
+            payload: r.payload.into(),
             concurrency_key: r.concurrency_key,
             idempotency_key: r.idempotency_key,
             priority: r.priority,
@@ -177,7 +180,7 @@ impl Task {
             lease_expires: r.lease_expires_ms.map(|ms| clock.instant_of(ms)),
             cancel_requested: r.cancel_requested,
             holds_key_slot: false,
-            result: r.result,
+            result: r.result.map(Packed::from),
             error: r.error,
             trace_context: r.trace_context,
             finished_at: r.finished_at_ms.map(|ms| clock.instant_of(ms)),
@@ -185,7 +188,16 @@ impl Task {
             parent: None,
             block: r.block,
             checkpoints: r.checkpoints,
+            compacted: false,
         }
+    }
+
+    /// Drops what a finished task no longer needs in memory: everything `view` does not
+    /// show. The store has the full record, so a compacted task is never written again.
+    fn compact(&mut self) {
+        self.compacted = true;
+        self.payload = Packed::Null;
+        self.trace_context = None;
     }
 
     fn ready_key(&self) -> ReadyKey {
@@ -246,7 +258,8 @@ pub struct HeartbeatAck {
 /// The scheduler.
 #[derive(Debug)]
 pub struct Scheduler {
-    tasks: HashMap<TaskId, Task>,
+    /// Boxed so that growing or shrinking the table moves pointers, not whole tasks.
+    tasks: HashMap<TaskId, Box<Task>>,
     queues: HashMap<String, QueueState>,
     idempotency: HashMap<(String, String), TaskId>,
     /// Lazily cleaned indexes: entries are checked against the task when they come due.
@@ -267,7 +280,7 @@ pub struct Scheduler {
     deleted: Vec<TaskId>,
     dirty_queues: HashSet<String>,
     /// Multi-block tasks, by task id.
-    graphs: HashMap<TaskId, GraphTask>,
+    graphs: HashMap<TaskId, Box<GraphTask>>,
     graph_idempotency: HashMap<(String, String), TaskId>,
     finished_graphs: VecDeque<(Instant, TaskId)>,
     /// Block executions that finished and whose task has not been advanced yet.
@@ -290,7 +303,7 @@ struct KeyGate {
 struct GraphTask {
     id: TaskId,
     queue: String,
-    payload: Value,
+    payload: Packed,
     plan: Step,
     graph: Graph,
     idempotency_key: Option<String>,
@@ -311,8 +324,10 @@ struct GraphTask {
     cancel_requested: bool,
     error: Option<String>,
     runs: Vec<Option<TaskId>>,
-    results: Vec<Option<Value>>,
+    results: Vec<Option<Packed>>,
     errors: Vec<Option<String>>,
+    /// See `GraphTask::compact`.
+    compacted: bool,
 }
 
 impl GraphTask {
@@ -326,7 +341,7 @@ impl GraphTask {
                 name: spec.name.clone(),
                 state: self.graph.states()[i],
                 run_id: self.runs[i],
-                result: self.results[i].clone(),
+                result: self.results[i].as_ref().map(Packed::get),
                 error: self.errors[i].clone(),
             })
             .collect();
@@ -351,13 +366,28 @@ impl GraphTask {
         }
     }
 
+    /// True once nothing about this task can change any more. A decided task may still have
+    /// cancelled blocks running on their workers.
+    fn is_settled(&self) -> bool {
+        self.state.is_terminal() && !self.graph.has_active_blocks()
+    }
+
+    /// Like `Task::compact`; only for a settled task.
+    fn compact(&mut self) {
+        self.compacted = true;
+        self.payload = Packed::Null;
+        self.plan = Step::Sequence(Vec::new());
+        self.trace_context = None;
+        self.graph.compact();
+    }
+
     /// Results of the blocks that succeeded, by name.
     fn result_map(&self) -> Map<String, Value> {
         self.graph
             .blocks()
             .iter()
             .zip(&self.results)
-            .filter_map(|(spec, r)| r.as_ref().map(|r| (spec.name.clone(), r.clone())))
+            .filter_map(|(spec, r)| r.as_ref().map(|r| (spec.name.clone(), r.get())))
             .collect()
     }
 
@@ -366,7 +396,7 @@ impl GraphTask {
             id: self.id,
             queue: self.queue.clone(),
             state: self.state,
-            payload: self.payload.clone(),
+            payload: self.payload.get(),
             plan: self.plan.clone(),
             idempotency_key: self.idempotency_key.clone(),
             concurrency_key: self.concurrency_key.clone(),
@@ -381,7 +411,11 @@ impl GraphTask {
             error: self.error.clone(),
             block_states: self.graph.states().to_vec(),
             block_runs: self.runs.clone(),
-            block_results: self.results.clone(),
+            block_results: self
+                .results
+                .iter()
+                .map(|r| r.as_ref().map(Packed::get))
+                .collect(),
             block_errors: self.errors.clone(),
             decided: self.graph.decided().to_vec(),
         }
@@ -399,7 +433,7 @@ impl GraphTask {
         Ok(Self {
             id: r.id,
             queue: r.queue,
-            payload: r.payload,
+            payload: r.payload.into(),
             plan: r.plan,
             graph,
             idempotency_key: r.idempotency_key,
@@ -417,8 +451,13 @@ impl GraphTask {
             cancel_requested: r.cancel_requested,
             error: r.error,
             runs: r.block_runs,
-            results: r.block_results,
+            results: r
+                .block_results
+                .into_iter()
+                .map(|r| r.map(Packed::from))
+                .collect(),
             errors: r.block_errors,
+            compacted: false,
         })
     }
 }
@@ -559,7 +598,7 @@ impl Scheduler {
         let view = self
             .tasks
             .get(&id)
-            .map(Task::view)
+            .map(|t| t.view())
             .ok_or(Error::NotFound(id))?;
         Ok((view, true))
     }
@@ -593,7 +632,7 @@ impl Scheduler {
         let task = Task {
             id,
             queue: new.queue,
-            payload: new.payload,
+            payload: new.payload.into(),
             concurrency_key: new.concurrency_key,
             idempotency_key: new.idempotency_key,
             priority: new.priority,
@@ -622,6 +661,7 @@ impl Scheduler {
             parent: new.parent,
             block: new.block,
             checkpoints: Vec::new(),
+            compacted: false,
         };
         if let Some(deadline) = task.start_deadline {
             self.deadlines.insert((deadline, id));
@@ -630,7 +670,7 @@ impl Scheduler {
             self.idempotency
                 .insert((task.queue.clone(), key.clone()), id);
         }
-        self.tasks.insert(id, task);
+        self.tasks.insert(id, Box::new(task));
         self.dirty.insert(id);
         self.admit(id, now);
         self.events.push(Event::Submitted { queue: queue_name });
@@ -676,7 +716,7 @@ impl Scheduler {
         let g = GraphTask {
             id,
             queue: req.queue,
-            payload: req.payload,
+            payload: req.payload.into(),
             plan,
             graph,
             idempotency_key: req.idempotency_key,
@@ -698,19 +738,20 @@ impl Scheduler {
             runs: vec![None; n],
             results: vec![None; n],
             errors: vec![None; n],
+            compacted: false,
         };
         if let Some(key) = &g.idempotency_key {
             self.graph_idempotency
                 .insert((g.queue.clone(), key.clone()), id);
         }
-        self.graphs.insert(id, g);
+        self.graphs.insert(id, Box::new(g));
         self.dirty_graphs.insert(id);
         self.admit_graph(id, now);
         self.pump(now);
         let view = self
             .graphs
             .get(&id)
-            .map(GraphTask::view)
+            .map(|g| g.view())
             .ok_or(Error::NotFound(id))?;
         Ok((view, true))
     }
@@ -947,7 +988,7 @@ impl Scheduler {
             }
             g.graph.block_finished(b, outcome);
             if outcome == BlockState::Succeeded {
-                g.results[b] = Some(result.unwrap_or(Value::Null));
+                g.results[b] = Some(result.unwrap_or(Packed::Null));
             } else {
                 g.errors[b] = error;
             }
@@ -1044,14 +1085,14 @@ impl Scheduler {
             task.lease_expires = Some(expires);
             let queue_wait = now.saturating_duration_since(task.ready_since);
             let (task_payload, results) = match task.parent.and_then(|(g, _)| self.graphs.get(&g)) {
-                Some(g) => (g.payload.clone(), g.result_map()),
+                Some(g) => (g.payload.get(), g.result_map()),
                 None => (Value::Null, Map::new()),
             };
             out.push(LeasedTask {
                 id,
                 queue: task.queue.clone(),
                 attempt: task.attempt,
-                payload: task.payload.clone(),
+                payload: task.payload.get(),
                 lease_token: token,
                 lease_ms,
                 trace_context: task.trace_context.clone(),
@@ -1125,7 +1166,7 @@ impl Scheduler {
         match outcome {
             Outcome::Success { result } => {
                 if let Some(task) = self.tasks.get_mut(&id) {
-                    task.result = Some(result);
+                    task.result = Some(result.into());
                 }
                 self.finish(id, TaskState::Succeeded, None, now);
             }
@@ -1147,7 +1188,7 @@ impl Scheduler {
         self.pump(now);
         self.tasks
             .get(&id)
-            .map(Task::view)
+            .map(|t| t.view())
             .ok_or(Error::NotFound(id))
     }
 
@@ -1247,14 +1288,14 @@ impl Scheduler {
             return self
                 .graphs
                 .get(&id)
-                .map(GraphTask::view)
+                .map(|g| g.view())
                 .ok_or(Error::NotFound(id));
         }
         self.cancel_run(id, now)?;
         self.pump(now);
         self.tasks
             .get(&id)
-            .map(Task::view)
+            .map(|t| t.view())
             .ok_or(Error::NotFound(id))
     }
 
@@ -1510,6 +1551,26 @@ impl Scheduler {
                 }
             }
         }
+
+        self.release_spare_capacity();
+    }
+
+    /// Collections keep the capacity of their largest size; gives it back after a peak.
+    fn release_spare_capacity(&mut self) {
+        shrink_map(&mut self.tasks);
+        shrink_map(&mut self.idempotency);
+        shrink_map(&mut self.graphs);
+        shrink_map(&mut self.graph_idempotency);
+        shrink_map(&mut self.graph_keys);
+        for q in self.queues.values_mut() {
+            shrink_map(&mut q.key_blocked);
+            shrink_map(&mut q.key_active);
+        }
+        for finished in [&mut self.finished, &mut self.finished_graphs] {
+            if let Some(cap) = spare_capacity(finished.len(), finished.capacity()) {
+                finished.shrink_to(cap);
+            }
+        }
     }
 
     /// Takes the durable changes made since the last call, in apply order:
@@ -1542,13 +1603,23 @@ impl Scheduler {
         );
         let clock = self.clock;
         for id in std::mem::take(&mut self.dirty_graphs) {
-            if let Some(g) = self.graphs.get(&id) {
+            if let Some(g) = self.graphs.get_mut(&id)
+                && !g.compacted
+            {
                 out.push(Change::UpsertGraph(Box::new(g.record(clock))));
+                if g.is_settled() {
+                    g.compact();
+                }
             }
         }
         for id in std::mem::take(&mut self.dirty) {
-            if let Some(task) = self.tasks.get(&id) {
+            if let Some(task) = self.tasks.get_mut(&id)
+                && !task.compacted
+            {
                 out.push(Change::UpsertTask(Box::new(task.record(clock))));
+                if task.state.is_terminal() {
+                    task.compact();
+                }
             }
         }
         out
@@ -1610,7 +1681,10 @@ impl Scheduler {
                 g.holds_key = true;
             }
             s.next_seq = s.next_seq.max(g.seq);
-            s.graphs.insert(g.id, g);
+            if g.is_settled() {
+                g.compact();
+            }
+            s.graphs.insert(g.id, Box::new(g));
         }
         s.finished_graphs
             .make_contiguous()
@@ -1674,9 +1748,10 @@ impl Scheduler {
                 }
                 _ => {
                     s.finished.push_back((task.finished_at.unwrap_or(now), id));
+                    task.compact();
                 }
             }
-            s.tasks.insert(id, task);
+            s.tasks.insert(id, Box::new(task));
         }
         // Finished tasks were inserted in submit order; retention needs finish order.
         s.finished.make_contiguous().sort_by_key(|(at, _)| *at);
@@ -1707,8 +1782,8 @@ impl Scheduler {
     pub fn get(&self, id: TaskId) -> Option<TaskView> {
         self.tasks
             .get(&id)
-            .map(Task::view)
-            .or_else(|| self.graphs.get(&id).map(GraphTask::view))
+            .map(|t| t.view())
+            .or_else(|| self.graphs.get(&id).map(|g| g.view()))
     }
 
     /// Number of multi-block tasks held in memory, including finished ones within retention.
@@ -1736,6 +1811,11 @@ impl Scheduler {
     /// Number of tasks held in memory, including finished ones within retention.
     pub fn task_count(&self) -> usize {
         self.tasks.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spare_slots(&self) -> usize {
+        self.tasks.capacity() + self.finished.capacity()
     }
 
     /// Takes the events recorded since the last call.
@@ -1767,6 +1847,18 @@ struct NewTask {
 /// Task ids are random, so flipping a few low bits stays unique across tasks.
 fn block_run_id(task: TaskId, block: usize) -> TaskId {
     Uuid::from_u128(task.as_u128() ^ (block as u128 + 1))
+}
+
+/// The capacity to shrink to, or `None` while it is in proportion to `len`. Halving a
+/// quarter-full collection leaves room to grow, so a steady load never resizes back and forth.
+fn spare_capacity(len: usize, capacity: usize) -> Option<usize> {
+    (capacity > 4_096 && len < capacity / 4).then(|| len * 2)
+}
+
+fn shrink_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    if let Some(cap) = spare_capacity(map.len(), map.capacity()) {
+        map.shrink_to(cap);
+    }
 }
 
 fn validate_name(name: &str) -> Result<(), Error> {

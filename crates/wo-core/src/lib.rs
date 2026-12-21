@@ -3,6 +3,7 @@
 
 pub mod error;
 pub mod model;
+mod packed;
 pub mod plan;
 pub mod scheduler;
 mod validate;

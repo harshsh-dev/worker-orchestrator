@@ -259,6 +259,18 @@ impl Graph {
         self.decided[self.root].unwrap_or(NodeStatus::Running)
     }
 
+    /// Drops what only running the plan needs; names and states stay.
+    pub fn compact(&mut self) {
+        for b in &mut self.blocks {
+            *b = BlockSpec {
+                name: std::mem::take(&mut b.name),
+                ..BlockSpec::default()
+            };
+        }
+        self.nodes = Arc::default();
+        self.decided = Vec::new();
+    }
+
     /// Records the end of a block (`outcome` must be terminal). Ignored unless the block
     /// was active, so a duplicate report is harmless.
     pub fn block_finished(&mut self, block: usize, outcome: BlockState) {
