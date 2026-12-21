@@ -400,3 +400,89 @@ pub(crate) mod persistence {
         assert!(db.tasks.is_empty(), "retention deletes the row");
     }
 }
+
+#[test]
+fn values_the_store_cannot_hold_are_refused() {
+    let now = Instant::now();
+    let mut s = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
+    let base = || SubmitRequest {
+        queue: "q".into(),
+        ..SubmitRequest::default()
+    };
+    let nul = || Some("a\0b".to_owned());
+    let block = |spec: crate::BlockSpec| SubmitRequest {
+        plan: Some(crate::Step::sequence([crate::Step::Block(
+            crate::BlockSpec {
+                name: "b".into(),
+                ..spec
+            },
+        )])),
+        ..base()
+    };
+    let bad = [
+        SubmitRequest {
+            payload: json!({"deep": [{"x": "a\0b"}]}),
+            ..base()
+        },
+        SubmitRequest {
+            payload: json!({"a\0b": 1}),
+            ..base()
+        },
+        SubmitRequest {
+            concurrency_key: nul(),
+            ..base()
+        },
+        SubmitRequest {
+            idempotency_key: nul(),
+            ..base()
+        },
+        SubmitRequest {
+            idempotency_key: Some("k".repeat(2_049)),
+            ..base()
+        },
+        SubmitRequest {
+            trace_context: nul(),
+            ..base()
+        },
+        block(crate::BlockSpec {
+            payload: json!("\0"),
+            ..Default::default()
+        }),
+        block(crate::BlockSpec {
+            concurrency_key: nul(),
+            ..Default::default()
+        }),
+    ];
+    for req in bad {
+        let r = s.submit(req.clone(), now);
+        assert!(matches!(r, Err(Error::Invalid(_))), "{req:?}");
+    }
+    assert!(s.drain_changes().is_empty(), "nothing reaches the store");
+
+    s.submit(base(), now).unwrap();
+    let t = s.poll("q", 1, now).pop().unwrap();
+    for (name, out) in [("a\0", json!(1)), ("a", json!("\0"))] {
+        let r = s.checkpoint(t.id, t.lease_token, name, out, now);
+        assert!(matches!(r, Err(Error::Invalid(_))));
+    }
+    for outcome in [
+        Outcome::Success {
+            result: json!(["\0"]),
+        },
+        Outcome::Failure {
+            error: "\0".into(),
+            retryable: true,
+        },
+    ] {
+        let r = s.complete(t.id, t.lease_token, outcome, now);
+        assert!(matches!(r, Err(Error::Invalid(_))));
+    }
+    // The lease is untouched, so the worker can still report something else.
+    let done = s.complete(
+        t.id,
+        t.lease_token,
+        Outcome::Success { result: json!(1) },
+        now,
+    );
+    assert_eq!(done.unwrap().state, TaskState::Succeeded);
+}

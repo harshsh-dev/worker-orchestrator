@@ -24,6 +24,7 @@ use crate::model::{
     SubmitRequest, TaskId, TaskRecord, TaskState, TaskView,
 };
 use crate::plan::{Actions, BlockState, Graph, NodeStatus, Step};
+use crate::validate;
 
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// Most sub-block checkpoints one block execution may record.
@@ -511,6 +512,7 @@ impl Scheduler {
     /// (false when an idempotency key matched an existing task).
     pub fn submit(&mut self, req: SubmitRequest, now: Instant) -> Result<(TaskView, bool), Error> {
         validate_name(&req.queue)?;
+        validate::submit(&req)?;
         if req.plan.is_some() {
             return self.submit_graph(req, now);
         }
@@ -637,6 +639,7 @@ impl Scheduler {
             .take()
             .ok_or_else(|| Error::Invalid("missing plan".into()))?;
         let graph = Graph::compile(&plan)?;
+        validate::plan(&plan)?;
         for spec in graph.blocks() {
             if let Some(q) = &spec.queue {
                 validate_name(q)?;
@@ -1053,6 +1056,7 @@ impl Scheduler {
         now: Instant,
     ) -> Result<TaskView, Error> {
         let task = self.running_task_mut(id, token)?;
+        validate::outcome(&outcome)?;
         task.lease_token = None;
         task.lease_expires = None;
         let queue_name = task.queue.clone();
@@ -1107,6 +1111,8 @@ impl Scheduler {
                 "sub-block name must be 1-128 characters".into(),
             ));
         }
+        validate::text("sub-block name", name)?;
+        validate::json("sub-block output", &output)?;
         let lease_ms = {
             let task = self.tasks.get(&id).ok_or(Error::NotFound(id))?;
             self.queues

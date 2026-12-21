@@ -86,6 +86,11 @@ impl TaskContext {
                 Err(err) if err.is_lease_lost() => {
                     return Err(HandlerError::lease_lost());
                 }
+                Err(err) if err.is_rejected() => {
+                    return Err(HandlerError::fatal(format!(
+                        "checkpoint {name} was rejected: {err}"
+                    )));
+                }
                 Err(err) => {
                     tries += 1;
                     if tries >= 5 {
@@ -358,19 +363,75 @@ async fn execute<H: Handler>(client: Client, handler: Arc<H>, task: LeasedTask) 
                 Outcome::Success { result: value }
             }
             Err(e) => {
-                span.record("task.outcome", if e.retryable { "retryable_error" } else { "fatal_error" });
+                span.record(
+                    "task.outcome",
+                    if e.retryable {
+                        "retryable_error"
+                    } else {
+                        "fatal_error"
+                    },
+                );
                 span.record("otel.status_code", "ERROR");
                 tracing::warn!(error = %e.message, retryable = e.retryable, "handler failed");
                 Outcome::Failure {
-                    error: e.message,
+                    // The orchestrator refuses NUL characters, which it cannot store.
+                    error: e.message.replace('\0', "\u{FFFD}"),
                     retryable: e.retryable,
                 }
             }
         };
-        if let Err(err) = client.complete(task.id, task.lease_token, &outcome).await {
-            tracing::warn!(%err, "could not report completion; the task will be retried after its lease expires");
-        }
+        report(&client, &task, outcome).await;
     }
     .instrument(span)
     .await;
+}
+
+/// Reports an outcome. Finished work must not be lost to a brief outage, so this retries
+/// for as long as the lease can still be held. If the orchestrator refuses the outcome
+/// itself, the execution is reported as failed instead of running again to the same end.
+async fn report(client: &Client, task: &LeasedTask, mut outcome: Outcome) {
+    let give_up = tokio::time::Instant::now() + Duration::from_millis(task.lease_ms);
+    let mut backoff = Duration::from_millis(100);
+    let mut retried = false;
+    let mut rejected = false;
+    loop {
+        match client.complete(task.id, task.lease_token, &outcome).await {
+            Ok(_) => return,
+            Err(err) if err.is_lease_lost() => {
+                if retried {
+                    tracing::info!("lease no longer held; an earlier report was probably recorded");
+                } else {
+                    tracing::warn!("lease lost before the outcome was reported");
+                }
+                return;
+            }
+            Err(err) if err.is_rejected() => {
+                tracing::warn!(%err, "the orchestrator rejected the outcome");
+                if rejected {
+                    return;
+                }
+                rejected = true;
+                outcome = Outcome::Failure {
+                    error: format!("outcome rejected: {err}"),
+                    retryable: matches!(
+                        outcome,
+                        Outcome::Failure {
+                            retryable: true,
+                            ..
+                        }
+                    ),
+                };
+            }
+            Err(err) => {
+                if tokio::time::Instant::now() + backoff >= give_up {
+                    tracing::warn!(%err, "could not report completion; the task will be retried after its lease expires");
+                    return;
+                }
+                tracing::warn!(%err, ?backoff, "could not report completion; retrying");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(2));
+                retried = true;
+            }
+        }
+    }
 }

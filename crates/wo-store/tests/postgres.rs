@@ -300,3 +300,49 @@ async fn multi_block_task_resumes_after_restore() {
     assert!(!created);
     assert_eq!(again.id, task.id);
 }
+
+#[tokio::test]
+async fn a_decided_task_keeps_its_key_across_a_restart() {
+    let Some(store) = fresh_store().await else {
+        eprintln!("DATABASE_URL not set; skipping");
+        return;
+    };
+    let now = Instant::now();
+    let mut s = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
+    let [t1, t2] = [(); 2].map(|()| {
+        let req = SubmitRequest {
+            plan: Some(Step::parallel([Step::block("x"), Step::block("y")])),
+            ..req(Some("acct"))
+        };
+        s.submit(req, now).unwrap().0.id
+    });
+    let leased = s.poll("q", 10, now);
+    assert_eq!(leased.len(), 2, "only the first task runs");
+    let fatal = || Outcome::Failure {
+        error: "no".into(),
+        retryable: false,
+    };
+    s.complete(leased[0].id, leased[0].lease_token, fatal(), now)
+        .unwrap();
+    store.apply(&coalesce(s.drain_changes())).await.unwrap();
+    drop(s); // crash: t1 has failed, but its other block still runs on a worker
+
+    let snap = store.load().await.unwrap();
+    let mut r = Scheduler::restore(
+        QueueConfig::default(),
+        Duration::from_secs(60),
+        snap.queues,
+        snap.tasks,
+        snap.graphs,
+        now,
+    )
+    .unwrap();
+    assert_eq!(r.get(t1).unwrap().state, TaskState::Failed);
+    assert_eq!(r.get(t2).unwrap().state, TaskState::Queued);
+    assert!(r.poll("q", 10, now).is_empty(), "the key is still held");
+    r.complete(leased[1].id, leased[1].lease_token, fatal(), now)
+        .unwrap();
+    let next = r.poll("q", 10, now);
+    assert_eq!(next.len(), 2);
+    assert!(next.iter().all(|t| t.parent_id == Some(t2)));
+}

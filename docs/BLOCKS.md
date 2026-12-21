@@ -126,6 +126,12 @@ impl Handler for Orders {
 - Sub-blocks are not declared in the plan and work in plain tasks too. Names must be unique within an
   execution; at most 1,000 per execution. A checkpoint also extends the lease.
 
+## Input the store cannot hold
+
+PostgreSQL cannot store NUL characters (`\u0000`), so they are refused with `400 invalid_request` in
+payloads, keys, checkpoints, results and error messages. An `idempotency_key` is at most 2,048 bytes.
+If a handler returns such a value, the SDK reports the execution as failed instead of retrying it.
+
 ## Durability
 
 Blocks are ordinary executions in `wo_tasks` (with `parent_id`, `block` and `checkpoints` columns);

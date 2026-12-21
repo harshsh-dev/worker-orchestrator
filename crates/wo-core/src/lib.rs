@@ -5,6 +5,7 @@ pub mod error;
 pub mod model;
 pub mod plan;
 pub mod scheduler;
+mod validate;
 
 pub use error::Error;
 pub use model::*;

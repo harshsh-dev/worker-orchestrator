@@ -25,6 +25,13 @@ impl ClientError {
     pub fn is_lease_lost(&self) -> bool {
         matches!(self, ClientError::Api { code, .. } if code == "lease_lost")
     }
+
+    /// True if the orchestrator refused the request itself, so sending it again is useless.
+    pub(crate) fn is_rejected(&self) -> bool {
+        matches!(self, ClientError::Api { status, .. } if status.is_client_error()
+            && *status != StatusCode::REQUEST_TIMEOUT
+            && *status != StatusCode::TOO_MANY_REQUESTS)
+    }
 }
 
 #[derive(Deserialize)]
@@ -59,7 +66,9 @@ impl Client {
     /// `base_url` like `http://localhost:8080`.
     pub fn new(base_url: impl Into<String>) -> Result<Self, ClientError> {
         let http = reqwest::Client::builder()
-            .pool_max_idle_per_host(256)
+            // Keep connections of a busy worker open between requests: closing and reopening
+            // them uses up local ports under load.
+            .pool_max_idle_per_host(4_096)
             .timeout(Duration::from_secs(40)) // above the server's 30 s long-poll cap
             .build()?;
         Ok(Self {
