@@ -85,3 +85,85 @@ jobs:
           key: ${{ matrix.id }}-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: ${{ matrix.id }}-${{ runner.os }}-
       - run: ${{ matrix.command }}
+
+  sdks:
+    name: SDKs (Java, Python, Go)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: wo
+          POSTGRES_PASSWORD: wo
+          POSTGRES_DB: wo
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U wo"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      # Without this the Postgres tests skip themselves.
+      DATABASE_URL: postgres://wo:wo@localhost:5432/wo
+      ORCH_URL: http://127.0.0.1:8080
+      API_TOKEN: test-token
+      PYTHONPATH: ${{ github.workspace }}/sdks/python
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+          cache-dependency-path: sdks/java/pom.xml
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.22"
+          cache: false
+      # The oldest version the SDK supports.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.9"
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: sdks-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: sdks-${{ runner.os }}-
+      - name: Start the orchestrator
+        run: |
+          cargo build --release --locked -p wo-server
+          RUST_LOG=error nohup target/release/wo-server > server.log 2>&1 &
+          curl -fsS --retry 30 --retry-delay 1 --retry-connrefused "$ORCH_URL/healthz"
+      - name: Python
+        working-directory: sdks/python
+        run: |
+          python tests/test_sdk.py
+          python examples/hello.py
+          python ../conformance/crash.py python tests/conformance_worker.py
+      - name: Go
+        if: ${{ !cancelled() }}
+        working-directory: sdks/go
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race ./...
+          go run ./examples/hello
+          go build -o "$RUNNER_TEMP/go-worker" ./internal/conformance
+          python ../conformance/crash.py "$RUNNER_TEMP/go-worker"
+      - name: Java
+        if: ${{ !cancelled() }}
+        working-directory: sdks/java
+        run: |
+          mvn -B -q test dependency:build-classpath -Dmdep.outputFile=target/classpath.txt
+          CP="target/classes:target/test-classes:$(cat target/classpath.txt)"
+          java -cp "$CP" io.github.harshshdev.wo.Hello
+          python ../conformance/crash.py java -cp "$CP" io.github.harshshdev.wo.ConformanceWorker
