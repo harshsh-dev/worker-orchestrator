@@ -1,0 +1,67 @@
+# End-to-end test with MongoDB
+
+`crates/mongo-demo` is a client whose workflow has three blocks, each on its own queue:
+
+| Block | Queue (limit) | Work |
+| --- | --- | --- |
+| `load-order` | `mongo-read` (50) | Read one order by id from MongoDB |
+| `price-order` | `api-call` (100) | Call an HTTP API that takes 50 to 150 ms and fails 2% of the time |
+| `save-order` | `mongo-write` (50) | Write the price to the same order |
+
+After a run it checks that every order has the right price and was updated exactly once.
+
+```sh
+scripts/e2e_mongo.sh build
+scripts/e2e_mongo.sh up            # Grafana :3000, Jaeger :16686, Prometheus :9090
+scripts/e2e_mongo.sh load 10000
+API_LIMIT=300 scripts/e2e_mongo.sh load 10000
+scripts/e2e_mongo.sh down          # also deletes this test's databases
+```
+
+`WORKERS` sets the number of worker containers (default 3) and `TRACE_SHARE` the share of traces kept
+(default 0.05), both for `up`. Limits: orchestrator, PostgreSQL and MongoDB 1 CPU each, workers and API
+0.5 CPU and 128 MB each, orchestrator 1 GB of memory (Docker allows it another 1 GB of swap).
+
+## Results (2026-12-21, Docker Desktop on a 10-core Mac, 8 GB for Docker)
+
+Every order was correct and updated exactly once in every run.
+
+| Run | Time | Workflows/s | End to end p50 / p99 |
+| --- | ---: | ---: | --- |
+| 1,000 (all traces kept) | 2.0 s | 493 | 0.55 / 1.29 s |
+| 10,000 | 11.4 s | 876 | 4.9 / 9.5 s |
+| 10,000, one of three workers killed | 18.1 s | 552 | 4.9 / 10.8 s |
+| 100,000 | 105 s | 953 | 46 / 92 s |
+| 100,000 again at once; orchestrator killed for lack of memory | 126 s | 795 | 48 / 91 s |
+
+What sets the speed, with 20,000 workflows:
+
+| `api-call` limit | Workers (API slots) | Workflows/s |
+| ---: | ---: | ---: |
+| 100 | 3 (300) | 926 |
+| 200 | 3 (300) | 1,479 |
+| 300 | 3 (300) | 1,961 |
+| 300 | 1 (100) | 885 |
+
+- **Queueing**: the smaller of the queue limit and the workers' free slots decides. The API never saw more
+  than its limit in flight, with 85,000 blocks waiting.
+- **Allocation**: workers ask for as many blocks as they have free slots, so three equal workers did about
+  a third each.
+- **Dead worker**: its 34 running blocks went to the others when their 10 s leases expired.
+
+![100,000 workflows](img/e2e-mongo-100k.png)
+
+One workflow in Jaeger; nearly all of its 1.5 minutes is waiting for the API queue:
+
+![Trace](img/e2e-mongo-trace.png)
+
+## Limits found
+
+- **Orchestrator memory.** One run of 100,000 fills the 1 GB: finished tasks stay in memory for
+  `RETENTION_SECS` (120 here), and the memory is not given back afterwards. A second 100,000 right after the
+  first got the orchestrator killed. It restarted, restored 309,846 executions in 5.9 s and finished the run.
+  Give it more memory or a shorter retention for backlogs of this size.
+- **Grafana's Jaeger data source** gets 404 from the current Jaeger image, which no longer has the API it
+  uses. Jaeger's own UI works.
+
+![Out of memory: the gap near the end is the restart](img/e2e-mongo-out-of-memory.png)
