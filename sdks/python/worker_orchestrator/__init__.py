@@ -10,12 +10,14 @@ from .client import (
     TransportError,
 )
 from .plan import block, parallel, sequence
-from .worker import Context, FatalError, LeaseLost, Worker
+from .worker import Context, FailedBlock, Failure, FatalError, LeaseLost, Worker
 
 __all__ = [
     "ApiError",
     "Client",
     "Context",
+    "FailedBlock",
+    "Failure",
     "FatalError",
     "LeaseLost",
     "OrchestratorError",

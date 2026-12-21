@@ -36,6 +36,40 @@ type checkpoint struct {
 	Output json.RawMessage `json:"output"`
 }
 
+// Failure tells why the plan did not succeed.
+type Failure struct {
+	// Cancelled: the task was cancelled; otherwise a block failed.
+	Cancelled bool          `json:"cancelled"`
+	Error     string        `json:"error"`
+	Blocks    []FailedBlock `json:"blocks"`
+}
+
+// FailedBlock started and did not succeed. Its work may be done in part or, if only the
+// answer got lost, completely.
+type FailedBlock struct {
+	Name string `json:"name"`
+	// State is failed or cancelled.
+	State string `json:"state"`
+	RunID string `json:"run_id"`
+	// Attempts is how many times a worker took it. 0: it never ran.
+	Attempts    int          `json:"attempts"`
+	Error       string       `json:"error"`
+	Checkpoints []checkpoint `json:"checkpoints"`
+}
+
+// IdempotencyKey is the key its sub-block ran with, to look up or reverse what it did.
+func (b *FailedBlock) IdempotencyKey(name string) string { return b.RunID + ":" + name }
+
+// SubBlock decodes the result of a sub-block. It returns false if that did not complete.
+func (b *FailedBlock) SubBlock(name string, v any) (bool, error) {
+	for _, c := range b.Checkpoints {
+		if c.Name == name {
+			return true, fatal(decode(c.Output, v), "saved sub-block "+name)
+		}
+	}
+	return false, nil
+}
+
 // Execution is what a handler gets for one run of a block or plain task.
 type Execution struct {
 	// ID of this execution, the same on every attempt.
@@ -50,6 +84,8 @@ type Execution struct {
 	FencingToken uint64 `json:"lease_token"`
 	// Traceparent of the submitter, to continue its trace.
 	Traceparent string `json:"trace_context"`
+	// Failure is set in the steps of Request.OnFailure: what went wrong.
+	Failure *Failure `json:"failure"`
 
 	RawPayload  json.RawMessage            `json:"payload"`
 	RawInput    json.RawMessage            `json:"task_payload"`

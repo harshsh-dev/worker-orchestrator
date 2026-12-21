@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 use tokio::sync::{Semaphore, watch};
 use tracing::{Instrument, field};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
-use wo_core::{LeasedTask, Outcome, TaskId};
+use wo_core::{Failure, LeasedTask, Outcome, TaskId};
 
 use crate::client::Client;
 use crate::propagation;
@@ -35,6 +35,8 @@ pub struct TaskContext {
     pub task_payload: Value,
     /// For a block: results of the task's blocks that already succeeded, by name.
     pub results: Map<String, Value>,
+    /// For a block of the task's `on_failure` steps: what went wrong.
+    pub failure: Option<Failure>,
     /// Lease token of this attempt, also usable as a fencing token downstream: it is
     /// strictly larger for every new lease, so a system that remembers the largest token
     /// it has seen can reject writes from a stale worker.
@@ -338,6 +340,7 @@ async fn execute<H: Handler>(
             block: task.block.clone(),
             task_payload: task.task_payload.clone(),
             results: task.results.clone(),
+            failure: task.failure.clone(),
             fencing_token: task.lease_token,
             checkpoints: task
                 .checkpoints

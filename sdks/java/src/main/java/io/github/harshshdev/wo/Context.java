@@ -82,6 +82,11 @@ public final class Context {
         return Json.read(client.mapper, result, type, "result of " + block);
     }
 
+    /** In a step of {@link TaskOptions#onFailure}: what went wrong. Else null. */
+    public Failure failure() {
+        return leased.hasNonNull("failure") ? new Failure(leased.path("failure"), client.mapper) : null;
+    }
+
     /**
      * Grows with every attempt. Systems that remember the largest one they saw can refuse a worker
      * that was given up.

@@ -4,7 +4,7 @@ import os
 import sys
 import time
 
-from worker_orchestrator import Client, Worker
+from worker_orchestrator import Client, FatalError, Worker
 
 worker = Worker(Client.from_env(), sys.argv[1], concurrency=32)
 
@@ -32,6 +32,20 @@ def double(ctx):
 @worker.on("save")
 def save(ctx):
     return ctx.results["double"] + 1
+
+
+@worker.on("refuse")
+def refuse(ctx):
+    ctx.sub_block("first", effect)
+    raise FatalError("refused")
+
+
+@worker.on("undo")
+def undo(ctx):
+    ctx.sub_block("undo", effect)
+    failed = ctx.failure.blocks[0]
+    assert failed.sub_blocks["first"] == failed.idempotency_key("first")
+    return {"undid": ctx.results["double"], "key": failed.idempotency_key("first")}
 
 
 worker.run()

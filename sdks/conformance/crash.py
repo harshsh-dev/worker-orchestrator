@@ -5,6 +5,8 @@
 3. Crash: the worker is killed three times. Every workflow must still end correctly, and only
    what a killed worker was just doing may run twice.
 
+In 2 and 3 every third workflow fails at its last block and runs an on_failure step.
+
 Needs ORCH_URL, API_TOKEN if the server has one, and the Python SDK in PYTHONPATH.
 """
 
@@ -23,6 +25,7 @@ from worker_orchestrator import Client, sequence
 
 CONCURRENCY = 32  # of the workers
 PLAN = sequence("load", "double", "save")
+FAILS = sequence("load", "double", "refuse")
 
 
 class Proxy:
@@ -85,7 +88,12 @@ def main():
         return subprocess.Popen([*command, queue], env=e)
 
     def submit(count):
-        return [client.submit(queue, {"n": n, "steps": True}, plan=PLAN).id for n in range(count)]
+        return [
+            client.submit(
+                queue, {"n": n, "steps": True}, plan=FAILS if n % 3 == 0 else PLAN, on_failure="undo"
+            ).id
+            for n in range(count)
+        ]
 
     def finish(ids, twice):
         """Waits for the workflows and checks them. Returns how many steps ran twice."""
@@ -94,12 +102,19 @@ def main():
             while not (task := client.get(id)).done:
                 assert time.monotonic() < end, f"{id} is still {task.state}"
                 time.sleep(0.02)
-            assert task.state == "succeeded", task
-            assert task.result == {"load": {"n": n}, "double": 2 * n, "save": 2 * n + 1}, task
+            if n % 3 == 0:
+                assert (task.state, task.error) == ("failed", "block refuse failed: refused"), task
+                refused = next(b["run_id"] for b in task.blocks if b["name"] == "refuse")
+                undo = {"undid": 2 * n, "key": f"{refused}:first"}
+                assert task.result == {"load": {"n": n}, "double": 2 * n, "undo": undo}, task
+            else:
+                assert task.state == "succeeded", task
+                assert task.result == {"load": {"n": n}, "double": 2 * n, "save": 2 * n + 1}, task
         effects.seek(0)
         ran = Counter(effects.read().split())
         os.truncate(effects.name, 0)
-        assert len(ran) == 2 * len(ids), f"{len(ran)} different steps ran for {len(ids)} workflows"
+        expected = sum(4 if n % 3 == 0 else 2 for n in range(len(ids)))
+        assert len(ran) == expected, f"{len(ran)} different steps ran, expected {expected}"
         extra = sum(ran.values()) - len(ran)
         assert extra <= twice, f"{extra} steps ran twice, expected at most {twice}"
         return extra
@@ -142,7 +157,7 @@ def main():
             worker.wait()
             worker = start()
         extra = finish(ids, twice=kills * CONCURRENCY)
-        print(f"crash: {kills} kills, all 1500 workflows correct, {extra} of 3000 steps ran twice")
+        print(f"crash: {kills} kills, all 1500 workflows correct, {extra} of 4000 steps ran twice")
     finally:
         worker.kill()
 

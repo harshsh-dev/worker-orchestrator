@@ -12,6 +12,7 @@ import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .client import ApiError, Client, OrchestratorError
@@ -28,6 +29,56 @@ class FatalError(Exception):
 
 class LeaseLost(Exception):
     """Another worker may run this execution now. Let it pass through the handler."""
+
+
+@dataclass(frozen=True)
+class FailedBlock:
+    """A block that started and did not succeed. Its work may be done in part or, if only
+    the answer got lost, completely."""
+
+    name: str
+    #: failed or cancelled
+    state: str
+    #: The block's execution, see :meth:`idempotency_key`.
+    run_id: str
+    #: How many times a worker took it. 0: it never ran.
+    attempts: int
+    error: Optional[str]
+    #: Results of the sub-blocks it completed, by name.
+    sub_blocks: Dict[str, Any]
+
+    def idempotency_key(self, name: str) -> str:
+        """The key its sub-block ran with, to look up or reverse what it did."""
+        return f"{self.run_id}:{name}"
+
+
+@dataclass(frozen=True)
+class Failure:
+    """Why the plan did not succeed."""
+
+    #: The task was cancelled; otherwise a block failed.
+    cancelled: bool
+    error: Optional[str]
+    blocks: List[FailedBlock]
+
+    @staticmethod
+    def _of(v: Dict[str, Any]) -> Failure:
+        blocks = [
+            FailedBlock(
+                name=b["name"],
+                state=b["state"],
+                run_id=b["run_id"],
+                attempts=b["attempts"],
+                error=b.get("error"),
+                sub_blocks=_outputs(b),
+            )
+            for b in v["blocks"]
+        ]
+        return Failure(v["cancelled"], v.get("error"), blocks)
+
+
+def _outputs(v: Dict[str, Any]) -> Dict[str, Any]:
+    return {c["name"]: c.get("output") for c in v.get("checkpoints") or []}
 
 
 class Context:
@@ -50,12 +101,16 @@ class Context:
         self.input: Any = leased.get("task_payload") if self.block else self.payload
         #: Results of the blocks that are already done, by name.
         self.results: Dict[str, Any] = leased.get("results") or {}
+        #: In a step of ``on_failure``: what went wrong. Else None.
+        self.failure: Optional[Failure] = (
+            Failure._of(leased["failure"]) if leased.get("failure") else None
+        )
         #: Grows with every attempt. Systems that remember the largest one they saw can
         #: refuse a worker that was given up.
         self.fencing_token: int = leased["lease_token"]
         self.traceparent: Optional[str] = leased.get("trace_context")
         self._lease = leased["lease_ms"] / 1000
-        self._saved = {c["name"]: c.get("output") for c in leased.get("checkpoints") or []}
+        self._saved = _outputs(leased)
         self._stop = threading.Event()
         self._lost = False
 

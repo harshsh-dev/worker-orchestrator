@@ -76,6 +76,24 @@ class SdkTest {
     }
 
     @Test
+    void onFailureSteps() {
+        worker.on("charge", ctx -> {
+            assertNull(ctx.failure());
+            ctx.subBlock("card", String.class, key -> "tx-1");
+            throw new FatalException("no answer");
+        }).on("refund", ctx -> {
+            Failure.Block charge = ctx.failure().blocks().get(0);
+            assertNull(charge.subBlock("other", String.class));
+            return List.of(ctx.failure().error(), charge.name(), charge.subBlock("card", String.class));
+        }).start();
+        var e = assertThrows(TaskFailedException.class, () -> client.run(
+                queue, null, block("charge"), new TaskOptions().onFailure("refund")));
+        String error = "block charge failed: no answer";
+        assertEquals(error, e.task().error());
+        assertArrayEquals(new String[] {error, "charge", "tx-1"}, e.task().result("refund", String[].class));
+    }
+
+    @Test
     void subBlocksResume() {
         List<String> ran = new CopyOnWriteArrayList<>();
         worker.on(queue, ctx -> {

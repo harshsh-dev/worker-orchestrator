@@ -11,7 +11,7 @@ sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "r
 thiserror = "2.0.21"
 tracing = "0.1.45"
 uuid = "1.26.1"
-wo-core = { version = "0.1.0", path = "../wo-core" }
+wo-core = { version = "0.2.0", path = "../wo-core" }
 
 [lints]
 workspace = true

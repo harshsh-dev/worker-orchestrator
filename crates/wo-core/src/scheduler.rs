@@ -21,8 +21,8 @@ use uuid::Uuid;
 
 use crate::error::Error;
 use crate::model::{
-    BlockView, Change, Checkpoint, GraphRecord, LeasedTask, Outcome, QueueConfig, QueueStats,
-    SubmitRequest, TaskId, TaskRecord, TaskState, TaskView,
+    BlockView, Change, Checkpoint, FailedBlock, Failure, GraphRecord, LeasedTask, Outcome,
+    QueueConfig, QueueStats, SubmitRequest, TaskId, TaskRecord, TaskState, TaskView,
 };
 use crate::packed::Packed;
 use crate::plan::{Actions, BlockState, Graph, NodeStatus, Step};
@@ -330,6 +330,7 @@ struct GraphTask {
     queue: String,
     payload: Packed,
     plan: Step,
+    on_failure: Option<Step>,
     graph: Graph,
     idempotency_key: Option<String>,
     /// Tasks sharing a key run one at a time per the queue's `max_per_key`: the key is
@@ -402,8 +403,52 @@ impl GraphTask {
         self.compacted = true;
         self.payload = Packed::Null;
         self.plan = Step::Sequence(Vec::new());
+        self.on_failure = None;
         self.trace_context = None;
         self.graph.compact();
+    }
+
+    /// The first failed block among `blocks`, as an error message.
+    fn first_error(&self, blocks: std::ops::Range<usize>) -> Option<String> {
+        blocks
+            .into_iter()
+            .find(|&b| self.graph.states()[b] == BlockState::Failed)
+            .map(|b| {
+                format!(
+                    "block {} failed: {}",
+                    self.graph.blocks()[b].name,
+                    self.errors[b].as_deref().unwrap_or("unknown error")
+                )
+            })
+    }
+
+    /// What went wrong, for a block of the failure steps; `None` for a block of the plan.
+    fn failure(&self, block: usize, tasks: &HashMap<TaskId, Box<Task>>) -> Option<Failure> {
+        let plan_blocks = self.graph.plan_blocks();
+        if block < plan_blocks {
+            return None;
+        }
+        let blocks = (0..plan_blocks).filter_map(|b| {
+            let state = self.graph.states()[b];
+            if !matches!(state, BlockState::Failed | BlockState::Cancelled) {
+                return None;
+            }
+            let run_id = self.runs[b]?;
+            let run = tasks.get(&run_id);
+            Some(FailedBlock {
+                name: self.graph.blocks()[b].name.clone(),
+                state,
+                run_id,
+                attempts: run.map_or(0, |t| t.attempt),
+                error: self.errors[b].clone(),
+                checkpoints: run.map(|t| t.checkpoints.clone()).unwrap_or_default(),
+            })
+        });
+        Some(Failure {
+            cancelled: self.cancel_requested,
+            error: self.error.clone(),
+            blocks: blocks.collect(),
+        })
     }
 
     /// Results of the blocks that succeeded, by name.
@@ -423,6 +468,7 @@ impl GraphTask {
             state: self.state,
             payload: self.payload.get(),
             plan: self.plan.clone(),
+            on_failure: self.on_failure.clone(),
             idempotency_key: self.idempotency_key.clone(),
             concurrency_key: self.concurrency_key.clone(),
             seq: self.seq,
@@ -447,7 +493,7 @@ impl GraphTask {
     }
 
     fn from_record(r: GraphRecord, clock: Clock) -> Result<Self, Error> {
-        let graph = Graph::restore(&r.plan, r.block_states, r.decided)?;
+        let graph = Graph::restore(&r.plan, r.on_failure.as_ref(), r.block_states, r.decided)?;
         let n = graph.blocks().len();
         if r.block_runs.len() != n || r.block_results.len() != n || r.block_errors.len() != n {
             return Err(Error::Invalid(format!(
@@ -460,6 +506,7 @@ impl GraphTask {
             queue: r.queue,
             payload: r.payload.into(),
             plan: r.plan,
+            on_failure: r.on_failure,
             graph,
             idempotency_key: r.idempotency_key,
             concurrency_key: r.concurrency_key,
@@ -595,6 +642,9 @@ impl Scheduler {
         if req.plan.is_some() {
             return self.submit_graph(req, now);
         }
+        if req.on_failure.is_some() {
+            return Err(Error::Invalid("on_failure needs a plan".into()));
+        }
         if let Some(key) = &req.idempotency_key
             && let Some(existing) = self.idempotency.get(&(req.queue.clone(), key.clone()))
             && let Some(task) = self.tasks.get(existing)
@@ -724,8 +774,10 @@ impl Scheduler {
             .plan
             .take()
             .ok_or_else(|| Error::Invalid("missing plan".into()))?;
-        let graph = Graph::compile(&plan)?;
+        let on_failure = req.on_failure.take();
+        let graph = Graph::compile(&plan, on_failure.as_ref())?;
         validate::plan(&plan)?;
+        on_failure.as_ref().map_or(Ok(()), validate::plan)?;
         for spec in graph.blocks() {
             if let Some(q) = &spec.queue {
                 validate_name(q)?;
@@ -746,6 +798,7 @@ impl Scheduler {
             queue: req.queue,
             payload: req.payload.into(),
             plan,
+            on_failure,
             graph,
             idempotency_key: req.idempotency_key,
             concurrency_key: req.concurrency_key,
@@ -871,7 +924,7 @@ impl Scheduler {
         if g.state != TaskState::Queued {
             return;
         }
-        g.graph.cancel(); // nothing started, so this only marks the blocks skipped
+        g.graph.cancel(false); // nothing started, so this only marks the blocks skipped
         g.error = Some("start deadline passed".into());
         self.close_graph(id, TaskState::Expired, now);
     }
@@ -890,6 +943,14 @@ impl Scheduler {
 
     fn apply_actions(&mut self, id: TaskId, actions: Actions, now: Instant) {
         self.dirty_graphs.insert(id);
+        if let Some(g) = self.graphs.get_mut(&id)
+            && g.graph.status() == NodeStatus::Failed
+            && g.error.is_none()
+            && !g.cancel_requested
+        {
+            // Before the failure steps run, so that they and the task's view show it.
+            g.error = g.first_error(0..g.graph.plan_blocks());
+        }
         for b in actions.start {
             let Some(g) = self.graphs.get(&id) else {
                 return;
@@ -938,21 +999,11 @@ impl Scheduler {
             NodeStatus::Succeeded => TaskState::Succeeded,
             NodeStatus::Failed | NodeStatus::Running => TaskState::Failed,
         };
-        if state == TaskState::Failed && g.error.is_none() {
-            g.error = g
-                .graph
-                .blocks()
-                .iter()
-                .zip(g.graph.states())
-                .zip(&g.errors)
-                .find(|((_, s), _)| **s == BlockState::Failed)
-                .map(|((spec, _), e)| {
-                    format!(
-                        "block {} failed: {}",
-                        spec.name,
-                        e.as_deref().unwrap_or("unknown error")
-                    )
-                });
+        if let Some(e) = g.first_error(g.graph.plan_blocks()..g.errors.len()) {
+            g.error = Some(match g.error.take() {
+                Some(first) => format!("{first}; on_failure: {e}"),
+                None => format!("on_failure: {e}"),
+            });
         }
         self.close_graph(id, state, now);
     }
@@ -1113,8 +1164,11 @@ impl Scheduler {
             task.lease_token = Some(token);
             task.lease_expires = Some(expires);
             let queue_wait = now.saturating_duration_since(task.ready_since);
-            let (task_payload, results) = match task.parent.and_then(|(g, _)| self.graphs.get(&g)) {
-                Some(g) => (g.payload.get(), g.result_map()),
+            let graph = task
+                .parent
+                .and_then(|(g, b)| Some((self.graphs.get(&g)?, b)));
+            let (task_payload, results) = match graph {
+                Some((g, _)) => (g.payload.get(), g.result_map()),
                 None => (Value::Null, Map::new()),
             };
             out.push(LeasedTask {
@@ -1130,8 +1184,12 @@ impl Scheduler {
                 block: task.block.clone(),
                 task_payload,
                 results,
+                failure: None,
                 checkpoints: task.checkpoints.clone(),
             });
+            if let (Some((g, b)), Some(leased)) = (graph, out.last_mut()) {
+                leased.failure = g.failure(b, &self.tasks);
+            }
             queue.running += 1;
             self.leases.insert((expires, token, id));
             self.dirty.insert(id);
@@ -1308,12 +1366,19 @@ impl Scheduler {
 
     /// Cancels a task. A queued or retry-waiting execution is cancelled at once; a running
     /// one is flagged and its worker learns about it on its next heartbeat. Cancelling a
-    /// multi-block task skips its pending blocks and cancels its active ones.
+    /// multi-block task skips its pending blocks and cancels its active ones; its failure
+    /// steps then run if a worker had taken a block, and are not cancelled themselves.
     pub fn cancel(&mut self, id: TaskId, now: Instant) -> Result<TaskView, Error> {
         if let Some(g) = self.graphs.get_mut(&id) {
-            if !g.state.is_terminal() {
+            if !g.state.is_terminal() && g.graph.status() == NodeStatus::Running {
                 g.cancel_requested = true;
-                let actions = g.graph.cancel();
+                let worked = g
+                    .runs
+                    .iter()
+                    .flatten()
+                    // An execution that is gone finished long ago.
+                    .any(|run| self.tasks.get(run).is_none_or(|t| t.attempt > 0));
+                let actions = g.graph.cancel(g.on_failure.is_some() && worked);
                 self.apply_actions(id, actions, now);
             }
             self.pump(now);
@@ -1575,11 +1640,16 @@ impl Scheduler {
         self.finished_graphs.extend(still_held);
 
         // Retention of finished tasks.
+        let mut needed = Vec::new();
         while let Some(&(at, id)) = self.finished.front() {
             if now.saturating_duration_since(at) < self.retention {
                 break;
             }
             self.finished.pop_front();
+            if self.needed_on_failure(id) {
+                needed.push((now, id));
+                continue;
+            }
             if let Some(task) = self.tasks.remove(&id) {
                 self.dirty.remove(&id);
                 self.deleted.push(id);
@@ -1589,7 +1659,19 @@ impl Scheduler {
             }
         }
 
+        self.finished.extend(needed);
+
         self.release_spare_capacity();
+    }
+
+    /// True for a block whose saved sub-blocks the failure steps of its task may still ask for.
+    fn needed_on_failure(&self, run: TaskId) -> bool {
+        self.tasks.get(&run).is_some_and(|t| {
+            t.state != TaskState::Succeeded
+                && t.parent
+                    .and_then(|(g, _)| self.graphs.get(&g))
+                    .is_some_and(|g| g.on_failure.is_some() && !g.state.is_terminal())
+        })
     }
 
     /// Collections keep the capacity of their largest size; gives it back after a peak.

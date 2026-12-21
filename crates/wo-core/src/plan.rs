@@ -181,7 +181,7 @@ pub struct Actions {
     pub start: Vec<usize>,
     /// Active blocks to cancel, by index.
     pub cancel: Vec<usize>,
-    /// Set once the whole plan is decided.
+    /// Set once the whole plan is decided and its failure steps, if they run, are done.
     pub finished: Option<NodeStatus>,
 }
 
@@ -191,6 +191,10 @@ pub struct Graph {
     /// Immutable after compile; shared so evaluation can walk it while updating state.
     nodes: Arc<Vec<NodeKind>>,
     root: usize,
+    /// Steps to run if `root` fails. Their blocks come after the plan's own.
+    on_failure: Option<usize>,
+    /// How many of `blocks` belong to the plan itself.
+    plan_blocks: usize,
     blocks: Vec<BlockSpec>,
     states: Vec<BlockState>,
     /// Decided outcome per node. Once a node is decided it never changes, so a late
@@ -199,8 +203,8 @@ pub struct Graph {
 }
 
 impl Graph {
-    /// Validates and compiles a plan.
-    pub fn compile(plan: &Step) -> Result<Self, Error> {
+    /// Validates and compiles a plan, and the steps to run if it fails.
+    pub fn compile(plan: &Step, on_failure: Option<&Step>) -> Result<Self, Error> {
         let mut nodes = Vec::new();
         let mut blocks = Vec::new();
         let mut names = HashSet::new();
@@ -208,7 +212,16 @@ impl Graph {
         if blocks.is_empty() {
             return Err(Error::Invalid("a plan needs at least one block".into()));
         }
+        let plan_blocks = blocks.len();
+        let on_failure = on_failure
+            .map(|step| add(step, 0, &mut names, &mut nodes, &mut blocks))
+            .transpose()?;
+        if on_failure.is_some() && blocks.len() == plan_blocks {
+            return Err(Error::Invalid("on_failure needs at least one block".into()));
+        }
         Ok(Self {
+            on_failure,
+            plan_blocks,
             states: vec![BlockState::Pending; blocks.len()],
             decided: vec![None; nodes.len()],
             nodes: Arc::new(nodes),
@@ -220,10 +233,11 @@ impl Graph {
     /// Rebuilds a graph from a persisted plan and progress.
     pub fn restore(
         plan: &Step,
+        on_failure: Option<&Step>,
         states: Vec<BlockState>,
         decided: Vec<Option<NodeStatus>>,
     ) -> Result<Self, Error> {
-        let mut g = Self::compile(plan)?;
+        let mut g = Self::compile(plan, on_failure)?;
         if states.len() != g.states.len() || decided.len() != g.decided.len() {
             return Err(Error::Invalid(
                 "persisted progress does not match the plan".into(),
@@ -255,6 +269,12 @@ impl Graph {
         self.blocks.iter().position(|b| b.name == name)
     }
 
+    /// How many blocks belong to the plan; the ones after them run only if it fails.
+    pub fn plan_blocks(&self) -> usize {
+        self.plan_blocks
+    }
+
+    /// Outcome of the plan itself, without its failure steps.
     pub fn status(&self) -> NodeStatus {
         self.decided[self.root].unwrap_or(NodeStatus::Running)
     }
@@ -292,19 +312,50 @@ impl Graph {
         if let Some(status) = self.decided[self.root] {
             // Whatever is left can no longer matter.
             self.stop(self.root, &mut actions);
-            actions.finished = Some(status);
+            if self.after_plan(status, &mut actions) {
+                actions.finished = Some(status);
+            }
         }
         actions
     }
 
-    /// Cancels the whole plan: pending blocks are skipped, active ones cancelled.
-    pub fn cancel(&mut self) -> Actions {
+    /// Runs the failure steps if the plan failed. Returns whether nothing is left to do.
+    fn after_plan(&mut self, status: NodeStatus, actions: &mut Actions) -> bool {
+        let Some(steps) = self.on_failure else {
+            return true;
+        };
+        if status == NodeStatus::Succeeded {
+            self.stop(steps, actions);
+            return true;
+        }
+        // A cancelled block may still run on its worker. Undoing its work before it has
+        // stopped would race with it.
+        if self.states[..self.plan_blocks].contains(&BlockState::Active) {
+            return false;
+        }
+        self.visit(steps, actions) != NodeStatus::Running
+    }
+
+    /// Cancels the plan: pending blocks are skipped, active ones cancelled. The failure
+    /// steps follow, unless `run_on_failure` is false.
+    pub fn cancel(&mut self, run_on_failure: bool) -> Actions {
         let mut actions = Actions::default();
         if self.decided[self.root].is_none() {
             self.decided[self.root] = Some(NodeStatus::Failed);
         }
-        self.stop(self.root, &mut actions);
-        actions.finished = self.decided[self.root];
+        if !run_on_failure && let Some(steps) = self.on_failure {
+            self.decided[steps] = Some(NodeStatus::Failed);
+            self.stop(steps, &mut actions);
+        }
+        let rest = self.advance();
+        actions.start.extend(rest.start);
+        actions.cancel.extend(rest.cancel);
+        // Without failure steps, a cancelled plan is decided although blocks still stop.
+        actions.finished = if run_on_failure {
+            rest.finished
+        } else {
+            self.decided[self.root]
+        };
         actions
     }
 

@@ -106,6 +106,48 @@ pub struct SubmitRequest {
     /// every block receives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<Step>,
+    /// Steps to run if the plan fails, or is cancelled after a worker took one of its
+    /// blocks. They start once every block of the plan has stopped, and get a [`Failure`].
+    /// The task ends after them, still as failed or cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_failure: Option<Step>,
+}
+
+/// Why the plan of a task did not succeed, for the blocks of its `on_failure` steps.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Failure {
+    /// The task was cancelled; otherwise a block failed.
+    pub cancelled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Blocks that started and did not succeed. Their work may be done in part or, if only
+    /// the answer got lost, completely.
+    #[serde(default)]
+    pub blocks: Vec<FailedBlock>,
+}
+
+/// A block that started and did not succeed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FailedBlock {
+    pub name: String,
+    /// `failed` or `cancelled`.
+    pub state: BlockState,
+    /// The block's execution. Its sub-blocks used the idempotency keys `<run_id>:<name>`.
+    pub run_id: TaskId,
+    /// How many times a worker took it. 0: it never ran.
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Sub-blocks it completed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checkpoints: Vec<Checkpoint>,
+}
+
+impl FailedBlock {
+    /// The key its sub-block `name` ran with, for example to look up or reverse a payment.
+    pub fn idempotency_key(&self, name: &str) -> String {
+        format!("{}:{name}", self.run_id)
+    }
 }
 
 /// Public view of one block of a multi-block task.
@@ -193,6 +235,9 @@ pub struct LeasedTask {
     /// For a block execution: results of the task's blocks that already succeeded, by name.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub results: Map<String, Value>,
+    /// For a block of a task's `on_failure` steps: what went wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Failure>,
     /// Sub-blocks completed by earlier attempts. The handler skips them and resumes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checkpoints: Vec<Checkpoint>,
@@ -265,6 +310,8 @@ pub struct GraphRecord {
     pub state: TaskState,
     pub payload: Value,
     pub plan: Step,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_failure: Option<Step>,
     pub idempotency_key: Option<String>,
     #[serde(default)]
     pub concurrency_key: Option<String>,

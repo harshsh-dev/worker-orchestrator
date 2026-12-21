@@ -13,7 +13,7 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["full"] }
 tracing = "0.1.44"
 tracing-opentelemetry = "0.34.0"
-wo-core = { version = "0.1.0", path = "../wo-core" }
+wo-core = { version = "0.2.0", path = "../wo-core" }
 
 [lints]
 workspace = true

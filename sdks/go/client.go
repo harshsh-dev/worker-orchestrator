@@ -157,6 +157,10 @@ type Request struct {
 	Payload any    `json:"payload,omitempty"`
 	// Plan makes the task a workflow. Without it the task is a single block.
 	Plan Step `json:"plan,omitempty"`
+	// OnFailure runs if the plan fails, or is cancelled after it began. It starts when all
+	// blocks of the plan have stopped, and finds the reason in Execution.Failure. The task
+	// still ends as failed or cancelled.
+	OnFailure Step `json:"on_failure,omitempty"`
 	// ConcurrencyKey: tasks with the same key run one at a time in arrival order.
 	ConcurrencyKey string `json:"concurrency_key,omitempty"`
 	// IdempotencyKey: submitting again with the same key returns the first task.

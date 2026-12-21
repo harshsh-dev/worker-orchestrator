@@ -3,7 +3,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>io.github.harshsh-dev</groupId>
   <artifactId>worker-orchestrator</artifactId>
-  <version>0.1.1</version>
+  <version>0.2.0</version>
   <name>Worker orchestrator SDK</name>
   <description>Client and worker for the worker orchestrator</description>
   <url>https://github.com/harshsh-dev/worker-orchestrator</url>
