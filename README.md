@@ -16,6 +16,8 @@ memory. Migrations run on start.
 - A `2xx` reply to submit, complete, cancel or queue configuration means the change is committed.
   If the store is unreachable these calls return `503 store_unavailable` after 10 s and the write is
   retried in the background.
+- Workers get a task only after its submit is committed, so a crash cannot undo a task that already
+  started. Resubmitting after an unconfirmed submit is therefore safe with an idempotency key.
 - Leases and heartbeats are written in the background. A crash can lose a just-granted lease; the task
   is then handed out again (at-least-once, as with any lease expiry).
 - On start the orchestrator loads all tasks and rebuilds its exact state: running tasks keep their leases,

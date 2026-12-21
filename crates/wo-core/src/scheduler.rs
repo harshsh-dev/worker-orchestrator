@@ -13,6 +13,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::Bound;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
@@ -219,6 +220,20 @@ impl QueueState {
             running: 0,
             retry_wait: 0,
         }
+    }
+
+    /// First ready task among those submitted up to `up_to`. Within a priority the ready
+    /// set is in submit order, so one later task means the rest of its priority is later too.
+    fn next_ready(&self, up_to: u64) -> Option<ReadyKey> {
+        let mut key = *self.ready.first()?;
+        while key.1 > up_to {
+            let end_of_priority = (key.0, u64::MAX, u64::MAX, Uuid::max());
+            key = *self
+                .ready
+                .range((Bound::Excluded(end_of_priority), Bound::Unbounded))
+                .next()?;
+        }
+        Some(key)
     }
 }
 
@@ -978,6 +993,18 @@ impl Scheduler {
     /// Leases up to `max_tasks` ready tasks of `queue` to a worker, within the queue's
     /// running limit. Expired tasks found on the way are finished as `Expired`.
     pub fn poll(&mut self, queue_name: &str, max_tasks: usize, now: Instant) -> Vec<LeasedTask> {
+        self.poll_submitted(queue_name, max_tasks, u64::MAX, now)
+    }
+
+    /// Like `poll`, but passes over tasks submitted after submit number `up_to`
+    /// (see `last_submit_seq`). The blocks of a task count as submitted with it.
+    pub fn poll_submitted(
+        &mut self,
+        queue_name: &str,
+        max_tasks: usize,
+        up_to: u64,
+        now: Instant,
+    ) -> Vec<LeasedTask> {
         let mut out = Vec::new();
         loop {
             if out.len() >= max_tasks {
@@ -989,9 +1016,10 @@ impl Scheduler {
             if queue.running >= queue.config.max_running {
                 break;
             }
-            let Some(ready_key) = queue.ready.pop_first() else {
+            let Some(ready_key) = queue.next_ready(up_to) else {
                 break;
             };
+            queue.ready.remove(&ready_key);
             let lease_ms = queue.config.lease_ms;
             let id = ready_key.3;
             let Some(task) = self.tasks.get_mut(&id) else {
@@ -1668,6 +1696,11 @@ impl Scheduler {
             }
         }
         Ok(s)
+    }
+
+    /// Number of the latest submit. Submits are numbered in order.
+    pub fn last_submit_seq(&self) -> u64 {
+        self.next_seq
     }
 
     /// A task, a multi-block task or a block execution.

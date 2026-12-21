@@ -5,7 +5,7 @@
 //! `DATABASE_URL=postgres://wo:wo@localhost:5432/wo cargo test --release -p wo-server --test blocks_crash -- --ignored --nocapture`
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -29,6 +29,27 @@ fn spawn_server(db: &str, port: u16) -> Child {
         .stderr(Stdio::inherit())
         .spawn()
         .unwrap()
+}
+
+/// Creates a throwaway database with the given settings and returns its URL.
+async fn create_db(url: &str, settings: &[&str]) -> String {
+    let name = format!("wo_crash_{}", uuid::Uuid::new_v4().simple());
+    let mut admin = sqlx::PgConnection::connect(url).await.unwrap();
+    let mut statements = vec![format!("CREATE DATABASE {name}")];
+    statements.extend(
+        settings
+            .iter()
+            .map(|s| format!("ALTER DATABASE {name} SET {s}")),
+    );
+    for sql in statements {
+        sqlx::query(&sql).execute(&mut admin).await.unwrap();
+    }
+    format!("{}/{name}", url.rsplit_once('/').unwrap().0)
+}
+
+fn free_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
 }
 
 async fn wait_healthy(base: &str) {
@@ -77,17 +98,8 @@ async fn orchestrator_crash_mid_block() {
     let Ok(url) = std::env::var("DATABASE_URL") else {
         return;
     };
-    let name = format!("wo_crash_{}", uuid::Uuid::new_v4().simple());
-    let mut admin = sqlx::PgConnection::connect(&url).await.unwrap();
-    sqlx::query(&format!("CREATE DATABASE {name}"))
-        .execute(&mut admin)
-        .await
-        .unwrap();
-    let db = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
+    let db = create_db(&url, &[]).await;
+    let port = free_port();
     let base = format!("http://127.0.0.1:{port}");
 
     let mut server = spawn_server(&db, port);
@@ -228,6 +240,105 @@ async fn orchestrator_crash_mid_block() {
     for w in workers {
         w.abort();
     }
+    server.kill().unwrap();
+    server.wait().unwrap();
+}
+
+/// Records under which execution ids each request ran.
+#[derive(Default)]
+struct Seen(Mutex<HashMap<u64, HashSet<TaskId>>>);
+
+impl Handler for Seen {
+    async fn handle(&self, ctx: TaskContext) -> Result<Value, HandlerError> {
+        let i = ctx.payload.as_u64().unwrap();
+        self.0.lock().unwrap().entry(i).or_default().insert(ctx.id);
+        Ok(Value::Null)
+    }
+}
+
+/// A submit that was cut off by the crash is sent again with the same idempotency key and
+/// may create the task anew. That is only safe if no worker had started the lost one:
+/// its side effects would repeat under a different execution id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "crash test; needs DATABASE_URL"]
+async fn an_unconfirmed_task_never_runs_under_two_ids() {
+    const N: u64 = 3_000;
+    const CLIENTS: u64 = 50;
+    let Ok(url) = std::env::var("DATABASE_URL") else {
+        return;
+    };
+    // Slow commits, so the crash reliably lands while submits wait for theirs.
+    let db = create_db(&url, &["commit_delay = 20000", "commit_siblings = 0"]).await;
+    let port = free_port();
+    let base = format!("http://127.0.0.1:{port}");
+    let mut server = spawn_server(&db, port);
+    wait_healthy(&base).await;
+    let client = Client::new(&base).unwrap();
+
+    let seen = Arc::new(Seen::default());
+    let cfg = WorkerConfig {
+        concurrency: 200,
+        poll_wait: Duration::from_millis(500),
+        ..WorkerConfig::new("submits")
+    };
+    let worker = tokio::spawn(
+        Worker::new(client.clone(), cfg).run(Arc::clone(&seen), std::future::pending()),
+    );
+    let submitters: Vec<_> = (0..CLIENTS)
+        .map(|c| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let mut resubmitted = 0;
+                for i in (c..N).step_by(CLIENTS as usize) {
+                    let req = SubmitRequest {
+                        queue: "submits".into(),
+                        payload: json!(i),
+                        idempotency_key: Some(format!("s{i}")),
+                        ..SubmitRequest::default()
+                    };
+                    let mut tries = 0;
+                    while let Err(err) = client.submit(&req).await {
+                        tries += 1;
+                        assert!(tries < 400, "submit {i} never succeeded: {err}");
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    resubmitted += u32::from(tries > 0);
+                }
+                resubmitted
+            })
+        })
+        .collect();
+
+    let count = || seen.0.lock().unwrap().len() as u64;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while count() < N / 3 {
+        assert!(Instant::now() < deadline, "only {} tasks ran", count());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    server.kill().unwrap(); // SIGKILL
+    server.wait().unwrap();
+    let mut server = spawn_server(&db, port);
+
+    let mut resubmitted = 0;
+    for s in submitters {
+        resubmitted += s.await.unwrap();
+    }
+    assert!(resubmitted > 0, "the crash must cut off some submits");
+    while count() < N {
+        assert!(Instant::now() < deadline, "only {} tasks ran", count());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let twice = seen
+        .0
+        .lock()
+        .unwrap()
+        .values()
+        .filter(|ids| ids.len() > 1)
+        .count();
+    eprintln!("{resubmitted} submits sent again; {twice} tasks ran under two ids");
+    assert_eq!(twice, 0);
+
+    worker.abort();
     server.kill().unwrap();
     server.wait().unwrap();
 }

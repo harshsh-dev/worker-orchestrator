@@ -3,11 +3,12 @@
 //! durable writes.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, mpsc, oneshot};
-use wo_core::{Change, Event, Scheduler, TaskId, TaskView};
+use wo_core::{Change, Event, LeasedTask, Scheduler, TaskId, TaskView};
 use wo_store::{Store, coalesce};
 
 use crate::metrics::Metrics;
@@ -45,6 +46,8 @@ impl Inner {
 /// Changes on their way to the store, with an optional acknowledgement once committed.
 struct Batch {
     changes: Vec<Change>,
+    /// Every submit up to this one is in this batch or an earlier one.
+    submit_seq: u64,
     ack: Option<oneshot::Sender<()>>,
 }
 
@@ -57,15 +60,27 @@ pub struct AppState {
     inner: Mutex<Inner>,
     /// Ordered channel to the single store writer; `None` in in-memory mode.
     persist: Option<mpsc::UnboundedSender<Batch>>,
+    /// Every submit up to this number is committed.
+    committed: Arc<AtomicU64>,
     /// Woken whenever capacity or ready work may have changed, so long-polling workers re-check.
-    pub work_changed: Notify,
+    pub work_changed: Arc<Notify>,
     pub metrics: Arc<Metrics>,
 }
 
 impl AppState {
     /// In-memory mode: nothing survives a restart.
     pub fn in_memory(sched: Scheduler) -> Arc<Self> {
-        Arc::new(Self::build(sched, None, Arc::new(Metrics::new())))
+        Arc::new(Self {
+            inner: Mutex::new(Inner {
+                sched,
+                waiters: HashMap::new(),
+            }),
+            persist: None,
+            // Without a store there is nothing to wait for.
+            committed: Arc::new(AtomicU64::new(u64::MAX)),
+            work_changed: Arc::new(Notify::new()),
+            metrics: Arc::new(Metrics::new()),
+        })
     }
 
     /// Durable mode: every change is written to `store` by one background writer that
@@ -73,24 +88,39 @@ impl AppState {
     pub fn with_store<S: Store>(sched: Scheduler, store: S) -> Arc<Self> {
         let (tx, rx) = mpsc::unbounded_channel();
         let metrics = Arc::new(Metrics::new());
-        tokio::spawn(writer(store, rx, Arc::clone(&metrics)));
-        Arc::new(Self::build(sched, Some(tx), metrics))
-    }
-
-    fn build(
-        sched: Scheduler,
-        persist: Option<mpsc::UnboundedSender<Batch>>,
-        metrics: Arc<Metrics>,
-    ) -> Self {
-        Self {
+        // Everything restored from the store is committed.
+        let committed = Arc::new(AtomicU64::new(sched.last_submit_seq()));
+        let work_changed = Arc::new(Notify::new());
+        tokio::spawn(writer(
+            store,
+            rx,
+            Arc::clone(&committed),
+            Arc::clone(&work_changed),
+            Arc::clone(&metrics),
+        ));
+        Arc::new(Self {
             inner: Mutex::new(Inner {
                 sched,
                 waiters: HashMap::new(),
             }),
-            persist,
-            work_changed: Notify::new(),
+            persist: Some(tx),
+            committed,
+            work_changed,
             metrics,
-        }
+        })
+    }
+
+    /// Leases ready tasks to a worker, passing over those whose submit is not committed yet.
+    /// `work_changed` fires when more submits are committed.
+    ///
+    /// Otherwise a crash could undo a task that a worker already started. Its client, whose
+    /// submit was never confirmed, would create it anew under a different id, and its side
+    /// effects would repeat under different idempotency keys. Only the submit matters: later
+    /// blocks of a task get the same ids when they are created again, and a lost lease just
+    /// means the same execution is handed out again.
+    pub fn lease(&self, queue: &str, max: usize) -> Vec<LeasedTask> {
+        let committed = self.committed.load(Ordering::Acquire);
+        self.run(|inner, now| inner.sched.poll_submitted(queue, max, committed, now))
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -140,7 +170,15 @@ impl AppState {
                 ack_rx = Some(rx);
                 tx
             });
-            if persist.send(Batch { changes, ack }).is_err() {
+            let submit_seq = inner.sched.last_submit_seq();
+            if persist
+                .send(Batch {
+                    changes,
+                    submit_seq,
+                    ack,
+                })
+                .is_err()
+            {
                 tracing::error!("store writer stopped; changes are not being persisted");
             }
         }
@@ -193,14 +231,22 @@ impl AppState {
 /// The single store writer. Takes everything queued since its last write, merges it and
 /// commits it in one transaction (group commit). Retries forever on failure so no change
 /// is skipped; callers waiting on durability get 503 meanwhile.
-async fn writer<S: Store>(store: S, mut rx: mpsc::UnboundedReceiver<Batch>, metrics: Arc<Metrics>) {
+async fn writer<S: Store>(
+    store: S,
+    mut rx: mpsc::UnboundedReceiver<Batch>,
+    committed: Arc<AtomicU64>,
+    work_changed: Arc<Notify>,
+    metrics: Arc<Metrics>,
+) {
     while let Some(first) = rx.recv().await {
         let mut changes = first.changes;
+        let mut submit_seq = first.submit_seq;
         let mut acks = vec![first.ack];
         while changes.len() < MAX_BATCH_CHANGES {
             match rx.try_recv() {
                 Ok(b) => {
                     changes.extend(b.changes);
+                    submit_seq = b.submit_seq;
                     acks.push(b.ack);
                 }
                 Err(_) => break,
@@ -222,6 +268,9 @@ async fn writer<S: Store>(store: S, mut rx: mpsc::UnboundedReceiver<Batch>, metr
                     backoff = (backoff * 2).min(Duration::from_secs(5));
                 }
             }
+        }
+        if committed.swap(submit_seq, Ordering::AcqRel) != submit_seq {
+            work_changed.notify_waiters(); // workers may start these tasks now
         }
         for ack in acks.into_iter().flatten() {
             let _ = ack.send(());

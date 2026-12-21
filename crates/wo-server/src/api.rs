@@ -328,7 +328,7 @@ async fn poll(State(st): State<Arc<AppState>>, Json(body): Json<PollBody>) -> Js
         let tasks = if max == 0 {
             Vec::new()
         } else {
-            st.run(|inner, now| inner.sched.poll(&body.queue, max, now))
+            st.lease(&body.queue, max)
         };
         if !tasks.is_empty() || Instant::now() >= deadline {
             st.metrics.record_poll(&body.queue, !tasks.is_empty());
