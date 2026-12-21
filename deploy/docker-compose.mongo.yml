@@ -1,0 +1,92 @@
+# End-to-end test with MongoDB on restricted resources, on top of docker-compose.yml:
+#   scripts/e2e_mongo.sh up            start everything
+#   scripts/e2e_mongo.sh load 10000    run 10,000 workflows and check the result
+# See docs/E2E_MONGO.md.
+
+x-app-env: &app-env
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+  # Keep a share of the traces: 100,000 workflows make over a million spans.
+  OTEL_TRACES_SAMPLER: parentbased_traceidratio
+  OTEL_TRACES_SAMPLER_ARG: ${TRACE_SHARE:-0.05}
+  RUST_LOG: info  # the filter applies to trace spans too
+  ORCH_URL: http://orchestrator:8080
+  MONGO_URL: mongodb://mongo:27017
+  API_URL: http://pricing-api:9100/quote
+
+services:
+  orchestrator:
+    environment:
+      OTEL_TRACES_SAMPLER: parentbased_traceidratio
+      OTEL_TRACES_SAMPLER_ARG: ${TRACE_SHARE:-0.05}
+    cpus: 1
+    mem_limit: 1g
+
+  # Not part of this test.
+  demo-client:
+    profiles: ["demo"]
+
+  mongo:
+    image: mongo:8
+    command: ["mongod", "--wiredTigerCacheSizeGB", "0.25", "--quiet"]
+    cpus: 1
+    mem_limit: 768m
+
+  pricing-api:
+    image: worker-orchestrator:dev
+    command: ["mongo-demo", "api"]
+    environment:
+      <<: *app-env
+      OTEL_SERVICE_NAME: pricing-api
+    cpus: 0.5
+    mem_limit: 128m
+    depends_on: [otel-collector]
+
+  mongo-worker:
+    image: worker-orchestrator:dev
+    command: ["mongo-demo", "worker"]
+    environment:
+      <<: *app-env
+      OTEL_SERVICE_NAME: mongo-worker
+    cpus: 0.5
+    mem_limit: 128m
+    deploy:
+      replicas: ${WORKERS:-3}
+    depends_on: [orchestrator, mongo, pricing-api]
+    restart: unless-stopped
+
+  mongo-load:
+    image: worker-orchestrator:dev
+    profiles: ["load"]
+    entrypoint: ["mongo-demo", "load"]
+    environment:
+      <<: *app-env
+      OTEL_SERVICE_NAME: mongo-load
+      # Most blocks each queue runs at once, whatever the number of workers.
+      READ_LIMIT: ${READ_LIMIT:-50}
+      API_LIMIT: ${API_LIMIT:-100}
+      WRITE_LIMIT: ${WRITE_LIMIT:-50}
+    cpus: 1
+    mem_limit: 512m
+
+  postgres:
+    cpus: 1
+    mem_limit: 768m
+
+  otel-collector:
+    cpus: 1
+    mem_limit: 768m
+
+  jaeger:
+    cpus: 1
+    mem_limit: 1g
+
+  prometheus:
+    mem_limit: 512m
+    volumes:
+      - ./prometheus/prometheus.mongo.yml:/etc/prometheus/prometheus.yml:ro
+    extra_hosts: ["host.docker.internal:host-gateway"]
+
+  grafana:
+    mem_limit: 512m
+    environment:
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/e2e-mongo.json
