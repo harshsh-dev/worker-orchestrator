@@ -78,9 +78,22 @@ services:
       - "4318:4318"
     depends_on:
       - jaeger
+      - loki
+
+  # Logs of every workflow; read in Grafana (dashboards "Workflows" and "Workflow").
+  loki:
+    image: grafana/loki:3.2.1
+    command: ["-config.file=/etc/loki/loki.yaml"]
+    volumes:
+      - ./loki/loki.yaml:/etc/loki/loki.yaml:ro
+      - lokidata:/loki
+    ports:
+      - "3100:3100"
 
   jaeger:
     image: jaegertracing/jaeger:latest
+    # Traces are kept in memory: the oldest go once there are this many.
+    command: ["--set=extensions.jaeger_storage.backends.some_storage.memory.max_traces=15000"]
     ports:
       - "16686:16686"
 
@@ -110,6 +123,8 @@ services:
     depends_on:
       - prometheus
       - jaeger
+      - loki
 
 volumes:
   pgdata:
+  lokidata:

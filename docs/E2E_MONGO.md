@@ -19,8 +19,11 @@ scripts/e2e_mongo.sh down          # also deletes this test's databases
 ```
 
 `WORKERS` sets the number of worker containers (default 3) and `TRACE_SHARE` the share of traces kept
-(default 0.05), both for `up`. Limits: orchestrator, PostgreSQL and MongoDB 1 CPU each, workers and API
+(default 0.05), both for `up`. `load` picks the
+share for its own workflows: all of a small run, about 5,000 of a large one (`LOAD_TRACE_SHARE` overrides it). Limits: orchestrator, PostgreSQL and MongoDB 1 CPU each, workers and API
 0.5 CPU and 128 MB each, orchestrator 1 GB of memory (Docker allows it another 1 GB of swap).
+
+To look into single workflows, open http://localhost:3000/d/workflows ([how it works](WORKFLOW_UI.md)).
 
 ## Results (2026-12-21, Docker Desktop on a 10-core Mac, 8 GB for Docker)
 

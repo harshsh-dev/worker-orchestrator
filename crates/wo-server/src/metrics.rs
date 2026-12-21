@@ -197,16 +197,18 @@ impl Metrics {
 
     pub fn record(&self, event: &Event) {
         match event {
-            Event::Submitted { queue } => self.submitted.with_label_values(&[queue]).inc(),
+            Event::Submitted { queue, .. } => self.submitted.with_label_values(&[queue]).inc(),
             Event::Started { queue, queue_wait } => {
                 self.started.with_label_values(&[queue]).inc();
                 self.queue_wait
                     .with_label_values(&[queue])
                     .observe(queue_wait.as_secs_f64());
             }
-            Event::Retrying { queue } => self.retried.with_label_values(&[queue]).inc(),
+            Event::Retrying { queue, .. } => self.retried.with_label_values(&[queue]).inc(),
             Event::Requeued { .. } => {}
-            Event::LeaseExpired { queue } => self.lease_expired.with_label_values(&[queue]).inc(),
+            Event::LeaseExpired { queue, .. } => {
+                self.lease_expired.with_label_values(&[queue]).inc()
+            }
             Event::Finished {
                 queue,
                 state,

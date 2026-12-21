@@ -32,10 +32,21 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// Most sub-block checkpoints one block execution may record.
 pub const MAX_CHECKPOINTS: usize = 1_000;
 
+/// Which execution an event is about.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunRef {
+    /// The task the client submitted: the multi-block task, or the execution itself.
+    pub workflow_id: TaskId,
+    pub id: TaskId,
+    pub block: Option<String>,
+    pub attempt: u32,
+}
+
 /// Something that happened, for metrics and for waking waiters. Drained by the caller.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Submitted {
+        run: RunRef,
         queue: String,
     },
     Started {
@@ -43,25 +54,30 @@ pub enum Event {
         queue_wait: Duration,
     },
     Retrying {
+        run: RunRef,
         queue: String,
+        backoff: Duration,
     },
     /// A task whose retry backoff elapsed is ready again.
     Requeued {
         queue: String,
     },
     LeaseExpired {
+        run: RunRef,
         queue: String,
     },
     Finished {
-        id: TaskId,
+        run: RunRef,
         queue: String,
         state: TaskState,
+        error: Option<String>,
         run_time: Option<Duration>,
         total_time: Duration,
     },
     /// A multi-block task reached a terminal state.
     TaskFinished {
         id: TaskId,
+        queue: String,
         state: TaskState,
         total_time: Duration,
     },
@@ -110,6 +126,15 @@ struct Task {
 }
 
 impl Task {
+    fn run_ref(&self) -> RunRef {
+        RunRef {
+            workflow_id: self.parent.map_or(self.id, |(p, _)| p),
+            id: self.id,
+            block: self.block.clone(),
+            attempt: self.attempt,
+        }
+    }
+
     fn view(&self) -> TaskView {
         TaskView {
             id: self.id,
@@ -628,7 +653,6 @@ impl Scheduler {
                 self.next_seq
             }
         };
-        let queue_name = new.queue.clone();
         let task = Task {
             id,
             queue: new.queue,
@@ -670,10 +694,14 @@ impl Scheduler {
             self.idempotency
                 .insert((task.queue.clone(), key.clone()), id);
         }
+        let submitted = Event::Submitted {
+            run: task.run_ref(),
+            queue: task.queue.clone(),
+        };
         self.tasks.insert(id, Box::new(task));
         self.dirty.insert(id);
         self.admit(id, now);
-        self.events.push(Event::Submitted { queue: queue_name });
+        self.events.push(submitted);
         id
     }
 
@@ -940,6 +968,7 @@ impl Scheduler {
         self.finished_graphs.push_back((now, id));
         self.events.push(Event::TaskFinished {
             id,
+            queue: g.queue.clone(),
             state: g.state,
             total_time: now.saturating_duration_since(g.created_at),
         });
@@ -1095,6 +1124,7 @@ impl Scheduler {
                 payload: task.payload.get(),
                 lease_token: token,
                 lease_ms,
+                queue_wait_ms: duration_ms(queue_wait),
                 trace_context: task.trace_context.clone(),
                 parent_id: task.parent.map(|(g, _)| g),
                 block: task.block.clone(),
@@ -1270,7 +1300,9 @@ impl Scheduler {
             queue.retry_wait += 1;
         }
         self.events.push(Event::Retrying {
+            run: task.run_ref(),
             queue: task.queue.clone(),
+            backoff,
         });
     }
 
@@ -1354,6 +1386,8 @@ impl Scheduler {
         if error.is_some() {
             task.error = error;
         }
+        let run = task.run_ref();
+        let error = task.error.clone();
         let run_time = task.started_at.map(|s| now.saturating_duration_since(s));
         let total_time = now.saturating_duration_since(task.created_at);
         let queue_name = task.queue.clone();
@@ -1364,9 +1398,10 @@ impl Scheduler {
         }
         self.finished.push_back((now, id));
         self.events.push(Event::Finished {
-            id,
+            run,
             queue: queue_name.clone(),
             state,
+            error,
             run_time,
             total_time,
         });
@@ -1428,11 +1463,15 @@ impl Scheduler {
             task.lease_token = None;
             task.lease_expires = None;
             let queue_name = task.queue.clone();
+            let run = task.run_ref();
             let can_retry = task.attempt < task.max_attempts && !task.cancel_requested;
             if let Some(queue) = self.queues.get_mut(&queue_name) {
                 queue.running = queue.running.saturating_sub(1);
             }
-            self.events.push(Event::LeaseExpired { queue: queue_name });
+            self.events.push(Event::LeaseExpired {
+                run: run.clone(),
+                queue: queue_name.clone(),
+            });
             if can_retry {
                 // Keeps its key slot, so per-key order is preserved.
                 self.dirty.insert(id);
@@ -1445,11 +1484,9 @@ impl Scheduler {
                     }
                 }
                 self.events.push(Event::Retrying {
-                    queue: self
-                        .tasks
-                        .get(&id)
-                        .map(|t| t.queue.clone())
-                        .unwrap_or_default(),
+                    run,
+                    queue: queue_name,
+                    backoff: Duration::ZERO,
                 });
             } else if self.tasks.get(&id).is_some_and(|t| t.cancel_requested) {
                 self.finish(

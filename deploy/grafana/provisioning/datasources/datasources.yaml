@@ -15,3 +15,16 @@ datasources:
     type: jaeger
     access: proxy
     url: http://jaeger:16686
+  - name: Loki
+    uid: loki
+    type: loki
+    access: proxy
+    url: http://loki:3100
+    jsonData:
+      maxLines: 5000
+      derivedFields:
+        - name: Trace in Jaeger
+          matcherType: label
+          matcherRegex: trace_id
+          url: http://localhost:16686/trace/$${__value.raw}
+          urlDisplayLabel: Open trace
