@@ -1829,6 +1829,11 @@ impl Scheduler {
     }
 
     pub fn queue_stats(&self) -> Vec<QueueStats> {
+        // Multi-block tasks wait at the task level, before any of their blocks is queued.
+        let mut waiting = HashMap::<&str, usize>::new();
+        for ((queue, _), gate) in &self.graph_keys {
+            *waiting.entry(queue).or_default() += gate.waiting.len();
+        }
         let mut stats: Vec<_> = self
             .queues
             .iter()
@@ -1837,7 +1842,7 @@ impl Scheduler {
                 max_running: q.config.max_running,
                 running: q.running,
                 ready: q.ready.len(),
-                key_blocked: q.key_blocked_count,
+                key_blocked: q.key_blocked_count + waiting.get(name.as_str()).unwrap_or(&0),
                 retry_wait: q.retry_wait,
             })
             .collect();
