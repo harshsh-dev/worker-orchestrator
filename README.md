@@ -1,73 +1,144 @@
-# worker-orchestrator
+# Worker Orchestrator
 
-A generic, high-performance worker orchestration platform in Rust. External services submit tasks
-through an SDK; the orchestrator queues them, enforces concurrency limits, hands them to workers under
-leases, retries failures, and reports results. Everything emits OpenTelemetry traces and Prometheus metrics.
+[![CI](https://github.com/harshsh-dev/worker-orchestrator/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/harshsh-dev/worker-orchestrator/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/harshsh-dev/worker-orchestrator)](https://github.com/harshsh-dev/worker-orchestrator/releases)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-Status: **Slice 2b (blocks)**. PostgreSQL-backed (or in-memory), HTTP/JSON API, Rust SDK, multi-block
-tasks with resumable sub-blocks ([`docs/BLOCKS.md`](docs/BLOCKS.md)). See
-[`docs/DEVELOPMENT_PLAN.md`](docs/DEVELOPMENT_PLAN.md), [`docs/benchmarks.md`](docs/benchmarks.md) and [`PROGRESS.md`](PROGRESS.md).
+Queues, limits, retries and multi-step workflows for your services, in one Rust server on PostgreSQL.
 
-## Durability
+Your service submits a task. The orchestrator queues it, enforces limits, hands it to a worker, retries it
+if the worker fails or dies, and reports the result. You can watch every step in Grafana.
 
-Set `DATABASE_URL` (PostgreSQL 14+) and the orchestrator persists every task change; without it, it runs in
-memory. Migrations run on start.
+![Overview dashboard: running tasks held at the limit of 500 while the rest wait](docs/img/overview.png)
 
-- A `2xx` reply to submit, complete, cancel or queue configuration means the change is committed.
-  If the store is unreachable these calls return `503 store_unavailable` after 10 s and the write is
-  retried in the background.
-- Workers get a task only after its submit is committed, so a crash cannot undo a task that already
-  started. Resubmitting after an unconfirmed submit is therefore safe with an idempotency key.
-- Leases and heartbeats are written in the background. A crash can lose a just-granted lease; the task
-  is then handed out again (at-least-once, as with any lease expiry).
-- On start the orchestrator loads all tasks and rebuilds its exact state: running tasks keep their leases,
-  retries keep their backoff, queued tasks keep their order and concurrency-key position.
-- All writes go through one writer that merges whatever queued up during the previous commit into a single
-  transaction (group commit), so throughput grows with load. Measured: about 12k durable submits/s with
-  p99 under 10 ms on a 4-vCPU box ([benchmarks](docs/benchmarks.md)).
-- One orchestrator node owns the database in this slice. Starting one takes the database over, after any
-  write still in progress: an older one that still runs can no longer write, hands out no more work and
-  answers `/healthz` with 503. Sharding and failover come in Slice 4.
+- **Limits that hold.** At most N tasks of a queue run at once; the rest wait, whatever the load.
+- **Order per key.** Tasks with the same key (a customer, an account) run one at a time in arrival order. Different keys run in parallel.
+- **Workflows.** Blocks run in sequence or in parallel. A retry resumes after the last completed step.
+- **Survives crashes.** An accepted task is in PostgreSQL. A dead worker's task is given to another one.
+- **Visible.** Metrics, traces, and a page per workflow with its timeline and logs.
 
-| Env | Default | Meaning |
-| --- | --- | --- |
-| `DATABASE_URL` | unset (in memory) | PostgreSQL connection string |
-| `DATABASE_POOL_SIZE` | 8 | Connection pool size |
-| `API_TOKEN` | unset (open) | If set, every `/v1` request must send `Authorization: Bearer <token>` |
-| `RETENTION_SECS` | 300 | How long finished tasks are kept (memory and database) |
+## Quick start
 
-## Security
-
-- Set `API_TOKEN` to a long random value, for example from `openssl rand -hex 32`. Without it anyone who can
-  reach the port can submit, read and cancel tasks. In the SDK use `Client::new(url)?.with_token(token)?`, or
-  `Client::from_env(url)?` to read `API_TOKEN`. There is one token for everything, no users or roles.
-- The server speaks plain HTTP. Put a TLS proxy in front of it when traffic leaves a trusted network.
-- `/healthz` and `/metrics` need no token. Metrics contain queue names, no payloads.
-- Payloads, results and errors are stored unencrypted in PostgreSQL, and task errors go to the logs.
-- The compose stack is for local use: default passwords, Grafana without login, ports on 127.0.0.1 only.
-
-## Run the demo stack
-
-Requires Docker with Compose.
+You need Docker with Compose.
 
 ```sh
+git clone https://github.com/harshsh-dev/worker-orchestrator.git
+cd worker-orchestrator
 docker compose -f deploy/docker-compose.yml up --build
 ```
 
-| What | URL |
+This starts the orchestrator, its database, a demo client that sends 50 to 700 tasks per second in waves, and
+the dashboards:
+
+| What | Where |
 | --- | --- |
-| Grafana dashboard "Worker Orchestrator" (no login) | http://localhost:3000 |
-| Grafana: every workflow, its timeline and logs ([how](docs/WORKFLOW_UI.md)) | http://localhost:3000/d/workflows |
-| Jaeger traces | http://localhost:16686 |
+| Overview dashboard | http://localhost:3000 |
+| Workflows, with timeline and logs | http://localhost:3000/d/workflows |
+| Traces (Jaeger) | http://localhost:16686 |
 | Prometheus | http://localhost:9090 |
 | Orchestrator API | http://localhost:8080 |
-| PostgreSQL (user/password/db `wo`) | localhost:5432 |
 
-The demo client submits tasks in a two-minute wave between 50 and 700 per second into queue `demo`
-with `max_running: 500`. At the peaks exactly 500 run and the rest wait; the dashboard shows running
-pinned at the limit, the waiting backlog and queue-wait latency rising, then draining.
+Submit a task yourself, then take it as a worker would:
 
-## Concepts
+```sh
+curl -X POST localhost:8080/v1/tasks -H 'content-type: application/json' \
+  -d '{"queue":"emails","payload":{"to":"ada@example.com"},"idempotency_key":"welcome-ada"}'
+
+curl -X POST localhost:8080/v1/workers/poll -H 'content-type: application/json' \
+  -d '{"queue":"emails","worker_id":"w1","max_tasks":1,"wait_ms":1000}'
+```
+
+## A worker in Rust
+
+Add the SDK to `Cargo.toml`:
+
+```toml
+wo-sdk = { git = "https://github.com/harshsh-dev/worker-orchestrator", tag = "v0.1.1" }
+```
+
+This workflow has two blocks; the second one uses the result of the first. Run it with
+`cargo run -p wo-sdk --example hello`.
+
+```rust
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use wo_sdk::{
+    Client, Handler, HandlerError, Step, SubmitRequest, TaskContext, Worker, WorkerConfig,
+};
+
+struct Hello;
+
+impl Handler for Hello {
+    async fn handle(&self, ctx: TaskContext) -> Result<Value, HandlerError> {
+        match ctx.block.as_deref() {
+            Some("load") => Ok(json!({ "name": ctx.task_payload["name"] })),
+            Some("greet") => {
+                let name = ctx.results["load"]["name"].as_str().unwrap_or("nobody");
+                Ok(json!(format!("Hello, {name}!")))
+            }
+            other => Err(HandlerError::fatal(format!("unknown block {other:?}"))),
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let url = std::env::var("ORCH_URL").unwrap_or("http://localhost:8080".into());
+    let client = Client::from_env(url)?; // sends API_TOKEN if it is set
+
+    let worker = Worker::new(client.clone(), WorkerConfig::new("greetings"));
+    tokio::spawn(worker.run(Arc::new(Hello), std::future::pending()));
+
+    let request = SubmitRequest {
+        queue: "greetings".into(),
+        payload: json!({ "name": "Ada" }),
+        // Tasks with the same key run one at a time, in arrival order.
+        concurrency_key: Some("customer-42".into()),
+        plan: Some(Step::sequence([Step::block("load"), Step::block("greet")])),
+        ..SubmitRequest::default()
+    };
+    let task = client
+        .submit_and_wait(&request, Duration::from_secs(10))
+        .await?;
+    println!("{:?}: {:?}", task.state, task.blocks);
+    Ok(())
+}
+```
+
+Workers in other languages use the [HTTP API](#api): poll, send heartbeats, complete.
+
+## What you see
+
+**Every workflow**, with its state, duration and trace. Search by ID or idempotency key.
+
+![List of workflows](docs/img/workflow-list.png)
+
+**One workflow.** Here the worker died during `price-order`: its lease expired, and the block was retried
+and completed. Click an activity to see only its logs.
+
+![Timeline, event history and logs of one workflow](docs/img/workflow-detail.png)
+
+**Its trace** in Jaeger, through every service it touched. Here `charge` and `reserve-stock` run in parallel.
+
+![Trace of an order workflow in Jaeger](docs/img/trace.png)
+
+More in [Workflow pages](docs/WORKFLOW_UI.md).
+
+## How it works
+
+```mermaid
+flowchart LR
+    S[Your service] -- submit --> O[Orchestrator]
+    O -- every change --> P[(PostgreSQL)]
+    W[Workers] -- poll, heartbeat, complete --> O
+    O -. metrics, traces, logs .-> G[Grafana and Jaeger]
+```
+
+Workers pull tasks, so they need no open port, and you add capacity by starting more of them. The orchestrator
+decides everything in memory and answers `2xx` only once the change is committed. After a restart it rebuilds
+its state from PostgreSQL.
 
 | Concept | Meaning |
 | --- | --- |
@@ -82,7 +153,30 @@ pinned at the limit, the waiting backlog and queue-wait latency rising, then dra
 | Sub-block | A checkpointed step inside one execution (`ctx.sub_block`). A retry resumes after the last saved one |
 | Fencing token | The lease token: strictly increasing, never reused. Writes with a stale token get `409 lease_lost` |
 
-## API (v1, HTTP/JSON)
+### Guarantees
+
+- **An accepted task is not lost.** `2xx` on submit, complete, cancel or queue configuration means committed. If
+  PostgreSQL cannot be reached, you get `503` after 10 s; send it again with the same idempotency key.
+- **Tasks run at least once.** If a worker dies after its side effect but before reporting it, the task runs again. Give
+  the systems you call an idempotency key; each sub-block gets a stable one.
+- **A late worker cannot overwrite a newer one.** Every lease has a higher token, and old tokens are refused.
+- **One orchestrator owns the database.** Starting a second one takes over; the first can no longer write, stops
+  handing out work, and answers `503` on `/healthz`.
+
+## Performance
+
+| Test | Result |
+| --- | --- |
+| Submits, durable on PostgreSQL | 12,200 per second, p99 9 ms |
+| 20,000 workflows of three blocks, with MongoDB and an HTTP API | 1,961 workflows per second, orchestrator limited to 1 CPU and 1 GB |
+| Restart with 1.12 million queued tasks | 8.8 s |
+
+Each on one machine. Details, limits and how to repeat them: [benchmarks](docs/benchmarks.md) and the
+[MongoDB test](docs/E2E_MONGO.md).
+
+## API
+
+HTTP and JSON, version 1.
 
 | Method and path | Purpose |
 | --- | --- |
@@ -97,49 +191,61 @@ pinned at the limit, the waiting backlog and queue-wait latency rising, then dra
 | `POST /v1/tasks/{id}/complete` | Report `{"status":"success","result":...}` or `{"status":"failure","error":...,"retryable":bool}` |
 | `GET /metrics`, `GET /healthz` | Prometheus metrics, liveness |
 
-Callers' W3C `traceparent` headers are continued, and each task carries the submit span's context to the
-worker, so one trace covers submit, queue, execution and completion.
+A `traceparent` header is continued, so one trace covers submit, queue, execution and completion.
 
-## Rust SDK
+## Configuration
 
-```rust
-use wo_sdk::{Client, Handler, HandlerError, SubmitRequest, TaskContext, Worker, WorkerConfig};
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `DATABASE_URL` | unset | PostgreSQL 14 or later. Without it everything is in memory and lost on restart |
+| `API_TOKEN` | unset (open) | If set, every `/v1` request must send `Authorization: Bearer <token>` |
+| `BIND_ADDR` | `0.0.0.0:8080` | Address to listen on |
+| `RETENTION_SECS` | 300 | How long finished tasks and their idempotency keys are kept |
+| `DEFAULT_MAX_RUNNING` | 100 | Limit of queues that were not configured |
+| `DATABASE_POOL_SIZE` | 8 | Database connections |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | Where to send traces and logs |
 
-let client = Client::new("http://localhost:8080")?;
-let task = client.submit(&SubmitRequest { queue: "emails".into(), payload: json!({"to": "x"}), ..Default::default() }).await?;
+Migrations run on start.
 
-struct SendEmail;
-impl Handler for SendEmail {
-    async fn handle(&self, ctx: TaskContext) -> Result<serde_json::Value, HandlerError> {
-        Ok(json!({"sent": true}))
-    }
-}
-Worker::new(client, WorkerConfig::new("emails")).run(Arc::new(SendEmail), shutdown_signal).await;
-```
+## Security
 
-## Layout
+- Set `API_TOKEN` to a long random value, for example from `openssl rand -hex 32`. Without it anyone who can
+  reach the port can submit, read and cancel tasks. In the SDK use `Client::new(url)?.with_token(token)?`, or
+  `Client::from_env(url)?` to read `API_TOKEN`. There is one token for everything, no users or roles.
+- The server speaks plain HTTP. Put a TLS proxy in front of it when traffic leaves a trusted network.
+- `/healthz` and `/metrics` need no token. Metrics contain queue names, no payloads.
+- Payloads, results and errors are stored unencrypted in PostgreSQL, and task errors go to the logs.
+- The compose stack is for local use: default passwords, Grafana without login, ports on 127.0.0.1 only.
 
-```
-crates/wo-core        scheduler state machine and domain types (no I/O)
-crates/wo-store       Store port and PostgreSQL adapter (migrations in crates/wo-store/migrations)
-crates/wo-bench       load generator for benchmarks
-crates/wo-server      HTTP API, dispatch, metrics (binary: wo-server)
-crates/wo-sdk         Rust client and worker SDK
-crates/wo-telemetry   shared logging and OpenTelemetry setup
-crates/demo-client    example integrating service (binary: demo-client)
-deploy/               docker compose, OTel Collector, Prometheus, Grafana provisioning
-scripts/              dashboard generator
-```
+## Limits today
+
+- One active orchestrator per database: no automatic failover and no sharding yet.
+- Unfinished tasks are held in memory: 1 GB is enough for a little over 200,000 waiting three-block workflows.
+- The SDK is in Rust only. Version 0.1: the API may still change.
+
+Next steps are in the [development plan](docs/DEVELOPMENT_PLAN.md).
 
 ## Development
 
 ```sh
-cargo test --workspace
-# store integration tests need a PostgreSQL:
-DATABASE_URL=postgres://wo:wo@localhost:5432/wo cargo test -p wo-store
+cargo test --workspace    # tests that need PostgreSQL are skipped without DATABASE_URL
+DATABASE_URL=postgres://wo:wo@localhost:5432/wo cargo test --workspace
 cargo clippy --workspace --all-targets
-python3 scripts/gen_dashboard.py   # after editing the dashboard definition
 ```
+
+| Path | What |
+| --- | --- |
+| `crates/wo-core` | Scheduler and domain types, without I/O |
+| `crates/wo-store` | PostgreSQL storage and migrations |
+| `crates/wo-server` | HTTP API, metrics, the `wo-server` binary |
+| `crates/wo-sdk` | Rust client and worker |
+| `crates/wo-telemetry` | Logging and OpenTelemetry setup |
+| `crates/wo-bench` | Load generator |
+| `crates/demo-client`, `crates/mongo-demo` | Example clients |
+| `deploy/`, `scripts/` | Compose stack; dashboard generators and tests |
+
+More: [blocks and sub-blocks](docs/BLOCKS.md), [workflow pages](docs/WORKFLOW_UI.md),
+[MongoDB test](docs/E2E_MONGO.md), [benchmarks](docs/benchmarks.md).
 
 ## License
 
