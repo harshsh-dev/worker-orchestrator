@@ -89,6 +89,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     start_deadline_ms: None,
                     trace_context: None,
                     plan: None,
+                    on_failure: None,
                 };
                 let t = Instant::now();
                 match client.submit(&request).await {

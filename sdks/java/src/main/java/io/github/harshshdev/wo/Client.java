@@ -90,7 +90,11 @@ public final class Client {
     }
 
     public Task run(String queue, Object payload, Step plan) {
-        return run(queue, payload, plan, new TaskOptions(), Duration.ofSeconds(30));
+        return run(queue, payload, plan, new TaskOptions());
+    }
+
+    public Task run(String queue, Object payload, Step plan, TaskOptions options) {
+        return run(queue, payload, plan, options, Duration.ofSeconds(30));
     }
 
     /**
@@ -141,7 +145,7 @@ public final class Client {
         if (plan != null) {
             body.set("plan", mapper.valueToTree(plan));
         }
-        options.writeTo(body);
+        options.writeTo(body, mapper);
         if (waitMs != null) {
             body.put("wait_ms", waitMs);
         }

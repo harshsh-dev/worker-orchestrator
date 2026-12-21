@@ -19,6 +19,10 @@ fn block(name: &str) -> Step {
     })
 }
 
+fn compile(plan: &Step) -> Result<Graph, Error> {
+    Graph::compile(plan, None)
+}
+
 fn par(steps: Vec<Step>, join: Join, on_failure: OnFailure) -> Step {
     Step::Parallel(ParallelSpec {
         steps,
@@ -40,7 +44,7 @@ fn started(g: &mut Graph) -> Vec<String> {
 
 #[test]
 fn sequence_runs_one_block_at_a_time() {
-    let mut g = Graph::compile(&Step::Sequence(vec![block("a"), block("b"), block("c")])).unwrap();
+    let mut g = compile(&Step::Sequence(vec![block("a"), block("b"), block("c")])).unwrap();
     let a = g.advance();
     assert_eq!(idx(&g, &a.start), ["a"]);
     assert!(g.advance().start.is_empty(), "nothing new while a runs");
@@ -54,7 +58,7 @@ fn sequence_runs_one_block_at_a_time() {
 
 #[test]
 fn parallel_all_starts_together_and_waits_for_every_branch() {
-    let mut g = Graph::compile(&Step::Sequence(vec![
+    let mut g = compile(&Step::Sequence(vec![
         par(vec![block("a"), block("b")], Join::All, OnFailure::FailFast),
         block("c"),
     ]))
@@ -70,7 +74,7 @@ fn parallel_all_starts_together_and_waits_for_every_branch() {
 
 #[test]
 fn fail_fast_cancels_running_branches_and_skips_pending_ones() {
-    let mut g = Graph::compile(&par(
+    let mut g = compile(&par(
         vec![block("a"), Step::Sequence(vec![block("b1"), block("b2")])],
         Join::All,
         OnFailure::FailFast,
@@ -86,7 +90,7 @@ fn fail_fast_cancels_running_branches_and_skips_pending_ones() {
 
 #[test]
 fn wait_all_lets_branches_finish_before_failing() {
-    let mut g = Graph::compile(&par(
+    let mut g = compile(&par(
         vec![block("a"), Step::Sequence(vec![block("b1"), block("b2")])],
         Join::All,
         OnFailure::WaitAll,
@@ -105,7 +109,7 @@ fn wait_all_lets_branches_finish_before_failing() {
 
 #[test]
 fn any_takes_the_first_success_and_cancels_the_rest() {
-    let mut g = Graph::compile(&par(
+    let mut g = compile(&par(
         vec![block("a"), block("b"), block("c")],
         Join::Any,
         OnFailure::FailFast,
@@ -122,7 +126,7 @@ fn any_takes_the_first_success_and_cancels_the_rest() {
 
 #[test]
 fn at_least_fails_once_the_quorum_is_out_of_reach() {
-    let mut g = Graph::compile(&par(
+    let mut g = compile(&par(
         vec![block("a"), block("b"), block("c")],
         Join::AtLeast(2),
         OnFailure::FailFast,
@@ -141,7 +145,7 @@ fn at_least_fails_once_the_quorum_is_out_of_reach() {
 fn a_decided_group_never_flips() {
     // Outer any over an inner fail-fast group; a late success inside the decided inner
     // group must not count.
-    let mut g = Graph::compile(&par(
+    let mut g = compile(&par(
         vec![
             par(vec![block("a"), block("b")], Join::All, OnFailure::FailFast),
             block("c"),
@@ -172,10 +176,7 @@ fn invalid_plans_are_rejected() {
         block("has space"),
     ];
     for plan in bad {
-        assert!(
-            matches!(Graph::compile(&plan), Err(Error::Invalid(_))),
-            "{plan:?}"
-        );
+        assert!(matches!(compile(&plan), Err(Error::Invalid(_))), "{plan:?}");
     }
 }
 
@@ -190,7 +191,7 @@ fn plan_json_shape() {
         ]
     }))
     .unwrap();
-    let g = Graph::compile(&plan).unwrap();
+    let g = compile(&plan).unwrap();
     assert_eq!(g.blocks().len(), 4);
     assert_eq!(g.blocks()[1].queue.as_deref(), Some("q2"));
 }
@@ -1068,4 +1069,260 @@ fn events_name_the_workflow_the_block_and_the_attempt() {
             (id, a.id, Some("a"))
         );
     }
+}
+
+// ---------- on_failure ----------
+
+/// `reserve`, then `charge` and `email` together; `refund`, then `alert` if that fails.
+fn with_cleanup() -> SubmitRequest {
+    SubmitRequest {
+        on_failure: Some(Step::sequence([block("refund"), block("alert")])),
+        concurrency_key: Some("k".into()),
+        ..task(Step::sequence([
+            block("reserve"),
+            Step::parallel([block("charge"), block("email")]),
+        ]))
+    }
+}
+
+fn states(s: &Scheduler, id: TaskId) -> Vec<(String, BlockState)> {
+    let blocks = s.get(id).unwrap().blocks.unwrap();
+    blocks.into_iter().map(|b| (b.name, b.state)).collect()
+}
+
+#[test]
+fn failure_steps_wait_until_every_block_has_stopped() {
+    let (mut s, now) = sched();
+    let (t, _) = s.submit(with_cleanup(), now).unwrap();
+    let (next, _) = s.submit(with_cleanup(), now).unwrap();
+    let reserve = s.poll("q", 10, now).remove(0);
+    s.complete(reserve.id, reserve.lease_token, ok(json!("r1")), now)
+        .unwrap();
+    let both = s.poll("q", 10, now);
+    assert_eq!(names(&both), ["charge", "email"]);
+    let (charge, email) = (&both[0], &both[1]);
+    s.checkpoint(charge.id, charge.lease_token, "card", json!("tx-9"), now)
+        .unwrap();
+    s.complete(charge.id, charge.lease_token, fatal(), now)
+        .unwrap();
+
+    // The email still runs on its worker: no refund yet, and the task is not over.
+    assert!(s.poll("q", 10, now).is_empty());
+    let view = s.get(t.id).unwrap();
+    assert_eq!(view.state, TaskState::Running);
+    assert!(view.error.unwrap().starts_with("block charge failed"));
+    let ack = s.heartbeat(email.id, email.lease_token, now).unwrap();
+    assert!(ack.cancel_requested);
+    // It was too late to cancel it, and its result is not lost.
+    s.complete(email.id, email.lease_token, ok(json!("sent")), now)
+        .unwrap();
+
+    let refund = s.poll("q", 10, now);
+    assert_eq!(names(&refund), ["refund"]);
+    assert_eq!(refund[0].results["reserve"], json!("r1"));
+    assert_eq!(refund[0].results["email"], json!("sent"));
+    let failure = refund[0].failure.clone().unwrap();
+    assert!(!failure.cancelled);
+    assert!(failure.error.unwrap().starts_with("block charge failed"));
+    assert_eq!(failure.blocks.len(), 1);
+    let failed = &failure.blocks[0];
+    assert_eq!((failed.name.as_str(), failed.attempts), ("charge", 1));
+    assert_eq!(
+        (failed.state, failed.run_id),
+        (BlockState::Failed, charge.id)
+    );
+    assert_eq!(failed.checkpoints[0].output, json!("tx-9"));
+
+    s.complete(refund[0].id, refund[0].lease_token, ok(json!("ok")), now)
+        .unwrap();
+    let alert = s.poll("q", 10, now);
+    assert_eq!(names(&alert), ["alert"], "the key is still held");
+    s.complete(alert[0].id, alert[0].lease_token, ok(Value::Null), now)
+        .unwrap();
+    let view = s.get(t.id).unwrap();
+    assert_eq!(view.state, TaskState::Failed, "undone is still failed");
+    assert!(!view.error.unwrap().contains("on_failure"));
+    assert_eq!(view.result.unwrap()["refund"], json!("ok"));
+    // Only now may the next task of the key start.
+    let after = s.poll("q", 10, now);
+    assert_eq!(after[0].parent_id, Some(next.id));
+}
+
+#[test]
+fn failure_steps_are_skipped_after_a_success() {
+    let (mut s, now) = sched();
+    let (t, _) = s.submit(with_cleanup(), now).unwrap();
+    assert_eq!(run_all(&mut s, now).len(), 3);
+    assert_eq!(s.get(t.id).unwrap().state, TaskState::Succeeded);
+    assert_eq!(states(&s, t.id)[3].1, BlockState::Skipped);
+    assert_eq!(states(&s, t.id)[4].1, BlockState::Skipped);
+}
+
+#[test]
+fn a_cancelled_task_cleans_up_only_if_it_had_begun() {
+    let (mut s, now) = sched();
+    let (t, _) = s.submit(with_cleanup(), now).unwrap();
+    assert_eq!(s.cancel(t.id, now).unwrap().state, TaskState::Cancelled);
+    assert!(s.poll("q", 10, now).is_empty(), "no worker did anything");
+
+    let (t, _) = s.submit(with_cleanup(), now).unwrap();
+    let (waiting, _) = s.submit(with_cleanup(), now).unwrap();
+    let reserve = s.poll("q", 10, now).remove(0);
+    assert_eq!(s.cancel(t.id, now).unwrap().state, TaskState::Running);
+    // Another task of the key, which only waits, ends at once.
+    let v = s.cancel(waiting.id, now).unwrap();
+    assert_eq!(v.state, TaskState::Cancelled);
+    s.complete(reserve.id, reserve.lease_token, fatal(), now)
+        .unwrap();
+    let refund = s.poll("q", 10, now).remove(0);
+    let failure = refund.failure.clone().unwrap();
+    assert!(failure.cancelled && failure.error.is_none());
+    assert_eq!(failure.blocks[0].state, BlockState::Cancelled);
+    // Cancelling again does not stop the cleanup.
+    assert_eq!(s.cancel(t.id, now).unwrap().state, TaskState::Running);
+    let ack = s.heartbeat(refund.id, refund.lease_token, now).unwrap();
+    assert!(!ack.cancel_requested);
+    s.complete(refund.id, refund.lease_token, ok(Value::Null), now)
+        .unwrap();
+    assert_eq!(run_all(&mut s, now).len(), 1, "only the alert is left");
+    assert_eq!(s.get(t.id).unwrap().state, TaskState::Cancelled);
+}
+
+#[test]
+fn a_dead_worker_delays_the_failure_steps_until_its_lease_ends() {
+    let (mut s, now) = sched();
+    s.submit(with_cleanup(), now).unwrap();
+    let reserve = s.poll("q", 10, now).remove(0);
+    s.complete(reserve.id, reserve.lease_token, ok(Value::Null), now)
+        .unwrap();
+    let both = s.poll("q", 10, now);
+    s.complete(both[0].id, both[0].lease_token, fatal(), now)
+        .unwrap();
+    assert!(s.poll("q", 10, now).is_empty());
+    let later = now + Duration::from_secs(3600);
+    s.tick(later);
+    assert_eq!(names(&s.poll("q", 10, later)), ["refund"]);
+}
+
+#[test]
+fn a_failure_step_retries_and_its_own_failure_is_reported() {
+    let (mut s, now) = sched();
+    let (t, _) = s.submit(with_cleanup(), now).unwrap();
+    let reserve = s.poll("q", 10, now).remove(0);
+    s.complete(reserve.id, reserve.lease_token, fatal(), now)
+        .unwrap();
+    let refund = s.poll("q", 10, now).remove(0);
+    let again = Outcome::Failure {
+        error: "bank is down".into(),
+        retryable: true,
+    };
+    s.complete(refund.id, refund.lease_token, again, now)
+        .unwrap();
+    assert_eq!(s.get(t.id).unwrap().state, TaskState::Running);
+    let later = now + Duration::from_secs(60);
+    s.tick(later);
+    let refund = s.poll("q", 10, later).remove(0);
+    assert_eq!(refund.attempt, 2);
+    assert!(refund.failure.is_some());
+    s.complete(refund.id, refund.lease_token, fatal(), later)
+        .unwrap();
+    let view = s.get(t.id).unwrap();
+    assert_eq!(view.state, TaskState::Failed);
+    let error = view.error.unwrap();
+    assert!(error.starts_with("block reserve failed"), "{error}");
+    assert!(
+        error.contains("; on_failure: block refund failed"),
+        "{error}"
+    );
+    assert_eq!(states(&s, t.id)[4].1, BlockState::Skipped);
+}
+
+/// Restarts after every step. Nothing may be lost, repeated or started too early.
+#[test]
+fn failure_steps_survive_a_restart_at_any_point() {
+    let (mut s, now) = sched();
+    let mut store = Fake::default();
+    let (t, _) = s.submit(with_cleanup(), now).unwrap();
+    let mut ran = Vec::new();
+    let mut running = Vec::<LeasedTask>::new();
+    for _ in 0..20 {
+        store.apply(s.drain_changes());
+        s = store.restore(now);
+        running.extend(s.poll("q", 10, now));
+        store.apply(s.drain_changes());
+        s = store.restore(now);
+        if running.is_empty() {
+            break;
+        }
+        // The charge fails while the email still runs.
+        running.sort_by_key(|l| l.block.clone());
+        let l = running.remove(0);
+        let name = l.block.clone().unwrap();
+        if name == "refund" {
+            assert_eq!(ran, ["reserve", "charge", "email"]);
+            let failure = l.failure.clone().unwrap();
+            assert_eq!(failure.blocks[0].name, "charge");
+            assert!(failure.error.is_some());
+        }
+        let outcome = if name == "charge" {
+            fatal()
+        } else {
+            ok(json!(name))
+        };
+        s.complete(l.id, l.lease_token, outcome, now).unwrap();
+        ran.push(name);
+    }
+    assert_eq!(ran, ["reserve", "charge", "email", "refund", "alert"]);
+    let view = s.get(t.id).unwrap();
+    assert_eq!(view.state, TaskState::Failed);
+    assert_eq!(view.result.unwrap()["alert"], json!("alert"));
+}
+
+#[test]
+fn a_failed_block_is_kept_while_the_failure_steps_may_ask_for_it() {
+    let (mut s, now) = sched();
+    s.submit(with_cleanup(), now).unwrap();
+    let reserve = s.poll("q", 10, now).remove(0);
+    s.checkpoint(reserve.id, reserve.lease_token, "hold", json!(7), now)
+        .unwrap();
+    s.complete(reserve.id, reserve.lease_token, fatal(), now)
+        .unwrap();
+    // No worker takes the refund for a very long time.
+    let later = now + Duration::from_secs(1_000_000);
+    s.tick(later);
+    let refund = s.poll("q", 10, later).remove(0);
+    let failure = refund.failure.unwrap();
+    assert_eq!(failure.blocks[0].checkpoints[0].output, json!(7));
+    s.complete(refund.id, refund.lease_token, fatal(), later)
+        .unwrap();
+    let end = later + Duration::from_secs(1_000_000);
+    s.tick(end);
+    s.tick(end + Duration::from_secs(1_000_000));
+    assert_eq!((s.task_count(), s.graph_count()), (0, 0), "nothing leaks");
+}
+
+#[test]
+fn invalid_failure_steps_are_rejected() {
+    let (mut s, now) = sched();
+    let mut refused = |r: SubmitRequest| {
+        assert!(matches!(s.submit(r, now), Err(Error::Invalid(_))));
+    };
+    refused(SubmitRequest {
+        plan: None,
+        ..with_cleanup()
+    });
+    for steps in [block("charge"), Step::sequence([]), block("no spaces")] {
+        refused(SubmitRequest {
+            on_failure: Some(steps),
+            ..with_cleanup()
+        });
+    }
+    refused(SubmitRequest {
+        on_failure: Some(Step::Block(BlockSpec {
+            name: "x".into(),
+            payload: json!("\0"),
+            ..BlockSpec::default()
+        })),
+        ..with_cleanup()
+    });
 }

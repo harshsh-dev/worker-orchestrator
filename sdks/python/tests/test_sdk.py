@@ -71,6 +71,27 @@ class SdkTest(unittest.TestCase):
         with self.assertRaisesRegex(TaskFailed, "no handler"):
             self.client.run(self.queue, plan=block("nobody"))
 
+    def test_on_failure_steps(self):
+        def charge(ctx):
+            ctx.sub_block("card", lambda key: "tx-1")
+            raise FatalError("no answer")
+
+        self.worker.on("load", lambda ctx: ctx.failure)
+        self.worker.on("charge", charge)
+        self.worker.on("refund", lambda ctx: [
+            ctx.failure.cancelled, ctx.failure.error, ctx.failure.blocks[0].name,
+            ctx.failure.blocks[0].sub_blocks, ctx.input,
+        ])
+        self.worker.start()
+        with self.assertRaises(TaskFailed) as e:
+            self.client.run(self.queue, 5, plan=sequence("load", "charge"), on_failure="refund")
+        error = "block charge failed: no answer"
+        self.assertEqual(e.exception.task.error, error)
+        refund = e.exception.task.result["refund"]
+        self.assertEqual(refund, [False, error, "charge", {"card": "tx-1"}, 5])
+        task = self.client.run(self.queue, plan="load", on_failure="refund")
+        self.assertEqual(task.result, {"load": None})
+
     def test_sub_blocks_resume(self):
         ran = []
 

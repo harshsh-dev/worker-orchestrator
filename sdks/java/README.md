@@ -1,13 +1,13 @@
 # Java SDK
 
 Java 17 or newer. Its only dependency is Jackson. It is not on Maven Central yet, so install it from a
-clone with `cd sdks/java && mvn install`, then:
+clone of tag `v0.2.0` with `cd sdks/java && mvn install`, then:
 
 ```xml
 <dependency>
   <groupId>io.github.harshsh-dev</groupId>
   <artifactId>worker-orchestrator</artifactId>
-  <version>0.1.1</version>
+  <version>0.2.0</version>
 </dependency>
 ```
 
@@ -41,10 +41,11 @@ Activities can stay as they are; the workflow class becomes a plan.
 | Workflow id | `new TaskOptions().idempotencyKey(id)` |
 | `RetryOptions.maximumAttempts` | `block("charge").maxAttempts(5)` |
 | `ApplicationFailure.newNonRetryableFailure` | `throw new FatalException("...")` |
+| `Saga` compensation | `new TaskOptions().onFailure("refund", "release")`; [how it works](../../docs/BLOCKS.md#when-a-task-fails-on_failure) |
 | Heartbeat | Automatic |
 
 Not available yet: signals and queries, durable timers (`Workflow.sleep`), child workflows, cron
-schedules, compensation (`Saga`), and choosing the next step from a result. A plan is fixed when it is
+schedules, and choosing the next step from a result. A plan is fixed when it is
 submitted. A handler can branch inside one block, or submit another task. Leave workflows that depend
 on these in Temporal for now.
 

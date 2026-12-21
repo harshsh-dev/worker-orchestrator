@@ -10,6 +10,7 @@ The [Java](java), [Python](python) and [Go](go) SDKs work the same way. The Rust
 | The block's own payload | `ctx.payload(X.class)` | `ctx.payload` | `e.Payload(&x)` |
 | A step that is saved | `ctx.subBlock("pay", String.class, key -> ...)` | `ctx.sub_block("pay", lambda key: ...)` | `wo.SubBlock(ctx, e, "pay", func(key string) ...)` |
 | Fail without another try | `throw new FatalException("...")` | `raise FatalError("...")` | `return nil, wo.Fatal(err)` |
+| In an `on_failure` step: what went wrong | `ctx.failure()` | `ctx.failure` | `e.Failure` |
 | Was the task cancelled? | `ctx.cancelled()` | `ctx.cancelled` | `ctx.Done()` |
 
 What they do for you:
@@ -26,6 +27,37 @@ drop the duplicate.
 
 Handlers get the submitter's `traceparent`, but unlike the Rust SDK these do not send spans of their
 own. The orchestrator's part of a trace is there either way.
+
+## When a workflow fails
+
+Name the steps to run then. This is the same workflow in each language:
+
+```java
+client.run("orders", order, sequence("reserve", "charge"), new TaskOptions().onFailure("refund", "release"));
+```
+```python
+client.run("orders", order, plan=sequence("reserve", "charge"), on_failure=sequence("refund", "release"))
+```
+```go
+client.Run(ctx, wo.Request{Queue: "orders", Payload: order,
+	Plan:      wo.Sequence(wo.Block("reserve"), wo.Block("charge")),
+	OnFailure: wo.Sequence(wo.Block("refund"), wo.Block("release"))})
+```
+
+A failed charge may still have gone through, if only the answer got lost. So a refund step first asks the
+payment provider, with the key the charge used:
+
+```python
+@worker.on("refund")
+def refund(ctx):
+    for failed in ctx.failure.blocks:
+        if failed.name == "charge":
+            payment = bank.find(failed.idempotency_key("card"))  # charge used ctx.sub_block("card", ...)
+            if payment:
+                ctx.sub_block("refund", lambda key: bank.refund(payment.id, key))
+```
+
+[When exactly these steps run](../docs/BLOCKS.md#when-a-task-fails-on_failure)
 
 ## Tests
 

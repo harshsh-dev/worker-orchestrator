@@ -1,5 +1,6 @@
 package io.github.harshshdev.wo;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 /** Optional settings of a task: {@code new TaskOptions().concurrencyKey("account-42")}. */
@@ -9,6 +10,7 @@ public final class TaskOptions {
     private Integer priority;
     private Integer maxAttempts;
     private Long startDeadlineMs;
+    private Step onFailure;
     String traceparent;
 
     /** Tasks with the same key run one at a time, in arrival order. */
@@ -40,13 +42,31 @@ public final class TaskOptions {
         return this;
     }
 
+    /**
+     * Steps to run if the plan fails, or is cancelled after it began. They start when all blocks of
+     * the plan have stopped, and find the reason in {@link Context#failure}. The task still ends as
+     * failed or cancelled.
+     */
+    public TaskOptions onFailure(Step step) {
+        onFailure = step;
+        return this;
+    }
+
+    /** Runs these blocks one after another, see {@link #onFailure(Step)}. */
+    public TaskOptions onFailure(String... blocks) {
+        return onFailure(Step.sequence(blocks));
+    }
+
     /** Continues a W3C trace. */
     public TaskOptions traceparent(String value) {
         traceparent = value;
         return this;
     }
 
-    void writeTo(ObjectNode body) {
+    void writeTo(ObjectNode body, ObjectMapper mapper) {
+        if (onFailure != null) {
+            body.set("on_failure", mapper.valueToTree(onFailure));
+        }
         body.put("idempotency_key",
                 idempotencyKey != null ? idempotencyKey : java.util.UUID.randomUUID().toString());
         if (concurrencyKey != null) {

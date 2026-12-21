@@ -19,12 +19,16 @@ use wo_sdk::{
 
 const TASKS: usize = 2_000;
 const SUBS: usize = 3;
+/// Every so many tasks fail at their last block and run a failure step.
+const FAILS: usize = 4;
 
 fn spawn_server(db: &str, port: u16) -> Child {
     Command::new(env!("CARGO_BIN_EXE_wo-server"))
         .env("DATABASE_URL", db)
         .env("BIND_ADDR", format!("127.0.0.1:{port}"))
         .env("RUST_LOG", "warn")
+        // The test's client sends none.
+        .env_remove("API_TOKEN")
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()
@@ -88,7 +92,18 @@ impl Handler for Steps {
             })
             .await?;
         }
-        Ok(json!(ctx.block))
+        match ctx.block.as_deref() {
+            Some("refuse") => Err(HandlerError::fatal("no")),
+            Some("undo") => {
+                let failure = ctx.failure.expect("a failure step is told what failed");
+                Ok(json!([
+                    failure.blocks[0].name,
+                    failure.blocks[0].checkpoints.len(),
+                    ctx.results.len()
+                ]))
+            }
+            block => Ok(json!(block)),
+        }
     }
 }
 
@@ -135,15 +150,16 @@ async fn orchestrator_crash_mid_block() {
     }
 
     // Submit everything (acknowledged = durable), then crash while it runs.
-    let plan = Step::sequence([
-        Step::block("a"),
-        Step::parallel([Step::block("b1"), Step::block("b2")]),
-        Step::block("c"),
-    ]);
+    let plan = |last: &str| {
+        Step::sequence([
+            Step::block("a"),
+            Step::parallel([Step::block("b1"), Step::block("b2")]),
+            Step::block(last),
+        ])
+    };
     let mut submitters = Vec::new();
     for c in 0..20 {
         let client = client.clone();
-        let plan = plan.clone();
         submitters.push(tokio::spawn(async move {
             let mut ids = Vec::new();
             for i in (c..TASKS).step_by(20) {
@@ -151,7 +167,8 @@ async fn orchestrator_crash_mid_block() {
                     .submit(&SubmitRequest {
                         queue: "crash".into(),
                         idempotency_key: Some(format!("t{i}")),
-                        plan: Some(plan.clone()),
+                        plan: Some(plan(if i % FAILS == 0 { "refuse" } else { "c" })),
+                        on_failure: Some(Step::block("undo")),
                         ..SubmitRequest::default()
                     })
                     .await
@@ -182,9 +199,9 @@ async fn orchestrator_crash_mid_block() {
     wait_healthy(&base).await;
     eprintln!("restarted in {:?}", restart.elapsed());
 
-    // Every task must finish successfully.
+    // Every task must finish as planned.
     let deadline = Instant::now() + Duration::from_secs(60);
-    let mut pending = ids.clone();
+    let mut pending: Vec<_> = ids.iter().copied().enumerate().collect();
     while !pending.is_empty() {
         assert!(
             Instant::now() < deadline,
@@ -192,12 +209,15 @@ async fn orchestrator_crash_mid_block() {
             pending.len()
         );
         let mut still = Vec::new();
-        for id in pending {
+        for (i, id) in pending {
             let v = client.get(id).await.unwrap();
             match v.state {
-                TaskState::Succeeded => {}
+                TaskState::Succeeded if i % FAILS != 0 => {}
+                TaskState::Failed if i % FAILS == 0 => {
+                    assert_eq!(v.result.unwrap()["undo"], json!(["refuse", SUBS, 3]));
+                }
                 s if s.is_terminal() => panic!("task {id} ended {s:?}: {v:?}"),
-                _ => still.push(id),
+                _ => still.push((i, id)),
             }
         }
         pending = still;
@@ -206,14 +226,14 @@ async fn orchestrator_crash_mid_block() {
         }
     }
     eprintln!(
-        "all {TASKS} tasks succeeded {:?} after restart",
+        "all {TASKS} tasks ended as planned {:?} after restart",
         restart.elapsed()
     );
 
     // Every sub-block ran; a repeat is only possible for a sub-block whose effect
     // happened but whose checkpoint did not commit before the crash.
     let effects = effects.0.lock().unwrap().clone();
-    let expected = TASKS * 4 * SUBS;
+    let expected = (TASKS * 4 + TASKS / FAILS) * SUBS;
     let repeats: u32 = effects.values().map(|n| n - 1).sum();
     eprintln!(
         "sub-block effects: {} distinct of {expected} expected, {repeats} repeated",
@@ -230,7 +250,7 @@ async fn orchestrator_crash_mid_block() {
         .submit(&SubmitRequest {
             queue: "crash".into(),
             idempotency_key: Some("t7".into()),
-            plan: Some(plan),
+            plan: Some(plan("c")),
             ..SubmitRequest::default()
         })
         .await

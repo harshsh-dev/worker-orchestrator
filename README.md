@@ -14,6 +14,7 @@ if the worker fails or dies, and reports the result. You can watch every step in
 - **Limits that hold.** At most N tasks of a queue run at once; the rest wait, whatever the load.
 - **Order per key.** Tasks with the same key (a customer, an account) run one at a time in arrival order. Different keys run in parallel.
 - **Workflows.** Blocks run in sequence or in parallel. A retry resumes after the last completed step.
+- **Cleanup.** If a workflow fails, your [`on_failure` steps](docs/BLOCKS.md#when-a-task-fails-on_failure) run: a refund, an alert, whatever you choose.
 - **Survives crashes.** An accepted task is in PostgreSQL. A dead worker's task is given to another one.
 - **Visible.** Metrics, traces, and a page per workflow with its timeline and logs.
 
@@ -53,7 +54,7 @@ curl -X POST localhost:8080/v1/workers/poll -H 'content-type: application/json' 
 Add the SDK to `Cargo.toml`:
 
 ```toml
-wo-sdk = { git = "https://github.com/harshsh-dev/worker-orchestrator", tag = "v0.1.1" }
+wo-sdk = { git = "https://github.com/harshsh-dev/worker-orchestrator", tag = "v0.2.0" }
 ```
 
 This workflow has two blocks; the second one uses the result of the first. Run it with

@@ -82,6 +82,39 @@ fails, `error` names the first failed block. `wait_ms` waits for the whole task.
   chaining steps as separate tasks; plain tasks submitted later wait correspondingly longer (simulation in
   `crates/wo-core/src/graph_tests.rs`).
 
+## When a task fails: `on_failure`
+
+Beside its `plan`, a task can name steps to run if the plan does not succeed. What they do is up to you:
+refund, release, alert.
+
+```json
+{
+  "queue": "orders",
+  "plan": {"sequence": [{"block": {"name": "reserve"}}, {"block": {"name": "charge"}}]},
+  "on_failure": {"sequence": [{"block": {"name": "refund"}}, {"block": {"name": "release"}}]}
+}
+```
+
+- **When**: after the plan failed, or was cancelled after a worker had taken one of its blocks. Not after a
+  success, and not if the task expired or was cancelled before any work began. After a success the steps
+  show as `skipped`.
+- **Only once everything has stopped**: other blocks may still run when one fails. The steps wait until
+  those have ended, or their leases have expired, so a refund never races with a charge. Until the steps
+  are done the task is `running`, shows its `error`, and keeps its concurrency key.
+- **Same guarantees as a plan**: the steps are blocks, with retries, leases, sub-blocks and any nesting.
+  They are stored with the task, so they also run after a crash. Names must differ from those in the plan.
+- **What they receive**: the task's input, the `results` of the blocks that succeeded, and `failure`:
+  `cancelled`, `error`, and `blocks`, those that started and did not succeed, each with its `state`,
+  `run_id`, `attempts`, `error` and the `checkpoints` it saved.
+- **How the task ends**: still `failed` or `cancelled`, with the original error. If a step fails after its
+  retries, the rest is skipped and the error gets `; on_failure: block refund failed: ...` added.
+- **Cancel**: cancelling the task does not stop these steps. To stop one, cancel its execution
+  (`run_id` of the block).
+
+A failed block may have done its work: the worker can die, or an answer can get lost, right after the
+payment. Do not take "failed" for "did not happen". Ask the other system, using the key the sub-block used:
+`<run_id>:<sub-block name>`.
+
 ## Concurrency keys at two levels
 
 - **Task key**: `concurrency_key` on a task with a plan is held from its first block to the end of its
@@ -168,7 +201,6 @@ the submit call (`execute <queue> <block>` spans), with a `sub-block <name>` spa
 
 ## Not built yet
 
-- Compensation (saga) blocks that run when a task fails.
 - Per-block timeouts and dynamic fan-out (one block per item of a list).
 - Append-only checkpoint storage: today a checkpoint rewrites the execution's row, which is fine up to
   hundreds of checkpoints per execution.

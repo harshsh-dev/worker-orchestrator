@@ -28,6 +28,19 @@ public class ConformanceWorker {
                     return ctx.result("load", Input.class).n() * 2;
                 })
                 .on("save", ctx -> ctx.result("double", Integer.class) + 1)
+                .on("refuse", ctx -> {
+                    ctx.subBlock("first", String.class, ConformanceWorker::effect);
+                    throw new FatalException("refused");
+                })
+                .on("undo", ctx -> {
+                    ctx.subBlock("undo", String.class, ConformanceWorker::effect);
+                    Failure.Block failed = ctx.failure().blocks().get(0);
+                    String key = failed.idempotencyKey("first");
+                    if (!key.equals(failed.subBlock("first", String.class))) {
+                        throw new FatalException("wrong key " + key);
+                    }
+                    return Map.of("undid", ctx.result("double", Integer.class), "key", key);
+                })
                 .run();
     }
 }

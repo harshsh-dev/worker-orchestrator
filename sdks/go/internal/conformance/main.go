@@ -3,6 +3,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -59,6 +61,25 @@ func main() {
 		var n int
 		err := e.Result("double", &n)
 		return n + 1, err
+	})
+	w.On("refuse", func(ctx context.Context, e *wo.Execution) (any, error) {
+		if _, err := wo.SubBlock(ctx, e, "first", effect); err != nil {
+			return nil, err
+		}
+		return nil, wo.Fatal(errors.New("refused"))
+	})
+	w.On("undo", func(ctx context.Context, e *wo.Execution) (any, error) {
+		if _, err := wo.SubBlock(ctx, e, "undo", effect); err != nil {
+			return nil, err
+		}
+		var n int
+		var saved string
+		failed := e.Failure.Blocks[0]
+		if ok, err := failed.SubBlock("first", &saved); !ok || err != nil || saved != failed.IdempotencyKey("first") {
+			return nil, wo.Fatal(fmt.Errorf("saved sub-block: %v %v %q", ok, err, saved))
+		}
+		err := e.Result("double", &n)
+		return map[string]any{"undid": n, "key": saved}, err
 	})
 	if err := w.Run(ctx); err != nil {
 		log.Fatal(err)

@@ -135,6 +135,7 @@ class Client:
         payload: Any = None,
         *,
         plan: Optional[Step] = None,
+        on_failure: Optional[Step] = None,
         concurrency_key: Optional[str] = None,
         idempotency_key: Optional[str] = None,
         priority: int = 0,
@@ -145,6 +146,10 @@ class Client:
     ) -> Task:
         """Submits a task and returns at once. On return the task is stored durably.
 
+        The steps of ``on_failure`` run if the plan fails, or is cancelled after it began.
+        They start when all its blocks have stopped, and find the reason in
+        :attr:`Context.failure`. The task still ends as failed or cancelled.
+
         Connection problems are retried. That cannot create a second task: without an
         ``idempotency_key`` a random one is used.
         """
@@ -152,6 +157,7 @@ class Client:
             "queue": queue,
             "payload": payload,
             "plan": None if plan is None else _step(plan),
+            "on_failure": None if on_failure is None else _step(on_failure),
             "concurrency_key": concurrency_key,
             "idempotency_key": idempotency_key or str(uuid.uuid4()),
             "priority": priority,

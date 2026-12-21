@@ -114,6 +114,34 @@ func TestErrorsAreRetriedButFatalOnesAreNot(t *testing.T) {
 	}
 }
 
+func TestOnFailureSteps(t *testing.T) {
+	ctx, client, w := setup(t)
+	w.On("charge", func(ctx context.Context, e *Execution) (any, error) {
+		if e.Failure != nil {
+			t.Error("nothing failed yet")
+		}
+		_, err := SubBlock(ctx, e, "card", func(string) (string, error) { return "tx-1", nil })
+		return nil, errors.Join(err, Fatal(errors.New("no answer")))
+	})
+	w.On("refund", func(_ context.Context, e *Execution) (any, error) {
+		var card string
+		ok, err := e.Failure.Blocks[0].SubBlock("card", &card)
+		return []any{e.Failure.Cancelled, e.Failure.Error, e.Failure.Blocks[0].Name, ok, card}, err
+	})
+	start(t, w)
+	task, err := client.Run(ctx, Request{Queue: w.queue, Plan: Block("charge"), OnFailure: Block("refund")})
+	var failed *TaskFailedError
+	if !errors.As(err, &failed) {
+		t.Fatal(err)
+	}
+	var got []any
+	check(t, task.BlockResult("refund", &got))
+	want := []any{false, "block charge failed: no answer", "charge", true, "tx-1"}
+	if !reflect.DeepEqual(got, want) || task.Error != want[1] {
+		t.Fatal(got, task.Error)
+	}
+}
+
 func TestSubBlocksResume(t *testing.T) {
 	ctx, client, w := setup(t)
 	var ran []string
