@@ -61,6 +61,8 @@ services:
     environment:
       <<: *app-env
       OTEL_SERVICE_NAME: mongo-load
+      # Decides for the whole workflow whether it is traced and logged.
+      OTEL_TRACES_SAMPLER_ARG: ${LOAD_TRACE_SHARE:-0.05}
       # Most blocks each queue runs at once, whatever the number of workers.
       READ_LIMIT: ${READ_LIMIT:-50}
       API_LIMIT: ${API_LIMIT:-100}
@@ -79,6 +81,10 @@ services:
   jaeger:
     cpus: 1
     mem_limit: 1g
+
+  loki:
+    cpus: 1
+    mem_limit: 768m
 
   prometheus:
     mem_limit: 512m

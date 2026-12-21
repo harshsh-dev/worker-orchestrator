@@ -15,7 +15,10 @@ case "${1:-}" in
       echo $! >"$pidfile"
     fi
     echo "Grafana http://localhost:3000  Jaeger http://localhost:16686  Prometheus http://localhost:9090" ;;
-  load) compose run --rm --no-deps -T mongo-load "${2:-1000}" ;;
+  load)
+    # Trace and log every workflow of a small run, and about 5,000 of a large one.
+    export LOAD_TRACE_SHARE="${LOAD_TRACE_SHARE:-$(awk -v n="${2:-1000}" 'BEGIN { s = 5000 / n; print (s > 1 ? 1 : s) }')}"
+    compose run --rm --no-deps -T mongo-load "${2:-1000}" ;;
   down)  # also deletes the test databases of this project
     [ -f "$pidfile" ] && kill "$(cat "$pidfile")" 2>/dev/null || true
     rm -f "$pidfile"

@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, mpsc, oneshot};
-use wo_core::{Change, Event, LeasedTask, Scheduler, TaskId, TaskView};
+use wo_core::{Change, Event, LeasedTask, RunRef, Scheduler, TaskId, TaskView};
 use wo_store::{Store, coalesce};
 
+use crate::history;
 use crate::metrics::Metrics;
 
 /// How long a durable operation waits for its write before answering 503.
@@ -189,7 +190,11 @@ impl AppState {
         for event in &events {
             self.metrics.record(event);
             match event {
-                Event::Finished { id, .. } | Event::TaskFinished { id, .. } => {
+                Event::Finished {
+                    run: RunRef { id, .. },
+                    ..
+                }
+                | Event::TaskFinished { id, .. } => {
                     wake_pollers = true;
                     if let Some(txs) = inner.waiters.remove(id)
                         && let Some(view) = inner.sched.get(*id)
@@ -204,6 +209,7 @@ impl AppState {
             }
         }
         drop(inner);
+        events.iter().for_each(history::log);
         for (tx, view) in answers {
             let _ = tx.send(view); // the caller may have given up; that is fine
         }

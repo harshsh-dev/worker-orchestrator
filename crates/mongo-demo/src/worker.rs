@@ -69,6 +69,7 @@ impl Orders {
         let amount = order
             .get_i64("amount")
             .map_err(|e| HandlerError::fatal(e.to_string()))?;
+        tracing::info!(order = id, amount, "order read from MongoDB");
         Ok(json!({ "amount": amount, "at": started }))
     }
 
@@ -92,6 +93,7 @@ impl Orders {
                 .json()
                 .await
                 .map_err(|e| HandlerError::retryable(format!("pricing api: {e}")))?;
+            tracing::info!(price = answer["price"].as_i64(), "pricing API answered");
             Ok(json!({ "price": answer["price"], "at": started }))
         }
         .instrument(span)
@@ -127,6 +129,12 @@ impl Orders {
             .instrument(span)
             .await
             .map_err(mongo_error)?;
+        tracing::info!(
+            order = id,
+            price,
+            updated = result.modified_count,
+            "order saved to MongoDB"
+        );
         Ok(json!({ "updated": result.modified_count }))
     }
 }

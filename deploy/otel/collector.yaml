@@ -9,7 +9,19 @@ receivers:
         endpoint: 0.0.0.0:4318
 
 processors:
-  batch: {}
+  # Loki and Jaeger refuse messages over 4 MB; 8,192 entries (the default) can exceed that.
+  batch:
+    send_batch_size: 2048
+    send_batch_max_size: 2048
+  # Loki keeps only one of two lines with the same time and text, whatever their other
+  # fields. Under load that happens, so every line names what it belongs to.
+  transform/unique_lines:
+    log_statements:
+      - context: log
+        statements:
+          - set(log.body, Concat([log.body, log.attributes["task.id"]], " run=")) where log.attributes["task.id"] != nil
+          - set(log.body, Concat([log.body, log.attributes["workflow.id"]], " workflow=")) where log.attributes["task.id"] == nil and log.attributes["workflow.id"] != nil
+          - set(log.body, Concat([log.body, log.trace_id.string], " trace=")) where log.attributes["workflow.id"] == nil and log.trace_id.string != ""
   memory_limiter:
     check_interval: 1s
     limit_mib: 512
@@ -28,6 +40,8 @@ exporters:
     endpoint: jaeger:4317
     tls:
       insecure: true
+  otlphttp/loki:
+    endpoint: http://loki:3100/otlp
   prometheusremotewrite:
     endpoint: http://prometheus:9090/api/v1/write
     resource_to_telemetry_conversion:
@@ -39,6 +53,10 @@ service:
       receivers: [otlp]
       processors: [memory_limiter, batch]
       exporters: [otlp/jaeger, spanmetrics]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, transform/unique_lines, batch]
+      exporters: [otlphttp/loki]
     metrics:
       receivers: [otlp, spanmetrics]
       processors: [memory_limiter, batch]

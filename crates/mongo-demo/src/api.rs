@@ -101,6 +101,7 @@ async fn quote(
         api.in_flight.dec();
         if fail {
             api.requests.with_label_values(&["error"]).inc();
+            tracing::warn!(delay_ms = delay, "answering 500: simulated outage");
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({ "error": "simulated outage" })),
@@ -115,6 +116,7 @@ async fn quote(
             .is_some();
         let result = if repeated { "repeated" } else { "ok" };
         api.requests.with_label_values(&[result]).inc();
+        tracing::info!(delay_ms = delay, price, repeated, "price calculated");
         (StatusCode::OK, Json(json!({ "price": price })))
     }
     .instrument(span)

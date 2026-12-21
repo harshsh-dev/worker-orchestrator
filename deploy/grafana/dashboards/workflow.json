@@ -1,0 +1,878 @@
+{
+  "uid": "workflow",
+  "title": "Workflow",
+  "tags": [
+    "worker-orchestrator",
+    "workflows"
+  ],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "links": [
+    {
+      "title": "All workflows",
+      "type": "link",
+      "url": "/d/workflows",
+      "icon": "dashboard"
+    },
+    {
+      "title": "All activities",
+      "type": "link",
+      "url": "/d/workflow?${workflow:queryparam}&${trace:queryparam}&var-activity=$__all&${__url_time_range}",
+      "icon": "bolt"
+    },
+    {
+      "title": "Find this workflow ID in Jaeger",
+      "type": "link",
+      "url": "http://localhost:16686/search?service=wo-orchestrator&lookback=2d&limit=20&tags=%7B%22workflow.id%22%3A%22${workflow}%22%7D",
+      "targetBlank": true,
+      "icon": "external link"
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "workflow",
+        "label": "Workflow ID",
+        "type": "textbox",
+        "query": "",
+        "current": {
+          "text": "",
+          "value": ""
+        },
+        "hide": 0,
+        "description": ""
+      },
+      {
+        "name": "trace",
+        "label": "Trace",
+        "type": "textbox",
+        "query": "none",
+        "current": {
+          "text": "none",
+          "value": "none"
+        },
+        "hide": 2,
+        "description": ""
+      },
+      {
+        "name": "activity",
+        "label": "Activity",
+        "type": "custom",
+        "query": "",
+        "options": [],
+        "includeAll": true,
+        "allValue": ".*",
+        "allowCustomValue": true,
+        "current": {
+          "text": "All",
+          "value": "$__all"
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "type": "stat",
+      "title": "State",
+      "description": "",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "{service_name=~\".+\"} | workflow_id=\"$workflow\" | scope_name=\"wo::history\" | event=\"workflow_finished\"",
+          "refId": "A",
+          "queryType": "range",
+          "maxLines": 1000
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "/^state$/"
+        },
+        "colorMode": "background",
+        "graphMode": "none"
+      },
+      "transformations": [
+        {
+          "id": "extractFields",
+          "options": {
+            "source": "labels",
+            "replace": false
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "waiting": {
+                  "color": "#6E7687",
+                  "text": "waiting",
+                  "index": 0
+                },
+                "running": {
+                  "color": "blue",
+                  "text": "running",
+                  "index": 1
+                },
+                "retrying": {
+                  "color": "orange",
+                  "text": "retrying",
+                  "index": 2
+                },
+                "completed": {
+                  "color": "green",
+                  "text": "completed",
+                  "index": 3
+                },
+                "succeeded": {
+                  "color": "green",
+                  "text": "succeeded",
+                  "index": 4
+                },
+                "failed": {
+                  "color": "red",
+                  "text": "failed",
+                  "index": 5
+                },
+                "lost": {
+                  "color": "purple",
+                  "text": "lost",
+                  "index": 6
+                },
+                "cancelled": {
+                  "color": "yellow",
+                  "text": "cancelled",
+                  "index": 7
+                },
+                "expired": {
+                  "color": "dark-orange",
+                  "text": "expired",
+                  "index": 8
+                }
+              }
+            }
+          ],
+          "noValue": "running",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "blue",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "id": 1
+    },
+    {
+      "type": "stat",
+      "title": "Duration",
+      "description": "",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "gridPos": {
+        "x": 4,
+        "y": 0,
+        "w": 4,
+        "h": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "{service_name=~\".+\"} | workflow_id=\"$workflow\" | scope_name=\"wo::history\" | event=\"workflow_finished\"",
+          "refId": "A",
+          "queryType": "range",
+          "maxLines": 1000
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "/^duration_ms$/"
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      },
+      "transformations": [
+        {
+          "id": "extractFields",
+          "options": {
+            "source": "labels",
+            "replace": false
+          }
+        },
+        {
+          "id": "convertFieldType",
+          "options": {
+            "conversions": [
+              {
+                "targetField": "duration_ms",
+                "destinationType": "number"
+              }
+            ]
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "noValue": "-",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "blue"
+          }
+        },
+        "overrides": []
+      },
+      "id": 2
+    },
+    {
+      "type": "table",
+      "title": "Workflow",
+      "description": "",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 0,
+        "w": 16,
+        "h": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "{service_name=~\".+\"} | workflow_id=\"$workflow\" | scope_name=\"wo::history\" | event=\"workflow_submitted\"",
+          "refId": "A",
+          "queryType": "range",
+          "maxLines": 1000
+        }
+      ],
+      "options": {
+        "cellHeight": "sm"
+      },
+      "transformations": [
+        {
+          "id": "extractFields",
+          "options": {
+            "source": "labels",
+            "replace": false
+          }
+        },
+        {
+          "id": "filterFieldsByName",
+          "options": {
+            "include": {
+              "names": [
+                "Time",
+                "label",
+                "task_queue",
+                "trace_id"
+              ]
+            }
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "indexByName": {
+              "Time": 0,
+              "label": 1,
+              "task_queue": 2,
+              "trace_id": 3
+            },
+            "renameByName": {
+              "Time": "Submitted",
+              "label": "Key",
+              "task_queue": "Queue",
+              "trace_id": "Trace"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Trace"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Open trace in Jaeger",
+                    "url": "http://localhost:16686/trace/${__value.raw}",
+                    "targetBlank": true
+                  }
+                ]
+              },
+              {
+                "id": "custom.width",
+                "value": 290
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Submitted"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "time:YYYY-MM-DD HH:mm:ss.SSS"
+              },
+              {
+                "id": "custom.width",
+                "value": 190
+              }
+            ]
+          }
+        ]
+      },
+      "id": 3
+    },
+    {
+      "type": "state-timeline",
+      "title": "Timeline",
+      "description": "waiting: ready, but its queue is at its limit or no worker is free",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 4,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "{service_name=~\".+\"} | workflow_id=\"$workflow\" | scope_name=\"wo::history\" | status!=\"\"",
+          "refId": "A",
+          "queryType": "range",
+          "maxLines": 1000
+        }
+      ],
+      "options": {
+        "mergeValues": true,
+        "showValue": "auto",
+        "rowHeight": 0.75,
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "single"
+        }
+      },
+      "transformations": [
+        {
+          "id": "extractFields",
+          "options": {
+            "source": "labels",
+            "replace": false
+          }
+        },
+        {
+          "id": "filterFieldsByName",
+          "options": {
+            "include": {
+              "names": [
+                "Time",
+                "activity",
+                "status"
+              ]
+            }
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [
+              {
+                "field": "Time"
+              }
+            ]
+          }
+        },
+        {
+          "id": "partitionByValues",
+          "options": {
+            "fields": [
+              "activity"
+            ],
+            "keepFields": false,
+            "naming": {
+              "asLabels": true
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "waiting": {
+                  "color": "#6E7687",
+                  "text": "waiting",
+                  "index": 0
+                },
+                "running": {
+                  "color": "blue",
+                  "text": "running",
+                  "index": 1
+                },
+                "retrying": {
+                  "color": "orange",
+                  "text": "retrying",
+                  "index": 2
+                },
+                "completed": {
+                  "color": "rgba(115, 191, 105, 0.12)",
+                  "text": "completed",
+                  "index": 3
+                },
+                "succeeded": {
+                  "color": "green",
+                  "text": "succeeded",
+                  "index": 4
+                },
+                "failed": {
+                  "color": "red",
+                  "text": "failed",
+                  "index": 5
+                },
+                "lost": {
+                  "color": "purple",
+                  "text": "lost",
+                  "index": 6
+                },
+                "cancelled": {
+                  "color": "yellow",
+                  "text": "cancelled",
+                  "index": 7
+                },
+                "expired": {
+                  "color": "dark-orange",
+                  "text": "expired",
+                  "index": 8
+                }
+              }
+            }
+          ],
+          "displayName": "${__field.labels.activity}",
+          "custom": {
+            "fillOpacity": 85,
+            "lineWidth": 0
+          }
+        },
+        "overrides": []
+      },
+      "id": 4
+    },
+    {
+      "type": "table",
+      "title": "Event history (click an activity to see only its logs)",
+      "description": "",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 12,
+        "w": 24,
+        "h": 10
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "{service_name=~\".+\"} | workflow_id=\"$workflow\" | scope_name=\"wo::history\" | status!=\"\" | line_format `{{ regexReplaceAll \" (run|workflow|trace)=[0-9a-f-]+$\" __line__ \"\" }}`",
+          "refId": "A",
+          "queryType": "range",
+          "maxLines": 1000
+        }
+      ],
+      "options": {
+        "cellHeight": "sm"
+      },
+      "transformations": [
+        {
+          "id": "extractFields",
+          "options": {
+            "source": "labels",
+            "replace": false
+          }
+        },
+        {
+          "id": "convertFieldType",
+          "options": {
+            "conversions": [
+              {
+                "targetField": "duration_ms",
+                "destinationType": "number"
+              },
+              {
+                "targetField": "queue_wait_ms",
+                "destinationType": "number"
+              }
+            ]
+          }
+        },
+        {
+          "id": "sortBy",
+          "options": {
+            "sort": [
+              {
+                "field": "Time"
+              }
+            ]
+          }
+        },
+        {
+          "id": "filterFieldsByName",
+          "options": {
+            "include": {
+              "names": [
+                "Time",
+                "activity",
+                "attempt",
+                "status",
+                "Line",
+                "queue_wait_ms",
+                "duration_ms",
+                "worker",
+                "error"
+              ]
+            }
+          }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "indexByName": {
+              "Time": 0,
+              "activity": 1,
+              "attempt": 2,
+              "status": 3,
+              "Line": 4,
+              "queue_wait_ms": 5,
+              "duration_ms": 6,
+              "worker": 7,
+              "error": 8
+            },
+            "renameByName": {
+              "Time": "Time",
+              "activity": "Activity",
+              "attempt": "Attempt",
+              "status": "Status",
+              "Line": "Event",
+              "queue_wait_ms": "Waited",
+              "duration_ms": "Took",
+              "worker": "Worker",
+              "error": "Error"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Activity"
+            },
+            "properties": [
+              {
+                "id": "links",
+                "value": [
+                  {
+                    "title": "Show only its logs",
+                    "url": "/d/workflow?${workflow:queryparam}&${trace:queryparam}&var-activity=${__value.raw}&${__url_time_range}"
+                  }
+                ]
+              },
+              {
+                "id": "custom.width",
+                "value": 150
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Status"
+            },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "waiting": {
+                        "color": "#6E7687",
+                        "text": "waiting",
+                        "index": 0
+                      },
+                      "running": {
+                        "color": "blue",
+                        "text": "running",
+                        "index": 1
+                      },
+                      "retrying": {
+                        "color": "orange",
+                        "text": "retrying",
+                        "index": 2
+                      },
+                      "completed": {
+                        "color": "green",
+                        "text": "completed",
+                        "index": 3
+                      },
+                      "succeeded": {
+                        "color": "green",
+                        "text": "succeeded",
+                        "index": 4
+                      },
+                      "failed": {
+                        "color": "red",
+                        "text": "failed",
+                        "index": 5
+                      },
+                      "lost": {
+                        "color": "purple",
+                        "text": "lost",
+                        "index": 6
+                      },
+                      "cancelled": {
+                        "color": "yellow",
+                        "text": "cancelled",
+                        "index": 7
+                      },
+                      "expired": {
+                        "color": "dark-orange",
+                        "text": "expired",
+                        "index": 8
+                      }
+                    }
+                  }
+                ]
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-background",
+                  "mode": "basic"
+                }
+              },
+              {
+                "id": "custom.width",
+                "value": 110
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Time"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "time:HH:mm:ss.SSS"
+              },
+              {
+                "id": "custom.width",
+                "value": 120
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Attempt"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 80
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "0": {
+                        "text": "-"
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Waited"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              },
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Took"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "ms"
+              },
+              {
+                "id": "custom.width",
+                "value": 100
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Event"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 380
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Worker"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 210
+              }
+            ]
+          }
+        ]
+      },
+      "id": 5
+    },
+    {
+      "type": "logs",
+      "title": "Logs of activity: ${activity:text}",
+      "description": "Everything logged inside the activity, including your handler's own tracing::info! lines. Open a line for all its fields and a link to its trace.",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 22,
+        "w": 24,
+        "h": 14
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "loki"
+          },
+          "expr": "{service_name=~\".+\"} | workflow_id=\"$workflow\" or trace_id=\"$trace\" | activity=~\"${activity:raw}\" | line_format `{{ if .activity }}[{{ .activity }}{{ if ne .attempt \"0\" }} #{{ .attempt }}{{ end }}] {{ else }}[{{ .service_name }}] {{ end }}{{ regexReplaceAll \" (run|workflow|trace)=[0-9a-f-]+$\" __line__ \"\" }}{{ if .error }}  error={{ .error }}{{ end }}{{ if .order }}  order={{ .order }}{{ end }}{{ if .amount }}  amount={{ .amount }}{{ end }}{{ if .price }}  price={{ .price }}{{ end }}{{ if .updated }}  updated={{ .updated }}{{ end }}{{ if .duration_ms }}  duration_ms={{ .duration_ms }}{{ end }}{{ if .queue_wait_ms }}  queue_wait_ms={{ .queue_wait_ms }}{{ end }}{{ if .backoff_ms }}  backoff_ms={{ .backoff_ms }}{{ end }}{{ if .worker }}  worker={{ .worker }}{{ end }}{{ if .delay_ms }}  delay_ms={{ .delay_ms }}{{ end }}`",
+          "refId": "A",
+          "queryType": "range",
+          "maxLines": 1000
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "sortOrder": "Ascending",
+        "enableLogDetails": true,
+        "wrapLogMessage": true,
+        "prettifyLogMessage": false,
+        "showLabels": false,
+        "dedupStrategy": "none",
+        "displayedFields": [
+          "___LOG_LINE_BODY___"
+        ]
+      },
+      "transformations": [],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "id": 6
+    }
+  ]
+}

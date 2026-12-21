@@ -16,6 +16,7 @@ use wo_core::{
     Error, LeasedTask, Outcome, QueueConfig, QueueStats, SubmitRequest, TaskId, TaskView,
 };
 
+use crate::history;
 use crate::state::{AppState, NotDurable};
 
 /// Longest a single long-poll or synchronous wait may block.
@@ -56,6 +57,7 @@ async fn trace_requests(req: Request, next: Next) -> Response {
         http.request.method = %req.method(),
         http.route = %route,
         http.response.status_code = field::Empty,
+        workflow.id = field::Empty,
     );
     if let Err(err) = span.set_parent(parent) {
         tracing::debug!(?err, "could not set trace parent");
@@ -169,7 +171,11 @@ async fn submit(
         .map(|ms| Duration::from_millis(ms).min(MAX_WAIT));
     let ((task, created), rx) = st
         .run_durable(|inner, now| -> Result<_, Error> {
+            let label = request.idempotency_key.clone();
             let (task, created) = inner.sched.submit(request, now)?;
+            if created {
+                history::submitted(&task, label.as_deref());
+            }
             let rx = match wait {
                 Some(_) if !task.state.is_terminal() => Some(inner.watch(task.id)),
                 _ => None,
@@ -177,7 +183,8 @@ async fn submit(
             Ok(((task, created), rx))
         })
         .await??;
-    tracing::debug!(task_id = %task.id, queue = %task.queue, created, "task submitted");
+    // Lets the trace be found by workflow id.
+    tracing::Span::current().record("workflow.id", field::display(task.id));
 
     let task = match (rx, wait) {
         (Some(rx), Some(wait)) => match tokio::time::timeout(wait, rx).await {

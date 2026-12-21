@@ -15,6 +15,9 @@ use wo_core::{LeasedTask, Outcome, TaskId};
 use crate::client::Client;
 use crate::propagation;
 
+/// Same as `wo_telemetry::HISTORY`; the SDK does not depend on that crate.
+const HISTORY: &str = "wo::history";
+
 /// What a handler receives for one execution.
 #[derive(Debug, Clone)]
 pub struct TaskContext {
@@ -218,6 +221,7 @@ impl Worker {
         let concurrency = self.config.concurrency.max(1);
         let slots = Arc::new(Semaphore::new(concurrency));
         let mut backoff = Duration::from_millis(200);
+        let worker_id: Arc<str> = self.config.worker_id.as_str().into();
         tokio::pin!(shutdown);
         tracing::info!(queue = %self.config.queue, worker = %self.config.worker_id, concurrency, "worker started");
 
@@ -260,8 +264,9 @@ impl Worker {
                 };
                 let client = self.client.clone();
                 let handler = Arc::clone(&handler);
+                let worker_id = Arc::clone(&worker_id);
                 tokio::spawn(async move {
-                    execute(client, handler, task).await;
+                    execute(client, handler, task, worker_id).await;
                     drop(permit);
                 });
             }
@@ -281,19 +286,24 @@ impl Worker {
     }
 }
 
-async fn execute<H: Handler>(client: Client, handler: Arc<H>, task: LeasedTask) {
+async fn execute<H: Handler>(
+    client: Client,
+    handler: Arc<H>,
+    task: LeasedTask,
+    worker_id: Arc<str>,
+) {
     let span = tracing::info_span!(
         "task.execute",
         otel.name = match &task.block {
             Some(b) => format!("execute {} {b}", task.queue),
             None => format!("execute {}", task.queue),
         },
-        task.block = task.block.as_deref().unwrap_or(""),
-        task.parent_id = task.parent_id.map(|p| p.to_string()).unwrap_or_default(),
+        workflow.id = %task.parent_id.unwrap_or(task.id),
+        activity = task.block.as_deref().unwrap_or(&task.queue),
         otel.kind = "consumer",
         task.id = %task.id,
         task.queue = %task.queue,
-        task.attempt = task.attempt,
+        attempt = task.attempt,
         task.outcome = field::Empty,
         otel.status_code = field::Empty,
     );
@@ -305,6 +315,14 @@ async fn execute<H: Handler>(client: Client, handler: Arc<H>, task: LeasedTask) 
 
     async move {
         let (cancel_tx, cancel_rx) = watch::channel(false);
+        let started = tokio::time::Instant::now();
+        tracing::info!(
+            target: HISTORY,
+            status = "running",
+            worker = &*worker_id,
+            queue_wait_ms = task.queue_wait_ms,
+            "activity started"
+        );
         if !task.checkpoints.is_empty() {
             tracing::info!(
                 completed = task.checkpoints.len(),
@@ -357,8 +375,16 @@ async fn execute<H: Handler>(client: Client, handler: Arc<H>, task: LeasedTask) 
             tracing::warn!("lease lost during a sub-block; abandoning execution");
             return;
         }
+        let duration_ms = started.elapsed().as_millis() as u64;
         let outcome = match result {
             Ok(value) => {
+                tracing::info!(
+                    target: HISTORY,
+                    status = "completed",
+                    worker = &*worker_id,
+                    duration_ms,
+                    "activity completed"
+                );
                 span.record("task.outcome", "success");
                 Outcome::Success { result: value }
             }
@@ -372,7 +398,15 @@ async fn execute<H: Handler>(client: Client, handler: Arc<H>, task: LeasedTask) 
                     },
                 );
                 span.record("otel.status_code", "ERROR");
-                tracing::warn!(error = %e.message, retryable = e.retryable, "handler failed");
+                tracing::warn!(
+                    target: HISTORY,
+                    status = "failed",
+                    worker = &*worker_id,
+                    duration_ms,
+                    error = %e.message,
+                    retryable = e.retryable,
+                    "attempt failed"
+                );
                 Outcome::Failure {
                     // The orchestrator refuses NUL characters, which it cannot store.
                     error: e.message.replace('\0', "\u{FFFD}"),

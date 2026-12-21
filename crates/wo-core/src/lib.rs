@@ -11,7 +11,7 @@ mod validate;
 pub use error::Error;
 pub use model::*;
 pub use plan::{BlockSpec, BlockState, Join, NodeStatus, OnFailure, ParallelSpec, Step};
-pub use scheduler::{CheckpointAck, Event, HeartbeatAck, Scheduler};
+pub use scheduler::{CheckpointAck, Event, HeartbeatAck, RunRef, Scheduler};
 
 #[cfg(test)]
 mod graph_tests;

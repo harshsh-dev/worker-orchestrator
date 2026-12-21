@@ -3,5 +3,6 @@
 //! directly to run a server in-process.
 
 pub mod api;
+pub mod history;
 pub mod metrics;
 pub mod state;

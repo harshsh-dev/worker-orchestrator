@@ -1034,3 +1034,35 @@ fn a_decided_task_with_a_running_block_is_stored_in_full_when_it_stops() {
     assert!(g.block_states.iter().all(|b| *b == BlockState::Cancelled));
     assert!(matches!(&g.plan, Step::Parallel(p) if p.steps.len() == 2));
 }
+
+#[test]
+fn events_name_the_workflow_the_block_and_the_attempt() {
+    let (mut s, now) = sched();
+    let id = s
+        .submit(task(Step::sequence([block("a")])), now)
+        .unwrap()
+        .0
+        .id;
+    let a = s.poll("q", 1, now + Duration::from_millis(40)).remove(0);
+    assert_eq!(a.queue_wait_ms, 40);
+    s.complete(a.id, a.lease_token, fatal(), now).unwrap();
+    let mut seen = Vec::new();
+    for e in s.drain_events() {
+        match e {
+            Event::Submitted { run, .. } => seen.push(("submitted", run)),
+            Event::Finished { run, error, .. } => {
+                assert!(error.is_some());
+                seen.push(("finished", run));
+            }
+            _ => {}
+        }
+    }
+    let kinds: Vec<_> = seen.iter().map(|(k, r)| (*k, r.attempt)).collect();
+    assert_eq!(kinds, [("submitted", 0), ("finished", 1)]);
+    for (_, run) in seen {
+        assert_eq!(
+            (run.workflow_id, run.id, run.block.as_deref()),
+            (id, a.id, Some("a"))
+        );
+    }
+}

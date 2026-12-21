@@ -176,6 +176,9 @@ pub struct LeasedTask {
     /// downstream systems that can reject writes from a stale holder.
     pub lease_token: u64,
     pub lease_ms: u64,
+    /// How long this attempt was ready before a worker took it.
+    #[serde(default)]
+    pub queue_wait_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace_context: Option<String>,
     /// For a block execution: the multi-block task it belongs to.
