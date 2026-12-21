@@ -713,6 +713,9 @@ impl Scheduler {
                 .or_default();
             if gate.active >= limit {
                 gate.waiting.push_back(id);
+                if let Some(deadline) = g.start_deadline {
+                    self.deadlines.insert((deadline, id));
+                }
                 return;
             }
             gate.active += 1;
@@ -741,19 +744,18 @@ impl Scheduler {
             return;
         };
         gate.active = gate.active.saturating_sub(1);
-        // Skip tasks cancelled while they waited.
+        // Skip tasks cancelled or expired while they waited, including those whose
+        // deadline passed since the last tick.
+        let mut late = Vec::new();
         let next = loop {
-            match gate.waiting.pop_front() {
-                Some(next)
-                    if self
-                        .graphs
-                        .get(&next)
-                        .is_some_and(|g| g.state == TaskState::Queued) =>
-                {
-                    break Some(next);
-                }
-                Some(_) => {}
-                None => break None,
+            let Some(next) = gate.waiting.pop_front() else {
+                break None;
+            };
+            match self.graphs.get(&next) {
+                Some(g) if g.state != TaskState::Queued => {}
+                Some(g) if g.start_deadline.is_some_and(|d| d <= now) => late.push(next),
+                Some(_) => break Some(next),
+                None => {}
             }
         };
         match next {
@@ -769,6 +771,22 @@ impl Scheduler {
             }
             None => {}
         }
+        for id in late {
+            self.expire_graph(id, now);
+        }
+    }
+
+    /// Ends a task whose start deadline passed while it waited for its key.
+    fn expire_graph(&mut self, id: TaskId, now: Instant) {
+        let Some(g) = self.graphs.get_mut(&id) else {
+            return;
+        };
+        if g.state != TaskState::Queued {
+            return;
+        }
+        g.graph.cancel(); // nothing started, so this only marks the blocks skipped
+        g.error = Some("start deadline passed".into());
+        self.close_graph(id, TaskState::Expired, now);
     }
 
     /// Re-evaluates a task's plan and carries out what it decides.
@@ -828,12 +846,12 @@ impl Scheduler {
         if g.state.is_terminal() {
             return;
         }
-        g.state = match status {
+        let state = match status {
             _ if g.cancel_requested => TaskState::Cancelled,
             NodeStatus::Succeeded => TaskState::Succeeded,
             NodeStatus::Failed | NodeStatus::Running => TaskState::Failed,
         };
-        if g.state == TaskState::Failed && g.error.is_none() {
+        if state == TaskState::Failed && g.error.is_none() {
             g.error = g
                 .graph
                 .blocks()
@@ -849,6 +867,15 @@ impl Scheduler {
                     )
                 });
         }
+        self.close_graph(id, state, now);
+    }
+
+    /// Moves a multi-block task to a terminal state and frees its key if it is idle.
+    fn close_graph(&mut self, id: TaskId, state: TaskState, now: Instant) {
+        let Some(g) = self.graphs.get_mut(&id) else {
+            return;
+        };
+        g.state = state;
         g.finished_at = Some(now);
         self.dirty_graphs.insert(id);
         self.finished_graphs.push_back((now, id));
@@ -1408,6 +1435,9 @@ impl Scheduler {
                     Some("start deadline passed".into()),
                     now,
                 );
+            } else {
+                // Only does something for a multi-block task still waiting for its key.
+                self.expire_graph(id, now);
             }
         }
 
@@ -1624,7 +1654,15 @@ impl Scheduler {
         }
         // Waiting multi-block tasks come last: starting one submits its first blocks.
         for id in queued_graphs {
-            s.admit_graph(id, now);
+            if s.graphs
+                .get(&id)
+                .and_then(|g| g.start_deadline)
+                .is_some_and(|d| d <= now)
+            {
+                s.expire_graph(id, now);
+            } else {
+                s.admit_graph(id, now);
+            }
         }
         Ok(s)
     }
