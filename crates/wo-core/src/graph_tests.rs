@@ -558,6 +558,8 @@ fn a_task_key_is_held_from_the_first_block_to_the_last() {
         TaskState::Running,
         "other keys run in parallel"
     );
+    let waiting = |s: &Scheduler| s.queue_stats().iter().map(|q| q.key_blocked).sum::<usize>();
+    assert_eq!(waiting(&s), 1, "t2 shows up as waiting");
 
     // a of t1 and a of `other` run; b of t1 runs before anything of t2.
     let order = run_all(&mut s, now);
@@ -568,6 +570,7 @@ fn a_task_key_is_held_from_the_first_block_to_the_last() {
             .unwrap()
     };
     assert!(pos(t1.id, "b") < pos(t2.id, "a"), "{order:?}");
+    assert_eq!(waiting(&s), 0);
     for id in [t1.id, t2.id, other.id] {
         assert_eq!(s.get(id).unwrap().state, TaskState::Succeeded);
     }
