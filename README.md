@@ -25,7 +25,9 @@ memory. Migrations run on start.
 - All writes go through one writer that merges whatever queued up during the previous commit into a single
   transaction (group commit), so throughput grows with load. Measured: about 12k durable submits/s with
   p99 under 10 ms on a 4-vCPU box ([benchmarks](docs/benchmarks.md)).
-- One orchestrator node owns the database in this slice. Sharding and failover come in Slice 4.
+- One orchestrator node owns the database in this slice. Starting one takes the database over, after any
+  write still in progress: an older one that still runs can no longer write, hands out no more work and
+  answers `/healthz` with 503. Sharding and failover come in Slice 4.
 
 | Env | Default | Meaning |
 | --- | --- | --- |

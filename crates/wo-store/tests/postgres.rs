@@ -10,7 +10,7 @@ use wo_core::{
     BlockSpec, BlockState, Outcome, ParallelSpec, QueueConfig, Scheduler, Step, SubmitRequest,
     TaskState,
 };
-use wo_store::{PgStore, Store, coalesce};
+use wo_store::{PgStore, Store, StoreError, coalesce};
 
 /// Creates a throwaway database and returns a store connected to it.
 async fn fresh_store() -> Option<PgStore> {
@@ -345,4 +345,64 @@ async fn a_decided_task_keeps_its_key_across_a_restart() {
     let next = r.poll("q", 10, now);
     assert_eq!(next.len(), 2);
     assert!(next.iter().all(|t| t.parent_id == Some(t2)));
+}
+
+async fn connect_again(store: &PgStore) -> PgStore {
+    let opts = store.pool().connect_options();
+    let base = std::env::var("DATABASE_URL").unwrap();
+    let base = base.rsplit_once('/').unwrap().0;
+    PgStore::connect(&format!("{base}/{}", opts.get_database().unwrap()), 4)
+        .await
+        .unwrap()
+}
+
+/// An orchestrator is killed while PostgreSQL commits its last batch. The next one must
+/// see that batch, or a resubmitted task would clash with the row forever.
+#[tokio::test]
+async fn a_new_owner_sees_the_batch_that_was_being_committed() {
+    let Some(old) = fresh_store().await else {
+        return;
+    };
+    // Makes the commit itself take a second.
+    for sql in [
+        "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS
+         $$ BEGIN PERFORM pg_sleep(1); RETURN NULL; END $$",
+        "CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON wo_tasks
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow()",
+    ] {
+        sqlx::query(sql).execute(old.pool()).await.unwrap();
+    }
+    let now = Instant::now();
+    let mut s = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
+    let id = s.submit(req(None), now).unwrap().0.id;
+    let changes = s.drain_changes();
+    let writer = old.clone();
+    let write = tokio::spawn(async move { writer.apply(&changes).await });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(!write.is_finished(), "still committing");
+    write.abort();
+
+    let snap = connect_again(&old).await.load().await.unwrap();
+    let ids: Vec<_> = snap.tasks.iter().map(|t| t.id).collect();
+    assert_eq!(ids, [id]);
+}
+
+#[tokio::test]
+async fn a_replaced_owner_cannot_write() {
+    let Some(old) = fresh_store().await else {
+        return;
+    };
+    let now = Instant::now();
+    let mut s = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
+    s.submit(req(None), now).unwrap();
+    old.apply(&s.drain_changes()).await.unwrap();
+
+    let new = connect_again(&old).await;
+    s.submit(req(None), now).unwrap();
+    let changes = s.drain_changes();
+    let refused = old.apply(&changes).await;
+    assert!(matches!(refused, Err(StoreError::NotOwner)), "{refused:?}");
+    assert_eq!(new.load().await.unwrap().tasks.len(), 1);
+    new.apply(&changes).await.unwrap();
+    assert_eq!(new.load().await.unwrap().tasks.len(), 2);
 }

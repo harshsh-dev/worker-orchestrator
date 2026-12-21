@@ -9,17 +9,29 @@ use crate::{Snapshot, Store, StoreError};
 #[derive(Clone, Debug)]
 pub struct PgStore {
     pool: PgPool,
+    /// Epoch at which this store took over the database.
+    epoch: i64,
 }
 
 impl PgStore {
-    /// Connects and runs migrations.
+    /// Connects, runs migrations and takes over the database: stores connected earlier can
+    /// no longer write.
+    ///
+    /// Taking over waits for a write in progress. When an orchestrator is killed, PostgreSQL
+    /// may still be committing its last batch; loading before that lands would miss tasks
+    /// that then exist in the database but not in memory.
     pub async fn connect(url: &str, max_connections: u32) -> Result<Self, StoreError> {
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)
             .connect(url)
             .await?;
         sqlx::migrate!("./migrations").run(&pool).await?;
-        Ok(Self { pool })
+        let epoch = sqlx::query_scalar(
+            "UPDATE wo_owner SET epoch = epoch + 1, since = now() RETURNING epoch",
+        )
+        .fetch_one(&pool)
+        .await?;
+        Ok(Self { pool, epoch })
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -269,6 +281,17 @@ impl Store for PgStore {
         let mut cols = Columns::default();
         let mut graphs = GraphColumns::default();
         let mut tx = self.pool.begin().await?;
+        // The row lock is held until the transaction ends, so a takeover waits for it. If
+        // this host vanishes mid-way, the timeout ends the transaction and frees the lock.
+        let (epoch, _): (i64, String) = sqlx::query_as(
+            "SELECT epoch, set_config('idle_in_transaction_session_timeout', '10s', true)
+             FROM wo_owner FOR SHARE",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if epoch != self.epoch {
+            return Err(StoreError::NotOwner);
+        }
         for c in changes {
             match c {
                 Change::UpsertQueue { name, config } => {
