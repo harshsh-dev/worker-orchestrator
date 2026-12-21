@@ -15,16 +15,19 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::error::Error;
 use crate::model::{
-    Change, LeasedTask, Outcome, QueueConfig, QueueStats, SubmitRequest, TaskId, TaskRecord,
-    TaskState, TaskView,
+    BlockView, Change, Checkpoint, GraphRecord, LeasedTask, Outcome, QueueConfig, QueueStats,
+    SubmitRequest, TaskId, TaskRecord, TaskState, TaskView,
 };
+use crate::plan::{Actions, BlockState, Graph, NodeStatus, Step};
 
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// Most sub-block checkpoints one block execution may record.
+pub const MAX_CHECKPOINTS: usize = 1_000;
 
 /// Something that happened, for metrics and for waking waiters. Drained by the caller.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,6 +56,16 @@ pub enum Event {
         run_time: Option<Duration>,
         total_time: Duration,
     },
+    /// A multi-block task reached a terminal state.
+    TaskFinished {
+        id: TaskId,
+        state: TaskState,
+        total_time: Duration,
+    },
+    /// A block execution recorded a sub-block checkpoint.
+    Checkpointed {
+        queue: String,
+    },
 }
 
 #[derive(Debug)]
@@ -67,6 +80,8 @@ struct Task {
     attempt: u32,
     max_attempts: u32,
     seq: u64,
+    /// Creation order in this process; breaks ties between blocks sharing a `seq`.
+    ord: u64,
     created_at: Instant,
     created_at_ms: u64,
     /// When the task last entered the ready set (for queue-wait measurement).
@@ -83,6 +98,10 @@ struct Task {
     error: Option<String>,
     trace_context: Option<String>,
     finished_at: Option<Instant>,
+    /// For a block execution: owning multi-block task and block index.
+    parent: Option<(TaskId, usize)>,
+    block: Option<String>,
+    checkpoints: Vec<Checkpoint>,
 }
 
 impl Task {
@@ -98,6 +117,10 @@ impl Task {
             result: self.result.clone(),
             error: self.error.clone(),
             created_at_ms: self.created_at_ms,
+            parent_id: self.parent.map(|(p, _)| p),
+            block: self.block.clone(),
+            checkpoints: self.checkpoints.clone(),
+            blocks: None,
         }
     }
 
@@ -123,6 +146,9 @@ impl Task {
             error: self.error.clone(),
             trace_context: self.trace_context.clone(),
             finished_at_ms: self.finished_at.map(|t| clock.ms_of(t)),
+            parent_id: self.parent.map(|(p, _)| p),
+            block: self.block.clone(),
+            checkpoints: self.checkpoints.clone(),
         }
     }
 
@@ -138,6 +164,7 @@ impl Task {
             attempt: r.attempt,
             max_attempts: r.max_attempts,
             seq: r.seq,
+            ord: 0, // assigned by `restore`
             created_at: clock.instant_of(r.created_at_ms),
             created_at_ms: r.created_at_ms,
             ready_since: now,
@@ -152,16 +179,21 @@ impl Task {
             error: r.error,
             trace_context: r.trace_context,
             finished_at: r.finished_at_ms.map(|ms| clock.instant_of(ms)),
+            // Linked to its graph by `restore`, which knows the block indexes.
+            parent: None,
+            block: r.block,
+            checkpoints: r.checkpoints,
         }
     }
 
     fn ready_key(&self) -> ReadyKey {
-        (Reverse(self.priority), self.seq, self.id)
+        (Reverse(self.priority), self.seq, self.ord, self.id)
     }
 }
 
 /// Ordering of the ready set: highest priority first, then arrival order.
-type ReadyKey = (Reverse<u8>, u64, TaskId);
+/// `seq` is shared by the blocks of one multi-block task; `ord` (creation order) breaks the tie.
+type ReadyKey = (Reverse<u8>, u64, u64, TaskId);
 
 #[derive(Debug)]
 struct QueueState {
@@ -209,6 +241,7 @@ pub struct Scheduler {
     default_config: QueueConfig,
     retention: Duration,
     next_seq: u64,
+    next_ord: u64,
     next_token: u64,
     events: Vec<Event>,
     /// Maps `Instant` to wall-clock time for persistence.
@@ -217,6 +250,169 @@ pub struct Scheduler {
     dirty: HashSet<TaskId>,
     deleted: Vec<TaskId>,
     dirty_queues: HashSet<String>,
+    /// Multi-block tasks, by task id.
+    graphs: HashMap<TaskId, GraphTask>,
+    graph_idempotency: HashMap<(String, String), TaskId>,
+    finished_graphs: VecDeque<(Instant, TaskId)>,
+    /// Block executions that finished and whose task has not been advanced yet.
+    graph_inbox: Vec<TaskId>,
+    dirty_graphs: HashSet<TaskId>,
+    deleted_graphs: Vec<TaskId>,
+    /// Task-level concurrency keys of multi-block tasks, by (queue, key).
+    graph_keys: HashMap<(String, String), KeyGate>,
+}
+
+/// Admission of multi-block tasks that share a concurrency key.
+#[derive(Debug, Default)]
+struct KeyGate {
+    active: u32,
+    waiting: VecDeque<TaskId>,
+}
+
+/// A multi-block task: the plan's state machine plus per-block bookkeeping.
+#[derive(Debug)]
+struct GraphTask {
+    id: TaskId,
+    queue: String,
+    payload: Value,
+    plan: Step,
+    graph: Graph,
+    idempotency_key: Option<String>,
+    /// Tasks sharing a key run one at a time per the queue's `max_per_key`: the key is
+    /// held from the first block to the end of the last, not per block.
+    concurrency_key: Option<String>,
+    /// True while the task counts against its key's limit.
+    holds_key: bool,
+    seq: u64,
+    priority: u8,
+    max_attempts: Option<u32>,
+    trace_context: Option<String>,
+    start_deadline: Option<Instant>,
+    state: TaskState,
+    created_at: Instant,
+    created_at_ms: u64,
+    finished_at: Option<Instant>,
+    cancel_requested: bool,
+    error: Option<String>,
+    runs: Vec<Option<TaskId>>,
+    results: Vec<Option<Value>>,
+    errors: Vec<Option<String>>,
+}
+
+impl GraphTask {
+    fn view(&self) -> TaskView {
+        let blocks = self
+            .graph
+            .blocks()
+            .iter()
+            .enumerate()
+            .map(|(i, spec)| BlockView {
+                name: spec.name.clone(),
+                state: self.graph.states()[i],
+                run_id: self.runs[i],
+                result: self.results[i].clone(),
+                error: self.errors[i].clone(),
+            })
+            .collect();
+        TaskView {
+            id: self.id,
+            queue: self.queue.clone(),
+            state: self.state,
+            attempt: 0,
+            max_attempts: self.max_attempts.unwrap_or(0),
+            priority: self.priority,
+            concurrency_key: self.concurrency_key.clone(),
+            result: self
+                .state
+                .is_terminal()
+                .then(|| Value::Object(self.result_map())),
+            error: self.error.clone(),
+            created_at_ms: self.created_at_ms,
+            parent_id: None,
+            block: None,
+            checkpoints: Vec::new(),
+            blocks: Some(blocks),
+        }
+    }
+
+    /// Results of the blocks that succeeded, by name.
+    fn result_map(&self) -> Map<String, Value> {
+        self.graph
+            .blocks()
+            .iter()
+            .zip(&self.results)
+            .filter_map(|(spec, r)| r.as_ref().map(|r| (spec.name.clone(), r.clone())))
+            .collect()
+    }
+
+    fn record(&self, clock: Clock) -> GraphRecord {
+        GraphRecord {
+            id: self.id,
+            queue: self.queue.clone(),
+            state: self.state,
+            payload: self.payload.clone(),
+            plan: self.plan.clone(),
+            idempotency_key: self.idempotency_key.clone(),
+            concurrency_key: self.concurrency_key.clone(),
+            seq: self.seq,
+            start_deadline_ms: self.start_deadline.map(|t| clock.ms_of(t)),
+            priority: self.priority,
+            max_attempts: self.max_attempts,
+            trace_context: self.trace_context.clone(),
+            created_at_ms: self.created_at_ms,
+            finished_at_ms: self.finished_at.map(|t| clock.ms_of(t)),
+            cancel_requested: self.cancel_requested,
+            error: self.error.clone(),
+            block_states: self.graph.states().to_vec(),
+            block_runs: self.runs.clone(),
+            block_results: self.results.clone(),
+            block_errors: self.errors.clone(),
+            decided: self.graph.decided().to_vec(),
+        }
+    }
+
+    fn from_record(r: GraphRecord, clock: Clock) -> Result<Self, Error> {
+        let graph = Graph::restore(&r.plan, r.block_states, r.decided)?;
+        let n = graph.blocks().len();
+        if r.block_runs.len() != n || r.block_results.len() != n || r.block_errors.len() != n {
+            return Err(Error::Invalid(format!(
+                "task {} has corrupt block progress",
+                r.id
+            )));
+        }
+        Ok(Self {
+            id: r.id,
+            queue: r.queue,
+            payload: r.payload,
+            plan: r.plan,
+            graph,
+            idempotency_key: r.idempotency_key,
+            concurrency_key: r.concurrency_key,
+            holds_key: false,
+            seq: r.seq,
+            priority: r.priority,
+            max_attempts: r.max_attempts,
+            trace_context: r.trace_context,
+            start_deadline: r.start_deadline_ms.map(|ms| clock.instant_of(ms)),
+            state: r.state,
+            created_at: clock.instant_of(r.created_at_ms),
+            created_at_ms: r.created_at_ms,
+            finished_at: r.finished_at_ms.map(|ms| clock.instant_of(ms)),
+            cancel_requested: r.cancel_requested,
+            error: r.error,
+            runs: r.block_runs,
+            results: r.block_results,
+            errors: r.block_errors,
+        })
+    }
+}
+
+/// Response to a checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointAck {
+    /// False when a checkpoint of that name already existed; the stored one is kept.
+    pub recorded: bool,
+    pub cancel_requested: bool,
 }
 
 /// Converts between monotonic `Instant`s and Unix milliseconds.
@@ -277,12 +473,20 @@ impl Scheduler {
             default_config,
             retention,
             next_seq: 0,
+            next_ord: 0,
             next_token: initial_token(),
             events: Vec::new(),
             clock: Clock::new(Instant::now()),
             dirty: HashSet::new(),
             deleted: Vec::new(),
             dirty_queues: HashSet::new(),
+            graphs: HashMap::new(),
+            graph_idempotency: HashMap::new(),
+            finished_graphs: VecDeque::new(),
+            graph_inbox: Vec::new(),
+            dirty_graphs: HashSet::new(),
+            deleted_graphs: Vec::new(),
+            graph_keys: HashMap::new(),
         }
     }
 
@@ -307,42 +511,85 @@ impl Scheduler {
     /// (false when an idempotency key matched an existing task).
     pub fn submit(&mut self, req: SubmitRequest, now: Instant) -> Result<(TaskView, bool), Error> {
         validate_name(&req.queue)?;
+        if req.plan.is_some() {
+            return self.submit_graph(req, now);
+        }
         if let Some(key) = &req.idempotency_key
             && let Some(existing) = self.idempotency.get(&(req.queue.clone(), key.clone()))
             && let Some(task) = self.tasks.get(existing)
         {
             return Ok((task.view(), false));
         }
-        if !self.queues.contains_key(&req.queue) {
-            self.dirty_queues.insert(req.queue.clone());
+        let id = self.create_task(
+            NewTask {
+                queue: req.queue,
+                payload: req.payload,
+                concurrency_key: req.concurrency_key,
+                idempotency_key: req.idempotency_key,
+                priority: req.priority,
+                max_attempts: req.max_attempts,
+                start_deadline: req
+                    .start_deadline_ms
+                    .map(|ms| now + Duration::from_millis(ms)),
+                trace_context: req.trace_context,
+                parent: None,
+                block: None,
+                seq: None,
+            },
+            now,
+        );
+        self.pump(now);
+        let view = self
+            .tasks
+            .get(&id)
+            .map(Task::view)
+            .ok_or(Error::NotFound(id))?;
+        Ok((view, true))
+    }
+
+    /// Creates a task (or a block execution) and queues it.
+    fn create_task(&mut self, new: NewTask, now: Instant) -> TaskId {
+        if !self.queues.contains_key(&new.queue) {
+            self.dirty_queues.insert(new.queue.clone());
         }
         let default_config = self.default_config.clone();
         let queue = self
             .queues
-            .entry(req.queue.clone())
+            .entry(new.queue.clone())
             .or_insert_with(|| QueueState::new(default_config));
-        let max_attempts = req.max_attempts.unwrap_or(queue.config.max_attempts).max(1);
+        let max_attempts = new.max_attempts.unwrap_or(queue.config.max_attempts).max(1);
 
         let id = Uuid::new_v4();
-        self.next_seq += 1;
+        // Blocks of a multi-block task take the task's place in line, so work already
+        // started finishes ahead of tasks submitted after it.
+        let seq = match new.seq {
+            Some(seq) => seq,
+            None => {
+                self.next_seq += 1;
+                self.next_seq
+            }
+        };
+        let queue_name = new.queue.clone();
         let task = Task {
             id,
-            queue: req.queue.clone(),
-            payload: req.payload,
-            concurrency_key: req.concurrency_key,
-            idempotency_key: req.idempotency_key,
-            priority: req.priority,
+            queue: new.queue,
+            payload: new.payload,
+            concurrency_key: new.concurrency_key,
+            idempotency_key: new.idempotency_key,
+            priority: new.priority,
             state: TaskState::Queued,
             attempt: 0,
             max_attempts,
-            seq: self.next_seq,
+            seq,
+            ord: {
+                self.next_ord += 1;
+                self.next_ord
+            },
             created_at: now,
             created_at_ms: unix_ms(),
             ready_since: now,
             started_at: None,
-            start_deadline: req
-                .start_deadline_ms
-                .map(|ms| now + Duration::from_millis(ms)),
+            start_deadline: new.start_deadline,
             retry_at: None,
             lease_token: None,
             lease_expires: None,
@@ -350,8 +597,11 @@ impl Scheduler {
             holds_key_slot: false,
             result: None,
             error: None,
-            trace_context: req.trace_context,
+            trace_context: new.trace_context,
             finished_at: None,
+            parent: new.parent,
+            block: new.block,
+            checkpoints: Vec::new(),
         };
         if let Some(deadline) = task.start_deadline {
             self.deadlines.insert((deadline, id));
@@ -363,13 +613,301 @@ impl Scheduler {
         self.tasks.insert(id, task);
         self.dirty.insert(id);
         self.admit(id, now);
-        self.events.push(Event::Submitted { queue: req.queue });
+        self.events.push(Event::Submitted { queue: queue_name });
+        id
+    }
+
+    /// Submits a multi-block task: compiles its plan and starts the first blocks.
+    fn submit_graph(
+        &mut self,
+        mut req: SubmitRequest,
+        now: Instant,
+    ) -> Result<(TaskView, bool), Error> {
+        if let Some(key) = &req.idempotency_key
+            && let Some(existing) = self
+                .graph_idempotency
+                .get(&(req.queue.clone(), key.clone()))
+            && let Some(g) = self.graphs.get(existing)
+        {
+            return Ok((g.view(), false));
+        }
+
+        let plan = req
+            .plan
+            .take()
+            .ok_or_else(|| Error::Invalid("missing plan".into()))?;
+        let graph = Graph::compile(&plan)?;
+        for spec in graph.blocks() {
+            if let Some(q) = &spec.queue {
+                validate_name(q)?;
+            }
+        }
+        let n = graph.blocks().len();
+        let id = Uuid::new_v4();
+        if !self.queues.contains_key(&req.queue) {
+            self.dirty_queues.insert(req.queue.clone());
+            self.queues.insert(
+                req.queue.clone(),
+                QueueState::new(self.default_config.clone()),
+            );
+        }
+        self.next_seq += 1;
+        let g = GraphTask {
+            id,
+            queue: req.queue,
+            payload: req.payload,
+            plan,
+            graph,
+            idempotency_key: req.idempotency_key,
+            concurrency_key: req.concurrency_key,
+            holds_key: false,
+            seq: self.next_seq,
+            priority: req.priority,
+            max_attempts: req.max_attempts,
+            trace_context: req.trace_context,
+            start_deadline: req
+                .start_deadline_ms
+                .map(|ms| now + Duration::from_millis(ms)),
+            state: TaskState::Queued,
+            created_at: now,
+            created_at_ms: unix_ms(),
+            finished_at: None,
+            cancel_requested: false,
+            error: None,
+            runs: vec![None; n],
+            results: vec![None; n],
+            errors: vec![None; n],
+        };
+        if let Some(key) = &g.idempotency_key {
+            self.graph_idempotency
+                .insert((g.queue.clone(), key.clone()), id);
+        }
+        self.graphs.insert(id, g);
+        self.dirty_graphs.insert(id);
+        self.admit_graph(id, now);
+        self.pump(now);
         let view = self
-            .tasks
+            .graphs
             .get(&id)
-            .map(Task::view)
+            .map(GraphTask::view)
             .ok_or(Error::NotFound(id))?;
         Ok((view, true))
+    }
+
+    /// Starts a multi-block task, or queues it behind its concurrency key.
+    fn admit_graph(&mut self, id: TaskId, now: Instant) {
+        let Some(g) = self.graphs.get_mut(&id) else {
+            return;
+        };
+        if let Some(key) = &g.concurrency_key {
+            let limit = self
+                .queues
+                .get(&g.queue)
+                .map_or(self.default_config.max_per_key, |q| q.config.max_per_key);
+            let gate = self
+                .graph_keys
+                .entry((g.queue.clone(), key.clone()))
+                .or_default();
+            if gate.active >= limit {
+                gate.waiting.push_back(id);
+                return;
+            }
+            gate.active += 1;
+            g.holds_key = true;
+        }
+        self.start_graph(id, now);
+    }
+
+    fn start_graph(&mut self, id: TaskId, now: Instant) {
+        let Some(g) = self.graphs.get_mut(&id) else {
+            return;
+        };
+        g.state = TaskState::Running;
+        self.dirty_graphs.insert(id);
+        self.advance_graph(id, now);
+        // The task's start deadline applies only to the blocks it starts with.
+        if let Some(g) = self.graphs.get_mut(&id) {
+            g.start_deadline = None;
+        }
+    }
+
+    /// Frees a task-level key slot and starts the next waiting task of that key.
+    fn release_graph_key(&mut self, queue: &str, key: &str, now: Instant) {
+        let gate_key = (queue.to_owned(), key.to_owned());
+        let Some(gate) = self.graph_keys.get_mut(&gate_key) else {
+            return;
+        };
+        gate.active = gate.active.saturating_sub(1);
+        // Skip tasks cancelled while they waited.
+        let next = loop {
+            match gate.waiting.pop_front() {
+                Some(next)
+                    if self
+                        .graphs
+                        .get(&next)
+                        .is_some_and(|g| g.state == TaskState::Queued) =>
+                {
+                    break Some(next);
+                }
+                Some(_) => {}
+                None => break None,
+            }
+        };
+        match next {
+            Some(next) => {
+                gate.active += 1;
+                if let Some(g) = self.graphs.get_mut(&next) {
+                    g.holds_key = true;
+                }
+                self.start_graph(next, now);
+            }
+            None if gate.active == 0 => {
+                self.graph_keys.remove(&gate_key);
+            }
+            None => {}
+        }
+    }
+
+    /// Re-evaluates a task's plan and carries out what it decides.
+    fn advance_graph(&mut self, id: TaskId, now: Instant) {
+        let Some(g) = self.graphs.get_mut(&id) else {
+            return;
+        };
+        if g.state != TaskState::Running {
+            return;
+        }
+        let actions = g.graph.advance();
+        self.apply_actions(id, actions, now);
+    }
+
+    fn apply_actions(&mut self, id: TaskId, actions: Actions, now: Instant) {
+        self.dirty_graphs.insert(id);
+        for b in actions.start {
+            let Some(g) = self.graphs.get(&id) else {
+                return;
+            };
+            let spec = &g.graph.blocks()[b];
+            let new = NewTask {
+                queue: spec.queue.clone().unwrap_or_else(|| g.queue.clone()),
+                payload: spec.payload.clone(),
+                concurrency_key: spec.concurrency_key.clone(),
+                idempotency_key: None,
+                priority: spec.priority.unwrap_or(g.priority),
+                max_attempts: spec.max_attempts.or(g.max_attempts),
+                // The task's start deadline applies to the blocks it starts with.
+                start_deadline: g.start_deadline,
+                trace_context: g.trace_context.clone(),
+                parent: Some((id, b)),
+                block: Some(spec.name.clone()),
+                seq: Some(g.seq),
+            };
+            let run = self.create_task(new, now);
+            if let Some(g) = self.graphs.get_mut(&id) {
+                g.runs[b] = Some(run);
+            }
+        }
+        for b in actions.cancel {
+            let run = self.graphs.get(&id).and_then(|g| g.runs[b]);
+            if let Some(run) = run {
+                // Finishing a queued run reports back through the inbox.
+                let _ = self.cancel_run(run, now);
+            }
+        }
+        if let Some(status) = actions.finished {
+            self.finish_graph(id, status, now);
+        }
+    }
+
+    fn finish_graph(&mut self, id: TaskId, status: NodeStatus, now: Instant) {
+        let Some(g) = self.graphs.get_mut(&id) else {
+            return;
+        };
+        if g.state.is_terminal() {
+            return;
+        }
+        g.state = match status {
+            _ if g.cancel_requested => TaskState::Cancelled,
+            NodeStatus::Succeeded => TaskState::Succeeded,
+            NodeStatus::Failed | NodeStatus::Running => TaskState::Failed,
+        };
+        if g.state == TaskState::Failed && g.error.is_none() {
+            g.error = g
+                .graph
+                .blocks()
+                .iter()
+                .zip(g.graph.states())
+                .zip(&g.errors)
+                .find(|((_, s), _)| **s == BlockState::Failed)
+                .map(|((spec, _), e)| {
+                    format!(
+                        "block {} failed: {}",
+                        spec.name,
+                        e.as_deref().unwrap_or("unknown error")
+                    )
+                });
+        }
+        g.finished_at = Some(now);
+        self.dirty_graphs.insert(id);
+        self.finished_graphs.push_back((now, id));
+        self.events.push(Event::TaskFinished {
+            id,
+            state: g.state,
+            total_time: now.saturating_duration_since(g.created_at),
+        });
+        self.release_key_if_idle(id, now);
+    }
+
+    /// Releases a finished task's key once none of its blocks is active. A task can be
+    /// decided while cancelled blocks still run on their workers; until those stop, the
+    /// next task of the key must wait.
+    fn release_key_if_idle(&mut self, id: TaskId, now: Instant) {
+        let Some(g) = self.graphs.get_mut(&id) else {
+            return;
+        };
+        if !g.state.is_terminal() || g.graph.has_active_blocks() {
+            return;
+        }
+        if std::mem::replace(&mut g.holds_key, false)
+            && let Some(key) = g.concurrency_key.clone()
+        {
+            let queue = g.queue.clone();
+            self.release_graph_key(&queue, &key, now);
+        }
+    }
+
+    /// Advances the tasks whose block executions finished, until nothing changes.
+    /// Cancelling a block can finish it at once, so this loops.
+    fn pump(&mut self, now: Instant) {
+        while let Some(run) = self.graph_inbox.pop() {
+            let Some(task) = self.tasks.get(&run) else {
+                continue;
+            };
+            let Some((gid, b)) = task.parent else {
+                continue;
+            };
+            let outcome = match task.state {
+                TaskState::Succeeded => BlockState::Succeeded,
+                TaskState::Cancelled => BlockState::Cancelled,
+                _ => BlockState::Failed,
+            };
+            let (result, error) = (task.result.clone(), task.error.clone());
+            let Some(g) = self.graphs.get_mut(&gid) else {
+                continue;
+            };
+            if g.runs.get(b) != Some(&Some(run)) {
+                continue;
+            }
+            g.graph.block_finished(b, outcome);
+            if outcome == BlockState::Succeeded {
+                g.results[b] = Some(result.unwrap_or(Value::Null));
+            } else {
+                g.errors[b] = error;
+            }
+            self.dirty_graphs.insert(gid);
+            self.advance_graph(gid, now);
+            // The last block of an already decided task may have just stopped.
+            self.release_key_if_idle(gid, now);
+        }
     }
 
     /// Puts a queued task into the ready set, or behind its concurrency key.
@@ -422,7 +960,7 @@ impl Scheduler {
                 break;
             };
             let lease_ms = queue.config.lease_ms;
-            let id = ready_key.2;
+            let id = ready_key.3;
             let Some(task) = self.tasks.get_mut(&id) else {
                 continue;
             };
@@ -444,6 +982,10 @@ impl Scheduler {
             task.lease_token = Some(token);
             task.lease_expires = Some(expires);
             let queue_wait = now.saturating_duration_since(task.ready_since);
+            let (task_payload, results) = match task.parent.and_then(|(g, _)| self.graphs.get(&g)) {
+                Some(g) => (g.payload.clone(), g.result_map()),
+                None => (Value::Null, Map::new()),
+            };
             out.push(LeasedTask {
                 id,
                 queue: task.queue.clone(),
@@ -452,6 +994,11 @@ impl Scheduler {
                 lease_token: token,
                 lease_ms,
                 trace_context: task.trace_context.clone(),
+                parent_id: task.parent.map(|(g, _)| g),
+                block: task.block.clone(),
+                task_payload,
+                results,
+                checkpoints: task.checkpoints.clone(),
             });
             queue.running += 1;
             self.leases.insert((expires, token, id));
@@ -461,6 +1008,7 @@ impl Scheduler {
                 queue_wait,
             });
         }
+        self.pump(now);
         out
     }
 
@@ -534,10 +1082,65 @@ impl Scheduler {
                 }
             }
         }
+        self.pump(now);
         self.tasks
             .get(&id)
             .map(Task::view)
             .ok_or(Error::NotFound(id))
+    }
+
+    /// Records a completed sub-block of a running execution and extends its lease.
+    ///
+    /// Fenced by the lease token: a worker whose lease was lost (and whose task may be
+    /// running elsewhere) gets `LeaseLost` and must stop. Recording the same name twice
+    /// keeps the first output, so a retried request is harmless.
+    pub fn checkpoint(
+        &mut self,
+        id: TaskId,
+        token: u64,
+        name: &str,
+        output: Value,
+        now: Instant,
+    ) -> Result<CheckpointAck, Error> {
+        if name.is_empty() || name.len() > 128 {
+            return Err(Error::Invalid(
+                "sub-block name must be 1-128 characters".into(),
+            ));
+        }
+        let lease_ms = {
+            let task = self.tasks.get(&id).ok_or(Error::NotFound(id))?;
+            self.queues
+                .get(&task.queue)
+                .map_or(self.default_config.lease_ms, |q| q.config.lease_ms)
+        };
+        let task = self.running_task_mut(id, token)?;
+        let recorded = !task.checkpoints.iter().any(|c| c.name == name);
+        if recorded {
+            if task.checkpoints.len() >= MAX_CHECKPOINTS {
+                return Err(Error::Invalid(format!(
+                    "an execution records at most {MAX_CHECKPOINTS} sub-blocks"
+                )));
+            }
+            task.checkpoints.push(Checkpoint {
+                name: name.to_owned(),
+                output,
+                attempt: task.attempt,
+                at_ms: unix_ms(),
+            });
+        }
+        let expires = now + Duration::from_millis(lease_ms);
+        task.lease_expires = Some(expires);
+        let ack = CheckpointAck {
+            recorded,
+            cancel_requested: task.cancel_requested,
+        };
+        let queue = task.queue.clone();
+        self.leases.insert((expires, token, id));
+        self.dirty.insert(id);
+        if recorded {
+            self.events.push(Event::Checkpointed { queue });
+        }
+        Ok(ack)
     }
 
     fn schedule_retry(&mut self, id: TaskId, error: String, now: Instant) {
@@ -566,9 +1169,32 @@ impl Scheduler {
         });
     }
 
-    /// Cancels a task. A queued or retry-waiting task is cancelled at once; a running
-    /// task is flagged and its worker learns about it on its next heartbeat.
+    /// Cancels a task. A queued or retry-waiting execution is cancelled at once; a running
+    /// one is flagged and its worker learns about it on its next heartbeat. Cancelling a
+    /// multi-block task skips its pending blocks and cancels its active ones.
     pub fn cancel(&mut self, id: TaskId, now: Instant) -> Result<TaskView, Error> {
+        if let Some(g) = self.graphs.get_mut(&id) {
+            if !g.state.is_terminal() {
+                g.cancel_requested = true;
+                let actions = g.graph.cancel();
+                self.apply_actions(id, actions, now);
+            }
+            self.pump(now);
+            return self
+                .graphs
+                .get(&id)
+                .map(GraphTask::view)
+                .ok_or(Error::NotFound(id));
+        }
+        self.cancel_run(id, now)?;
+        self.pump(now);
+        self.tasks
+            .get(&id)
+            .map(Task::view)
+            .ok_or(Error::NotFound(id))
+    }
+
+    fn cancel_run(&mut self, id: TaskId, now: Instant) -> Result<(), Error> {
         let task = self.tasks.get_mut(&id).ok_or(Error::NotFound(id))?;
         match task.state {
             TaskState::Queued => {
@@ -588,10 +1214,7 @@ impl Scheduler {
             }
             _ => {}
         }
-        self.tasks
-            .get(&id)
-            .map(Task::view)
-            .ok_or(Error::NotFound(id))
+        Ok(())
     }
 
     /// Removes a queued task from the ready set or its key's blocked list.
@@ -631,6 +1254,9 @@ impl Scheduler {
         let queue_name = task.queue.clone();
         let key = task.concurrency_key.clone();
         let held = std::mem::replace(&mut task.holds_key_slot, false);
+        if task.parent.is_some() {
+            self.graph_inbox.push(id);
+        }
         self.finished.push_back((now, id));
         self.events.push(Event::Finished {
             id,
@@ -779,6 +1405,30 @@ impl Scheduler {
             }
         }
 
+        self.pump(now);
+
+        // Retention of finished multi-block tasks.
+        let mut still_held = Vec::new();
+        while let Some(&(at, id)) = self.finished_graphs.front() {
+            if now.saturating_duration_since(at) < self.retention {
+                break;
+            }
+            self.finished_graphs.pop_front();
+            if self.graphs.get(&id).is_some_and(|g| g.holds_key) {
+                // A cancelled block still runs; forgetting the task would leak its key.
+                still_held.push((now, id));
+                continue;
+            }
+            if let Some(g) = self.graphs.remove(&id) {
+                self.dirty_graphs.remove(&id);
+                self.deleted_graphs.push(id);
+                if let Some(key) = g.idempotency_key {
+                    self.graph_idempotency.remove(&(g.queue, key));
+                }
+            }
+        }
+        self.finished_graphs.extend(still_held);
+
         // Retention of finished tasks.
         while let Some(&(at, id)) = self.finished.front() {
             if now.saturating_duration_since(at) < self.retention {
@@ -796,10 +1446,15 @@ impl Scheduler {
     }
 
     /// Takes the durable changes made since the last call, in apply order:
-    /// queue configs, then deletions, then task snapshots.
+    /// queue configs, then deletions, then snapshots.
     pub fn drain_changes(&mut self) -> Vec<Change> {
-        let mut out =
-            Vec::with_capacity(self.dirty_queues.len() + self.deleted.len() + self.dirty.len());
+        let mut out = Vec::with_capacity(
+            self.dirty_queues.len()
+                + self.deleted.len()
+                + self.dirty.len()
+                + self.dirty_graphs.len()
+                + self.deleted_graphs.len(),
+        );
         for name in std::mem::take(&mut self.dirty_queues) {
             if let Some(q) = self.queues.get(&name) {
                 out.push(Change::UpsertQueue {
@@ -813,7 +1468,17 @@ impl Scheduler {
                 .into_iter()
                 .map(Change::DeleteTask),
         );
+        out.extend(
+            std::mem::take(&mut self.deleted_graphs)
+                .into_iter()
+                .map(Change::DeleteGraph),
+        );
         let clock = self.clock;
+        for id in std::mem::take(&mut self.dirty_graphs) {
+            if let Some(g) = self.graphs.get(&id) {
+                out.push(Change::UpsertGraph(Box::new(g.record(clock))));
+            }
+        }
         for id in std::mem::take(&mut self.dirty) {
             if let Some(task) = self.tasks.get(&id) {
                 out.push(Change::UpsertTask(Box::new(task.record(clock))));
@@ -827,21 +1492,64 @@ impl Scheduler {
     /// Running tasks keep their leases (with their persisted expiry), so workers that
     /// survived the restart can still complete them; leases of dead workers expire
     /// and the tasks are retried. Tasks keep their per-key order.
+    ///
+    /// Multi-block tasks come back with their plan progress; their active blocks are
+    /// ordinary executions above, so a block interrupted mid-way resumes from its
+    /// last checkpoint. A graph record that cannot be rebuilt is returned as an error.
     pub fn restore(
         default_config: QueueConfig,
         retention: Duration,
         queues: Vec<(String, QueueConfig)>,
         mut records: Vec<TaskRecord>,
+        graphs: Vec<GraphRecord>,
         now: Instant,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         let mut s = Self::new(default_config, retention);
         s.clock = Clock::new(now);
         let clock = s.clock;
         for (name, config) in queues {
             s.queues.insert(name, QueueState::new(config));
         }
+        let mut graphs = graphs;
+        graphs.sort_by_key(|g| g.seq);
+        let mut queued_graphs = Vec::new();
+        // Tasks with an unfinished block: they keep their key even if already decided.
+        let with_live_blocks: HashSet<TaskId> = records
+            .iter()
+            .filter(|r| !r.state.is_terminal())
+            .filter_map(|r| r.parent_id)
+            .collect();
+        for r in graphs {
+            let mut g = GraphTask::from_record(r, clock)?;
+            if let Some(key) = &g.idempotency_key {
+                s.graph_idempotency
+                    .insert((g.queue.clone(), key.clone()), g.id);
+            }
+            match g.state {
+                TaskState::Queued => queued_graphs.push(g.id),
+                TaskState::Running => {}
+                _ => s
+                    .finished_graphs
+                    .push_back((g.finished_at.unwrap_or(now), g.id)),
+            }
+            if (g.state == TaskState::Running
+                || (g.state.is_terminal() && with_live_blocks.contains(&g.id)))
+                && let Some(key) = &g.concurrency_key
+            {
+                s.graph_keys
+                    .entry((g.queue.clone(), key.clone()))
+                    .or_default()
+                    .active += 1;
+                g.holds_key = true;
+            }
+            s.next_seq = s.next_seq.max(g.seq);
+            s.graphs.insert(g.id, g);
+        }
+        s.finished_graphs
+            .make_contiguous()
+            .sort_by_key(|(at, _)| *at);
         records.sort_by_key(|r| r.seq);
-        s.next_seq = records.last().map_or(0, |r| r.seq);
+        s.next_seq = s.next_seq.max(records.last().map_or(0, |r| r.seq));
         let max_token = records
             .iter()
             .filter_map(|r| r.lease_token)
@@ -856,7 +1564,15 @@ impl Scheduler {
                 s.queues
                     .insert(r.queue.clone(), QueueState::new(s.default_config.clone()));
             }
+            let parent = r.parent_id;
             let mut task = Task::from_record(r, clock, now);
+            s.next_ord += 1;
+            task.ord = s.next_ord;
+            if let (Some(gid), Some(block)) = (parent, &task.block)
+                && let Some(b) = s.graphs.get(&gid).and_then(|g| g.graph.block_index(block))
+            {
+                task.parent = Some((gid, b));
+            }
             if let Some(key) = &task.idempotency_key {
                 s.idempotency.insert((task.queue.clone(), key.clone()), id);
             }
@@ -900,11 +1616,24 @@ impl Scheduler {
         for id in queued {
             s.admit(id, now);
         }
-        s
+        // Waiting multi-block tasks come last: starting one submits its first blocks.
+        for id in queued_graphs {
+            s.admit_graph(id, now);
+        }
+        Ok(s)
     }
 
+    /// A task, a multi-block task or a block execution.
     pub fn get(&self, id: TaskId) -> Option<TaskView> {
-        self.tasks.get(&id).map(Task::view)
+        self.tasks
+            .get(&id)
+            .map(Task::view)
+            .or_else(|| self.graphs.get(&id).map(GraphTask::view))
+    }
+
+    /// Number of multi-block tasks held in memory, including finished ones within retention.
+    pub fn graph_count(&self) -> usize {
+        self.graphs.len()
     }
 
     pub fn queue_stats(&self) -> Vec<QueueStats> {
@@ -933,6 +1662,22 @@ impl Scheduler {
     pub fn drain_events(&mut self) -> Vec<Event> {
         std::mem::take(&mut self.events)
     }
+}
+
+/// Fields of a new execution.
+struct NewTask {
+    queue: String,
+    payload: Value,
+    concurrency_key: Option<String>,
+    idempotency_key: Option<String>,
+    priority: u8,
+    max_attempts: Option<u32>,
+    start_deadline: Option<Instant>,
+    trace_context: Option<String>,
+    parent: Option<(TaskId, usize)>,
+    block: Option<String>,
+    /// Ordering position; `None` takes the next one.
+    seq: Option<u64>,
 }
 
 fn validate_name(name: &str) -> Result<(), Error> {

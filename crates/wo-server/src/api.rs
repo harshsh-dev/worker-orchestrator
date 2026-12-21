@@ -30,6 +30,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/tasks/{id}/cancel", post(cancel))
         .route("/v1/tasks/{id}/heartbeat", post(heartbeat))
         .route("/v1/tasks/{id}/complete", post(complete))
+        .route("/v1/tasks/{id}/checkpoint", post(checkpoint))
         .route("/v1/workers/poll", post(poll))
         .route_layer(middleware::from_fn(trace_requests))
         .route("/metrics", get(metrics))
@@ -240,6 +241,41 @@ async fn heartbeat(
 ) -> ApiResult<Json<HeartbeatResponse>> {
     let ack = st.run(|inner, now| inner.sched.heartbeat(id, body.lease_token, now))?;
     Ok(Json(HeartbeatResponse {
+        cancel_requested: ack.cancel_requested,
+    }))
+}
+
+#[derive(Deserialize)]
+struct CheckpointBody {
+    lease_token: u64,
+    name: String,
+    #[serde(default)]
+    output: serde_json::Value,
+}
+
+#[derive(Serialize)]
+struct CheckpointResponse {
+    /// False when a checkpoint of that name already existed (the first one is kept).
+    recorded: bool,
+    cancel_requested: bool,
+}
+
+/// Records a completed sub-block. Answers only after the checkpoint is durable, so a
+/// worker that moves on after this call never repeats the sub-block after a crash.
+async fn checkpoint(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<TaskId>,
+    Json(body): Json<CheckpointBody>,
+) -> ApiResult<Json<CheckpointResponse>> {
+    let ack = st
+        .run_durable(|inner, now| {
+            inner
+                .sched
+                .checkpoint(id, body.lease_token, &body.name, body.output, now)
+        })
+        .await??;
+    Ok(Json(CheckpointResponse {
+        recorded: ack.recorded,
         cancel_requested: ack.cancel_requested,
     }))
 }

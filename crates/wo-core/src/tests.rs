@@ -263,21 +263,22 @@ fn invalid_queue_name_is_rejected() {
     assert!(matches!(s.submit(bad, now), Err(Error::Invalid(_))));
 }
 
-mod persistence {
+pub(crate) mod persistence {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::{Change, TaskId, TaskRecord};
+    use crate::{Change, GraphRecord, TaskId, TaskRecord};
 
     /// A fake store: applies changes the way a database would.
     #[derive(Default)]
-    struct Fake {
+    pub(crate) struct Fake {
         queues: HashMap<String, QueueConfig>,
         tasks: HashMap<TaskId, TaskRecord>,
+        pub(crate) graphs: HashMap<TaskId, GraphRecord>,
     }
 
     impl Fake {
-        fn apply(&mut self, changes: Vec<Change>) {
+        pub(crate) fn apply(&mut self, changes: Vec<Change>) {
             for c in changes {
                 match c {
                     Change::UpsertQueue { name, config } => {
@@ -289,11 +290,17 @@ mod persistence {
                     Change::DeleteTask(id) => {
                         self.tasks.remove(&id);
                     }
+                    Change::UpsertGraph(r) => {
+                        self.graphs.insert(r.id, *r);
+                    }
+                    Change::DeleteGraph(id) => {
+                        self.graphs.remove(&id);
+                    }
                 }
             }
         }
 
-        fn restore(&self, now: Instant) -> Scheduler {
+        pub(crate) fn restore(&self, now: Instant) -> Scheduler {
             self.restore_with(now, Duration::from_secs(60))
         }
 
@@ -303,8 +310,10 @@ mod persistence {
                 retention,
                 self.queues.clone().into_iter().collect(),
                 self.tasks.values().cloned().collect(),
+                self.graphs.values().cloned().collect(),
                 now,
             )
+            .unwrap()
         }
     }
 

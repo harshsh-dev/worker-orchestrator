@@ -151,7 +151,7 @@ impl AppState {
         for event in &events {
             self.metrics.record(event);
             match event {
-                Event::Finished { id, .. } => {
+                Event::Finished { id, .. } | Event::TaskFinished { id, .. } => {
                     wake_pollers = true;
                     if let Some(txs) = inner.waiters.remove(id)
                         && let Some(view) = inner.sched.get(*id)
@@ -162,7 +162,7 @@ impl AppState {
                 Event::Submitted { .. } | Event::Requeued { .. } | Event::LeaseExpired { .. } => {
                     wake_pollers = true;
                 }
-                Event::Started { .. } | Event::Retrying { .. } => {}
+                Event::Started { .. } | Event::Retrying { .. } | Event::Checkpointed { .. } => {}
             }
         }
         drop(inner);

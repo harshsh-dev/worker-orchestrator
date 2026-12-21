@@ -6,7 +6,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use sqlx::Connection;
-use wo_core::{Outcome, QueueConfig, Scheduler, SubmitRequest, TaskState};
+use wo_core::{
+    BlockSpec, BlockState, Outcome, ParallelSpec, QueueConfig, Scheduler, Step, SubmitRequest,
+    TaskState,
+};
 use wo_store::{PgStore, Store, coalesce};
 
 /// Creates a throwaway database and returns a store connected to it.
@@ -89,8 +92,10 @@ async fn crash_and_restore_round_trip() {
         Duration::from_secs(60),
         snap.queues,
         snap.tasks,
+        snap.graphs,
         now,
-    );
+    )
+    .unwrap();
     let done = r.get(b).unwrap();
     assert_eq!(done.state, TaskState::Succeeded);
     assert_eq!(done.result, Some(json!({"ok": 1})));
@@ -168,4 +173,130 @@ async fn large_batch_and_deletes() {
         .await
         .unwrap();
     assert_eq!(n, 0, "finished tasks past retention are deleted");
+}
+
+fn block(name: &str) -> Step {
+    Step::Block(BlockSpec {
+        name: name.into(),
+        ..BlockSpec::default()
+    })
+}
+
+#[tokio::test]
+async fn multi_block_task_resumes_after_restore() {
+    let Some(store) = fresh_store().await else {
+        return;
+    };
+    let now = Instant::now();
+    let mut s = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
+    let plan = Step::Sequence(vec![
+        block("a"),
+        Step::Parallel(ParallelSpec {
+            steps: vec![block("b"), block("c")],
+            join: wo_core::Join::All,
+            on_failure: wo_core::OnFailure::FailFast,
+        }),
+    ]);
+    let (task, _) = s
+        .submit(
+            SubmitRequest {
+                queue: "q".into(),
+                payload: json!({"input": 1}),
+                idempotency_key: Some("t1".into()),
+                plan: Some(plan),
+                ..SubmitRequest::default()
+            },
+            now,
+        )
+        .unwrap();
+    let a = s.poll("q", 10, now).pop().unwrap();
+    s.complete(
+        a.id,
+        a.lease_token,
+        Outcome::Success { result: json!("A") },
+        now,
+    )
+    .unwrap();
+    let bc = s.poll("q", 10, now);
+    assert_eq!(bc.len(), 2);
+    s.checkpoint(
+        bc[0].id,
+        bc[0].lease_token,
+        "half",
+        json!({"done": 50}),
+        now,
+    )
+    .unwrap();
+    store.apply(&coalesce(s.drain_changes())).await.unwrap();
+    drop(s);
+
+    let snap = store.load().await.unwrap();
+    assert_eq!(snap.graphs.len(), 1);
+    let mut r = Scheduler::restore(
+        QueueConfig::default(),
+        Duration::from_secs(60),
+        snap.queues,
+        snap.tasks,
+        snap.graphs,
+        now,
+    )
+    .unwrap();
+    let view = r.get(task.id).unwrap();
+    let states: Vec<_> = view.blocks.unwrap().iter().map(|b| b.state).collect();
+    assert_eq!(
+        states,
+        [
+            BlockState::Succeeded,
+            BlockState::Active,
+            BlockState::Active
+        ]
+    );
+    let b = r.get(bc[0].id).unwrap();
+    assert_eq!(b.checkpoints[0].output, json!({"done": 50}));
+
+    // Leases survive the restore; finish both branches with the original workers.
+    for t in &bc {
+        r.complete(
+            t.id,
+            t.lease_token,
+            Outcome::Success {
+                result: json!(t.block),
+            },
+            now,
+        )
+        .unwrap();
+    }
+    assert_eq!(r.get(task.id).unwrap().state, TaskState::Succeeded);
+    store.apply(&coalesce(r.drain_changes())).await.unwrap();
+    let (state,): (String,) = sqlx::query_as("SELECT state FROM wo_task_graphs WHERE id = $1")
+        .bind(task.id)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(state, "succeeded");
+
+    // Idempotency of multi-block tasks survives a restart too.
+    let snap = store.load().await.unwrap();
+    let mut r2 = Scheduler::restore(
+        QueueConfig::default(),
+        Duration::from_secs(60),
+        snap.queues,
+        snap.tasks,
+        snap.graphs,
+        now,
+    )
+    .unwrap();
+    let (again, created) = r2
+        .submit(
+            SubmitRequest {
+                queue: "q".into(),
+                idempotency_key: Some("t1".into()),
+                plan: Some(block("x")),
+                ..SubmitRequest::default()
+            },
+            now,
+        )
+        .unwrap();
+    assert!(!created);
+    assert_eq!(again.id, task.id);
 }

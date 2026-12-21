@@ -1,9 +1,5 @@
 //! Worker orchestrator server.
 
-mod api;
-mod metrics;
-mod state;
-
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,7 +7,8 @@ use wo_store::{PgStore, Store};
 
 use wo_core::{QueueConfig, Scheduler};
 
-use crate::state::AppState;
+use wo_server::api;
+use wo_server::state::AppState;
 
 fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name)
@@ -44,17 +41,29 @@ async fn main() -> std::io::Result<()> {
                     return Err(std::io::Error::other(err.to_string()));
                 }
             };
-            let (queues, tasks) = (snapshot.queues.len(), snapshot.tasks.len());
-            let sched = Scheduler::restore(
+            let (queues, tasks, graphs) = (
+                snapshot.queues.len(),
+                snapshot.tasks.len(),
+                snapshot.graphs.len(),
+            );
+            let sched = match Scheduler::restore(
                 default_config,
                 retention,
                 snapshot.queues,
                 snapshot.tasks,
+                snapshot.graphs,
                 Instant::now(),
-            );
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    tracing::error!(%err, "cannot rebuild state from the store");
+                    return Err(std::io::Error::other(err.to_string()));
+                }
+            };
             tracing::info!(
                 queues,
                 tasks,
+                graphs,
                 took_ms = started.elapsed().as_millis() as u64,
                 "state restored from PostgreSQL"
             );

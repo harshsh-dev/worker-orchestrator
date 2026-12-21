@@ -1,0 +1,233 @@
+//! Crash test: `kill -9` the orchestrator while multi-block tasks with sub-blocks run,
+//! restart it on the same database, and check that every task finishes and that
+//! sub-blocks resume instead of starting over.
+//!
+//! `DATABASE_URL=postgres://wo:wo@localhost:5432/wo cargo test --release -p wo-server --test blocks_crash -- --ignored --nocapture`
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::HashMap;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use sqlx::Connection;
+use wo_sdk::{
+    Client, Handler, HandlerError, QueueConfig, Step, SubmitRequest, TaskContext, TaskId,
+    TaskState, Worker, WorkerConfig,
+};
+
+const TASKS: usize = 2_000;
+const SUBS: usize = 3;
+
+fn spawn_server(db: &str, port: u16) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_wo-server"))
+        .env("DATABASE_URL", db)
+        .env("BIND_ADDR", format!("127.0.0.1:{port}"))
+        .env("RUST_LOG", "warn")
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap()
+}
+
+async fn wait_healthy(base: &str) {
+    let http = reqwest::Client::new();
+    for _ in 0..200 {
+        if http
+            .get(format!("{base}/healthz"))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success())
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("server did not start");
+}
+
+/// Counts how often each side effect ran, by its idempotency key.
+#[derive(Default)]
+struct Effects(Mutex<HashMap<String, u32>>);
+
+struct Steps {
+    effects: Arc<Effects>,
+}
+
+impl Handler for Steps {
+    async fn handle(&self, mut ctx: TaskContext) -> Result<Value, HandlerError> {
+        for i in 0..SUBS {
+            let effects = Arc::clone(&self.effects);
+            ctx.sub_block(&format!("s{i}"), |key| async move {
+                // A side effect that takes a little while, so crashes land mid-block.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                *effects.0.lock().unwrap().entry(key).or_default() += 1;
+                Ok(i)
+            })
+            .await?;
+        }
+        Ok(json!(ctx.block))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "crash test; needs DATABASE_URL"]
+async fn orchestrator_crash_mid_block() {
+    let Ok(url) = std::env::var("DATABASE_URL") else {
+        return;
+    };
+    let name = format!("wo_crash_{}", uuid::Uuid::new_v4().simple());
+    let mut admin = sqlx::PgConnection::connect(&url).await.unwrap();
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let db = format!("{}/{name}", url.rsplit_once('/').unwrap().0);
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let base = format!("http://127.0.0.1:{port}");
+
+    let mut server = spawn_server(&db, port);
+    wait_healthy(&base).await;
+    let client = Client::new(&base).unwrap();
+    client
+        .configure_queue(
+            "crash",
+            &QueueConfig {
+                max_running: 400,
+                lease_ms: 2_000,
+                max_attempts: 5,
+                ..QueueConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let effects = Arc::new(Effects::default());
+    let mut workers = Vec::new();
+    for _ in 0..2 {
+        let cfg = WorkerConfig {
+            concurrency: 200,
+            poll_wait: Duration::from_millis(500),
+            ..WorkerConfig::new("crash")
+        };
+        let handler = Arc::new(Steps {
+            effects: Arc::clone(&effects),
+        });
+        workers.push(tokio::spawn(
+            Worker::new(client.clone(), cfg).run(handler, std::future::pending()),
+        ));
+    }
+
+    // Submit everything (acknowledged = durable), then crash while it runs.
+    let plan = Step::sequence([
+        Step::block("a"),
+        Step::parallel([Step::block("b1"), Step::block("b2")]),
+        Step::block("c"),
+    ]);
+    let mut submitters = Vec::new();
+    for c in 0..20 {
+        let client = client.clone();
+        let plan = plan.clone();
+        submitters.push(tokio::spawn(async move {
+            let mut ids = Vec::new();
+            for i in (c..TASKS).step_by(20) {
+                let v = client
+                    .submit(&SubmitRequest {
+                        queue: "crash".into(),
+                        idempotency_key: Some(format!("t{i}")),
+                        plan: Some(plan.clone()),
+                        ..SubmitRequest::default()
+                    })
+                    .await
+                    .unwrap();
+                ids.push((i, v.id));
+            }
+            ids
+        }));
+    }
+    let mut ids = vec![TaskId::nil(); TASKS];
+    for s in submitters {
+        for (i, id) in s.await.unwrap() {
+            ids[i] = id;
+        }
+    }
+    // Crash with roughly a third of the work done and hundreds of blocks mid-way.
+    while effects.0.lock().unwrap().len() < TASKS * 4 * SUBS / 3 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let before: usize = effects.0.lock().unwrap().len();
+    server.kill().unwrap(); // SIGKILL
+    server.wait().unwrap();
+    eprintln!("killed the orchestrator after {before} sub-block effects");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let restart = Instant::now();
+    let mut server = spawn_server(&db, port);
+    wait_healthy(&base).await;
+    eprintln!("restarted in {:?}", restart.elapsed());
+
+    // Every task must finish successfully.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut pending = ids.clone();
+    while !pending.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "{} tasks never finished",
+            pending.len()
+        );
+        let mut still = Vec::new();
+        for id in pending {
+            let v = client.get(id).await.unwrap();
+            match v.state {
+                TaskState::Succeeded => {}
+                s if s.is_terminal() => panic!("task {id} ended {s:?}: {v:?}"),
+                _ => still.push(id),
+            }
+        }
+        pending = still;
+        if !pending.is_empty() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    eprintln!(
+        "all {TASKS} tasks succeeded {:?} after restart",
+        restart.elapsed()
+    );
+
+    // Every sub-block ran; a repeat is only possible for a sub-block whose effect
+    // happened but whose checkpoint did not commit before the crash.
+    let effects = effects.0.lock().unwrap().clone();
+    let expected = TASKS * 4 * SUBS;
+    let repeats: u32 = effects.values().map(|n| n - 1).sum();
+    eprintln!(
+        "sub-block effects: {} distinct of {expected} expected, {repeats} repeated",
+        effects.len()
+    );
+    assert_eq!(effects.len(), expected);
+    assert!(
+        (repeats as usize) <= 400,
+        "repeats are bounded by executions in flight at the crash"
+    );
+
+    // Idempotent resubmission after the crash returns the same tasks.
+    let again = client
+        .submit(&SubmitRequest {
+            queue: "crash".into(),
+            idempotency_key: Some("t7".into()),
+            plan: Some(plan),
+            ..SubmitRequest::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(again.id, ids[7]);
+
+    for w in workers {
+        w.abort();
+    }
+    server.kill().unwrap();
+    server.wait().unwrap();
+}

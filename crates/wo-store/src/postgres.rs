@@ -1,6 +1,6 @@
 use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 use sqlx::{Row, types::Json};
-use wo_core::{Change, QueueConfig, TaskRecord, TaskState};
+use wo_core::{Change, GraphRecord, QueueConfig, TaskRecord, TaskState};
 
 use crate::{Snapshot, Store, StoreError};
 
@@ -85,6 +85,11 @@ fn record_from_row(row: &PgRow) -> Result<TaskRecord, StoreError> {
         error: row.try_get("error")?,
         trace_context: row.try_get("trace_context")?,
         finished_at_ms: row.try_get::<Option<i64>, _>("finished_at_ms")?.map(u64_of),
+        parent_id: row.try_get("parent_id")?,
+        block: row.try_get("block")?,
+        checkpoints: row
+            .try_get::<Json<Vec<wo_core::Checkpoint>>, _>("checkpoints")?
+            .0,
     })
 }
 
@@ -111,6 +116,9 @@ struct Columns {
     error: Vec<Option<String>>,
     trace_context: Vec<Option<String>>,
     finished_at_ms: Vec<Option<i64>>,
+    parent_id: Vec<Option<uuid::Uuid>>,
+    block: Vec<Option<String>>,
+    checkpoints: Vec<String>,
 }
 
 impl Columns {
@@ -137,6 +145,10 @@ impl Columns {
         self.error.push(r.error.clone());
         self.trace_context.push(r.trace_context.clone());
         self.finished_at_ms.push(r.finished_at_ms.map(i64_of));
+        self.parent_id.push(r.parent_id);
+        self.block.push(r.block.clone());
+        self.checkpoints
+            .push(serde_json::to_string(&r.checkpoints).unwrap_or_else(|_| "[]".into()));
     }
 }
 
@@ -144,17 +156,21 @@ const UPSERT_TASKS: &str = r"
 INSERT INTO wo_tasks (
     id, queue, state, payload, concurrency_key, idempotency_key, priority, attempt, max_attempts,
     seq, created_at_ms, start_deadline_ms, retry_at_ms, lease_token, lease_expires_ms,
-    cancel_requested, result, error, trace_context, finished_at_ms, updated_at)
+    cancel_requested, result, error, trace_context, finished_at_ms, parent_id, block, checkpoints,
+    updated_at)
 SELECT id, queue, state, payload::jsonb, concurrency_key, idempotency_key, priority, attempt,
     max_attempts, seq, created_at_ms, start_deadline_ms, retry_at_ms, lease_token, lease_expires_ms,
-    cancel_requested, result::jsonb, error, trace_context, finished_at_ms, now()
+    cancel_requested, result::jsonb, error, trace_context, finished_at_ms, parent_id, block,
+    checkpoints::jsonb, now()
 FROM UNNEST(
     $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::smallint[],
     $8::int[], $9::int[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[],
-    $14::bigint[], $15::bigint[], $16::bool[], $17::text[], $18::text[], $19::text[], $20::bigint[]
+    $14::bigint[], $15::bigint[], $16::bool[], $17::text[], $18::text[], $19::text[], $20::bigint[],
+    $21::uuid[], $22::text[], $23::text[]
 ) AS u(id, queue, state, payload, concurrency_key, idempotency_key, priority, attempt,
     max_attempts, seq, created_at_ms, start_deadline_ms, retry_at_ms, lease_token,
-    lease_expires_ms, cancel_requested, result, error, trace_context, finished_at_ms)
+    lease_expires_ms, cancel_requested, result, error, trace_context, finished_at_ms,
+    parent_id, block, checkpoints)
 ON CONFLICT (id) DO UPDATE SET
     state = EXCLUDED.state,
     attempt = EXCLUDED.attempt,
@@ -165,8 +181,51 @@ ON CONFLICT (id) DO UPDATE SET
     result = EXCLUDED.result,
     error = EXCLUDED.error,
     finished_at_ms = EXCLUDED.finished_at_ms,
+    checkpoints = EXCLUDED.checkpoints,
     updated_at = now()
 ";
+
+const UPSERT_GRAPHS: &str = r"
+INSERT INTO wo_task_graphs (id, queue, state, idempotency_key, created_at_ms, finished_at_ms,
+    record, updated_at)
+SELECT id, queue, state, idempotency_key, created_at_ms, finished_at_ms, record::jsonb, now()
+FROM UNNEST($1::uuid[], $2::text[], $3::text[], $4::text[], $5::bigint[], $6::bigint[], $7::text[])
+    AS u(id, queue, state, idempotency_key, created_at_ms, finished_at_ms, record)
+ON CONFLICT (id) DO UPDATE SET
+    state = EXCLUDED.state,
+    finished_at_ms = EXCLUDED.finished_at_ms,
+    record = EXCLUDED.record,
+    updated_at = now()
+";
+
+/// Column-oriented batch of graph snapshots.
+#[derive(Default)]
+struct GraphColumns {
+    id: Vec<uuid::Uuid>,
+    queue: Vec<String>,
+    state: Vec<String>,
+    idempotency_key: Vec<Option<String>>,
+    created_at_ms: Vec<i64>,
+    finished_at_ms: Vec<Option<i64>>,
+    record: Vec<String>,
+}
+
+impl GraphColumns {
+    fn push(&mut self, r: &GraphRecord) -> Result<(), StoreError> {
+        let record = serde_json::to_string(r).map_err(|e| StoreError::Corrupt {
+            id: r.id.to_string(),
+            reason: e.to_string(),
+        })?;
+        self.id.push(r.id);
+        self.queue.push(r.queue.clone());
+        self.state.push(r.state.as_str().to_owned());
+        self.idempotency_key.push(r.idempotency_key.clone());
+        self.created_at_ms.push(i64_of(r.created_at_ms));
+        self.finished_at_ms.push(r.finished_at_ms.map(i64_of));
+        self.record.push(record);
+        Ok(())
+    }
+}
 
 impl Store for PgStore {
     async fn load(&self) -> Result<Snapshot, StoreError> {
@@ -188,7 +247,17 @@ impl Store for PgStore {
             .iter()
             .map(record_from_row)
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Snapshot { queues, tasks })
+        let graphs = sqlx::query("SELECT record FROM wo_task_graphs ORDER BY created_at_ms")
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|row| Ok(row.try_get::<Json<GraphRecord>, _>("record")?.0))
+            .collect::<Result<Vec<_>, sqlx::Error>>()?;
+        Ok(Snapshot {
+            queues,
+            tasks,
+            graphs,
+        })
     }
 
     async fn apply(&self, changes: &[Change]) -> Result<(), StoreError> {
@@ -196,7 +265,9 @@ impl Store for PgStore {
             return Ok(());
         }
         let mut deletes = Vec::new();
+        let mut graph_deletes = Vec::new();
         let mut cols = Columns::default();
+        let mut graphs = GraphColumns::default();
         let mut tx = self.pool.begin().await?;
         for c in changes {
             match c {
@@ -212,7 +283,27 @@ impl Store for PgStore {
                 }
                 Change::DeleteTask(id) => deletes.push(*id),
                 Change::UpsertTask(r) => cols.push(r),
+                Change::DeleteGraph(id) => graph_deletes.push(*id),
+                Change::UpsertGraph(r) => graphs.push(r)?,
             }
+        }
+        if !graph_deletes.is_empty() {
+            sqlx::query("DELETE FROM wo_task_graphs WHERE id = ANY($1)")
+                .bind(&graph_deletes)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if !graphs.id.is_empty() {
+            sqlx::query(UPSERT_GRAPHS)
+                .bind(&graphs.id)
+                .bind(&graphs.queue)
+                .bind(&graphs.state)
+                .bind(&graphs.idempotency_key)
+                .bind(&graphs.created_at_ms)
+                .bind(&graphs.finished_at_ms)
+                .bind(&graphs.record)
+                .execute(&mut *tx)
+                .await?;
         }
         if !deletes.is_empty() {
             sqlx::query("DELETE FROM wo_tasks WHERE id = ANY($1)")
@@ -242,6 +333,9 @@ impl Store for PgStore {
                 .bind(&cols.error)
                 .bind(&cols.trace_context)
                 .bind(&cols.finished_at_ms)
+                .bind(&cols.parent_id)
+                .bind(&cols.block)
+                .bind(&cols.checkpoints)
                 .execute(&mut *tx)
                 .await?;
         }

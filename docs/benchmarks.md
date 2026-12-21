@@ -43,3 +43,35 @@ second queue. `docker kill` (SIGKILL) the orchestrator 6 s in, restart it 2 s la
 | Rows in the DB for the queue | 11,172 (one task committed whose reply was cut by the kill; a client retry with its idempotency key returns it) |
 | Running leases | kept across the restart; a lease whose worker died expires and the task is retried |
 | Demo workload | resumed by itself, no operator action |
+
+## Slice 2b: blocks and sub-blocks (2026-12-18)
+
+In-process server with the Postgres store, SDK workers (4 x 250 slots, no-op work), every task submitted
+with `wait_ms` (end to end, durable). Reproduce:
+`DATABASE_URL=... cargo test --release -p wo-server --test blocks_bench -- --ignored --nocapture`.
+
+| Scenario | 1 caller: p50 / p99 | 200 callers: tasks/s, p50 / p99 |
+| --- | --- | --- |
+| Plain task | 1.4 / 2.5 ms | 9,609, 15 / 91 ms |
+| Plain task, 2 sub-blocks | 2.6 / 3.9 ms | 6,036, 31 / 49 ms |
+| 3 blocks in sequence | 1.7 / 2.9 ms | 3,526, 55 / 91 ms |
+| 3 blocks, 2 sub-blocks each | 8.3 / 12.4 ms | 1,640, 114 / 172 ms |
+| Block, 3 in parallel, block | 2.0 / 2.9 ms | 2,284, 84 / 117 ms |
+
+Each block is a lease plus a durable completion and each sub-block a durable write, so under load the
+single writer (about 12k changes/s) sets the ceiling: 3,526 three-block tasks/s is about 10.6k block
+completions/s. Cheaper options if this matters: batch several sub-blocks into one checkpoint, or the
+pipelined commits planned for Slice 4.
+
+### Crash test
+
+`DATABASE_URL=... cargo test --release -p wo-server --test blocks_crash -- --ignored --nocapture` starts the
+real `wo-server` binary, submits 2,000 tasks (block, two parallel blocks, block; three 20 ms sub-blocks
+each) and sends `SIGKILL` once a third of the sub-blocks are done, then restarts it on the same database.
+Three runs: restart in about 100 ms, all 2,000 tasks succeeded within 1.9 s after restart, 24,000 of
+24,000 sub-block effects present, 29 to 37 run twice. Those are sub-blocks whose effect ran but whose
+checkpoint had not committed at the kill; the idempotency key handed to each sub-block is for exactly
+this case. Workers kept their leases across the restart.
+
+Same thing on the Docker stack under the demo load (20% of requests are 4-block orders): `docker kill`
+of the orchestrator, restored 68,990 executions and 8,739 tasks with plans in 617 ms; no task failed.

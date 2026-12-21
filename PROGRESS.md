@@ -3,9 +3,11 @@
 Bookkeeping so any session can resume. Update at every checkpoint. Newest notes at the top of "Log".
 
 ## Current state
-Slice 1 (walking skeleton) and Slice 2 (durable Postgres store) are done. Slice 2 is on branch
-`slice-2-postgres` (pushed), awaiting Harsh's review/merge. Next candidate: Slice 3 (protobuf/gRPC + Java/Python SDKs)
-or the Slice 2 follow-up of pipelined commits. Ask Harsh which.
+Slice 1, Slice 2 (durable Postgres store) and Slice 2b (tasks, blocks and sub-blocks) are done.
+Slice 2 is on branch `slice-2-postgres`; Slice 2b is on `claude/project-thread-qgjm6n`, built on top of it,
+with a PR against `slice-2-postgres`. Both await Harsh's review/merge. Next candidates: Slice 3
+(protobuf/gRPC + Java/Python SDKs), pipelined commits, or block follow-ups (compensation, per-block
+timeouts, dynamic fan-out). Ask Harsh which.
 
 ## Where things are
 - Code (working copy): `/home/user/worker-orchestrator` (container disk, may be lost)
@@ -13,6 +15,21 @@ or the Slice 2 follow-up of pipelined commits. Ask Harsh which.
 - GitHub: https://github.com/harshsh-dev/worker-orchestrator (private, `main`). Source of truth from now on.
 - Architecture doc: https://claude.ai/artifact/KSaMuN5B8ste2ma11jEThP
 - Plan: `docs/DEVELOPMENT_PLAN.md`
+
+## Status checklist (Slice 2b: blocks) — branch `claude/project-thread-qgjm6n`
+Model (agreed with Harsh 2026-12-18): Task = declared plan of blocks (sequence / parallel with join all|any|at_least
+and fail_fast|wait_all); Block = one leased execution (existing scheduler unit; code/API still call it a task);
+Sub-block = checkpoint inside one execution, saved durably before the handler moves on. Postgres is the source of
+truth (Harsh's "local DB + daily sync" idea was rejected for durability/failover/split-brain; see design doc).
+Docs: `docs/BLOCKS.md`, design doc section "Task, block and sub-block model".
+- [x] wo-core `plan.rs` (Step, Graph state machine, decided-is-final) + scheduler integration (pump/inbox, cancel, retention, restore)
+- [x] Checkpoints with lease-token fencing; lease tokens = fencing tokens
+- [x] Task-level concurrency key held across all blocks (KeyGate), restore of waiting tasks
+- [x] Blocks inherit the task's seq (finish started work first); `ord` breaks ties. Found via Jaeger trace of the demo.
+- [x] Store migration 0002, coalesce + load of graphs; store test vs real Postgres
+- [x] Server: checkpoint endpoint, metrics, lib target; SDK `ctx.sub_block`, fencing token, results
+- [x] Tests: 37 core, 3 e2e (`wo-server/tests/blocks.rs`), ignored bench + kill -9 crash test (need DATABASE_URL)
+- [x] Demo order flow (FLOW_FRACTION), dashboard row, docs, benchmarks
 
 ## Status checklist (Slice 2: Postgres store) — branch `slice-2-postgres`
 Design: write-through. The in-memory scheduler stays the source of truth for decisions; every change
@@ -52,6 +69,11 @@ Single orchestrator node owns the DB in this slice (sharding is Slice 4).
 - Metrics: native Prometheus endpoint; traces: OTLP -> Collector -> Jaeger.
 
 ## Log
+- 2026-12-18: Slice 2b done (blocks). Bench: 3 sequential blocks 1.7 ms p50 at 1 caller, 3.5k tasks/s at 200; each sub-block
+  ~1 ms durable write. kill -9 crash test: 2,000 tasks all succeed, ~33/24,000 sub-blocks repeat (uncommitted checkpoints).
+  Gotchas: host glibc 2.39 > bookworm, so for local compose runs build on host and wrap in `FROM ubuntu:24.04`
+  (/tmp/img trick), tag worker-orchestrator:dev, `up -d --no-build`. Jaeger v2 API is /api/v3/... .
+  Port 5432: remove the `pg` test container before `compose up`. Compose network can break after a failed up: `down` then `up`.
 - 2026-12-15: Slice 2 done. Bench (4 vCPU, all on one box): in-memory 53k submits/s, durable 12.2k/s p99 9 ms, drain 15-17k/s;
   76 changes/commit at 3.8 ms; single writer ~90% busy = ceiling (next: pipelined commits). Restore 1.12M tasks in 8.8 s.
   ~2 KB RAM per task. Crash test script: /tmp/crash/probe.py (not in repo; logic in docs/benchmarks.md).

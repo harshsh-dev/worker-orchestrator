@@ -4,7 +4,8 @@ A generic, high-performance worker orchestration platform in Rust. External serv
 through an SDK; the orchestrator queues them, enforces concurrency limits, hands them to workers under
 leases, retries failures, and reports results. Everything emits OpenTelemetry traces and Prometheus metrics.
 
-Status: **Slice 2 (durable store)**. PostgreSQL-backed (or in-memory), HTTP/JSON API, Rust SDK. See
+Status: **Slice 2b (blocks)**. PostgreSQL-backed (or in-memory), HTTP/JSON API, Rust SDK, multi-block
+tasks with resumable sub-blocks ([`docs/BLOCKS.md`](docs/BLOCKS.md)). See
 [`docs/DEVELOPMENT_PLAN.md`](docs/DEVELOPMENT_PLAN.md), [`docs/benchmarks.md`](docs/benchmarks.md) and [`PROGRESS.md`](PROGRESS.md).
 
 ## Durability
@@ -61,6 +62,9 @@ pinned at the limit, the waiting backlog and queue-wait latency rising, then dra
 | Idempotency key | Resubmitting with the same key returns the original task |
 | Start deadline | A task not started within `start_deadline_ms` expires instead of running late |
 | Sync submit | `wait_ms` on submit: the call waits for the result (up to 30 s), else returns 202 with the current state |
+| Plan, block | A task can carry a `plan`: blocks in `sequence` or `parallel` (join `all`/`any`/`at_least`, `fail_fast`/`wait_all`). Each block is its own leased execution. See [`docs/BLOCKS.md`](docs/BLOCKS.md) |
+| Sub-block | A checkpointed step inside one execution (`ctx.sub_block`). A retry resumes after the last saved one |
+| Fencing token | The lease token: strictly increasing, never reused. Writes with a stale token get `409 lease_lost` |
 
 ## API (v1, HTTP/JSON)
 
@@ -68,11 +72,12 @@ pinned at the limit, the waiting backlog and queue-wait latency rising, then dra
 | --- | --- |
 | `PUT /v1/queues/{name}` | Create or update a queue's limits |
 | `GET /v1/queues` | Queue stats |
-| `POST /v1/tasks` | Submit (`queue`, `payload`, optional `concurrency_key`, `idempotency_key`, `priority`, `max_attempts`, `start_deadline_ms`, `wait_ms`) |
+| `POST /v1/tasks` | Submit (`queue`, `payload`, optional `concurrency_key`, `idempotency_key`, `priority`, `max_attempts`, `start_deadline_ms`, `wait_ms`, `plan`) |
 | `GET /v1/tasks/{id}` | Task status and result |
 | `POST /v1/tasks/{id}/cancel` | Cancel |
 | `POST /v1/workers/poll` | Long-poll for up to `max_tasks` (credits) tasks |
 | `POST /v1/tasks/{id}/heartbeat` | Extend a lease; returns `cancel_requested` |
+| `POST /v1/tasks/{id}/checkpoint` | Save a completed sub-block (`lease_token`, `name`, `output`); answers after commit |
 | `POST /v1/tasks/{id}/complete` | Report `{"status":"success","result":...}` or `{"status":"failure","error":...,"retryable":bool}` |
 | `GET /metrics`, `GET /healthz` | Prometheus metrics, liveness |
 
