@@ -76,7 +76,7 @@ public final class Client {
      * Stores a task and returns at once.
      *
      * <p>Connection problems are retried. That cannot create a second task: without an idempotency
-     * key a random one is used.
+     * key a random one is used, kept only as long as the task.
      *
      * @param plan the blocks to run, or null for a task of one step
      */

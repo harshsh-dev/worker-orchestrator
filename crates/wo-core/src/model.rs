@@ -62,7 +62,16 @@ pub struct QueueConfig {
     pub max_attempts: u32,
     /// Base retry backoff; doubles each attempt, capped at 60 s.
     pub retry_backoff_ms: u64,
+    /// How long after a task finished its idempotency key still returns that task instead
+    /// of starting a new one. Outlasts the retention of the task itself: once the task is
+    /// removed, the key keeps a compact record of its outcome. 0 = only while the task is kept.
+    pub idempotency_ttl_ms: u64,
 }
+
+/// Default for [`QueueConfig::idempotency_ttl_ms`]: 7 days.
+pub const DEFAULT_IDEMPOTENCY_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// Longest [`QueueConfig::idempotency_ttl_ms`]: 400 days.
+pub const MAX_IDEMPOTENCY_TTL_MS: u64 = 400 * 24 * 60 * 60 * 1000;
 
 impl Default for QueueConfig {
     fn default() -> Self {
@@ -72,6 +81,7 @@ impl Default for QueueConfig {
             lease_ms: 30_000,
             max_attempts: 3,
             retry_backoff_ms: 500,
+            idempotency_ttl_ms: DEFAULT_IDEMPOTENCY_TTL_MS,
         }
     }
 }
@@ -89,6 +99,11 @@ pub struct SubmitRequest {
     /// Resubmitting with the same key (per queue) returns the original task instead of a new one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
+    /// How long after the task finished its `idempotency_key` keeps returning it, instead of
+    /// the queue's `idempotency_ttl_ms`. 0 = only while the task is kept (`RETENTION_SECS`):
+    /// enough for a key that only makes a retried submit safe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_ttl_ms: Option<u64>,
     /// Higher runs first. Default 0.
     #[serde(default)]
     pub priority: u8,
@@ -193,6 +208,60 @@ pub struct TaskView {
     /// For a multi-block task: its blocks in plan order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocks: Option<Vec<BlockView>>,
+    /// True when the task itself was removed after its retention and only its idempotency
+    /// record is left: the state is final, but result, error and blocks are gone.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub archived: bool,
+    /// Milliseconds since the Unix epoch. Set on archived tasks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<u64>,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// What an idempotency key keeps of its task after the task was removed: enough to answer
+/// a repeated submit with the original task instead of running it again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyRecord {
+    pub queue: String,
+    pub key: String,
+    /// True for a task with a plan. Keys of tasks with and without a plan are separate.
+    pub graph: bool,
+    pub task_id: TaskId,
+    pub state: TaskState,
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub priority: u8,
+    pub created_at_ms: u64,
+    pub finished_at_ms: u64,
+    /// After this, the key may start a new task.
+    pub expires_at_ms: u64,
+}
+
+impl KeyRecord {
+    pub fn view(&self) -> TaskView {
+        TaskView {
+            id: self.task_id,
+            queue: self.queue.clone(),
+            state: self.state,
+            attempt: self.attempt,
+            max_attempts: self.max_attempts,
+            priority: self.priority,
+            concurrency_key: None,
+            result: None,
+            error: None,
+            created_at_ms: self.created_at_ms,
+            parent_id: None,
+            block: None,
+            checkpoints: Vec::new(),
+            blocks: None,
+            archived: true,
+            finished_at_ms: Some(self.finished_at_ms),
+        }
+    }
 }
 
 /// A completed sub-block: a resume point inside one block execution.
@@ -282,6 +351,9 @@ pub struct TaskRecord {
     pub payload: Value,
     pub concurrency_key: Option<String>,
     pub idempotency_key: Option<String>,
+    /// Overrides the queue's `idempotency_ttl_ms`.
+    #[serde(default)]
+    pub idempotency_ttl_ms: Option<u64>,
     pub priority: u8,
     pub attempt: u32,
     pub max_attempts: u32,
@@ -313,6 +385,9 @@ pub struct GraphRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_failure: Option<Step>,
     pub idempotency_key: Option<String>,
+    /// Overrides the queue's `idempotency_ttl_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_ttl_ms: Option<u64>,
     #[serde(default)]
     pub concurrency_key: Option<String>,
     /// Submit order, shared with tasks; orders tasks waiting on a key.
@@ -340,9 +415,15 @@ pub struct GraphRecord {
 /// A state change the scheduler asks the store to persist. Applied in order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
-    UpsertQueue { name: String, config: QueueConfig },
+    UpsertQueue {
+        name: String,
+        config: QueueConfig,
+    },
     UpsertTask(Box<TaskRecord>),
     DeleteTask(TaskId),
     UpsertGraph(Box<GraphRecord>),
     DeleteGraph(TaskId),
+    /// Keeps an idempotency key after its task is removed. Comes in the same batch as the
+    /// task's deletion, so the store always has one or the other.
+    ArchiveKey(Box<KeyRecord>),
 }

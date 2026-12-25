@@ -11,6 +11,7 @@ use wo_server::{api, state::AppState};
 use wo_store::{Snapshot, Store, StoreError};
 
 /// Commits only while the gate is open.
+#[derive(Clone)]
 struct GatedStore(watch::Receiver<bool>);
 
 impl Store for GatedStore {
@@ -93,6 +94,7 @@ async fn committed_work_continues_while_the_store_is_stuck() {
 }
 
 /// Another orchestrator has taken over the database.
+#[derive(Clone)]
 struct TakenStore;
 
 impl Store for TakenStore {

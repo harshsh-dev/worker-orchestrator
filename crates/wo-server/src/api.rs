@@ -206,6 +206,24 @@ async fn submit(
     let wait = body
         .wait_ms
         .map(|ms| Duration::from_millis(ms).min(MAX_WAIT));
+    // A key whose task was already removed returns that task's outcome instead of running it again.
+    // With a TTL of 0 the key only protects retries, so only tasks still kept count.
+    if let Some(key) = &request.idempotency_key
+        && request.idempotency_ttl_ms != Some(0)
+        && let Some(rec) = st
+            .archived_key(&request.queue, key, request.plan.is_some())
+            .await?
+    {
+        let task = rec.view();
+        tracing::Span::current().record("workflow.id", field::display(task.id));
+        return Ok((
+            StatusCode::OK,
+            Json(SubmitResponse {
+                task,
+                created: false,
+            }),
+        ));
+    }
     let ((task, created), rx) = st
         .run_durable(|inner, now| -> Result<_, Error> {
             let label = request.idempotency_key.clone();

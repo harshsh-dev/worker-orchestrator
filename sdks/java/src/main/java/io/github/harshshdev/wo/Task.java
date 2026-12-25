@@ -43,6 +43,14 @@ public final class Task {
         return json.path("created").asBoolean(true);
     }
 
+    /**
+     * True if that earlier task was already removed: its state is final, but its result, error
+     * and blocks are no longer kept.
+     */
+    public boolean archived() {
+        return json.path("archived").asBoolean(false);
+    }
+
     /** The result. Of a task with a plan: the results of its blocks by name. */
     public <T> T result(Class<T> type) {
         return Json.read(mapper, json.path("result"), type, "result");

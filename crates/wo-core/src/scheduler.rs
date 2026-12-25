@@ -21,8 +21,9 @@ use uuid::Uuid;
 
 use crate::error::Error;
 use crate::model::{
-    BlockView, Change, Checkpoint, FailedBlock, Failure, GraphRecord, LeasedTask, Outcome,
-    QueueConfig, QueueStats, SubmitRequest, TaskId, TaskRecord, TaskState, TaskView,
+    BlockView, Change, Checkpoint, FailedBlock, Failure, GraphRecord, KeyRecord, LeasedTask,
+    MAX_IDEMPOTENCY_TTL_MS, Outcome, QueueConfig, QueueStats, SubmitRequest, TaskId, TaskRecord,
+    TaskState, TaskView,
 };
 use crate::packed::Packed;
 use crate::plan::{Actions, BlockState, Graph, NodeStatus, Step};
@@ -94,6 +95,7 @@ struct Task {
     payload: Packed,
     concurrency_key: Option<String>,
     idempotency_key: Option<String>,
+    idempotency_ttl_ms: Option<u64>,
     priority: u8,
     state: TaskState,
     attempt: u32,
@@ -151,6 +153,8 @@ impl Task {
             block: self.block.clone(),
             checkpoints: self.checkpoints.clone(),
             blocks: None,
+            archived: false,
+            finished_at_ms: None,
         }
     }
 
@@ -162,6 +166,7 @@ impl Task {
             payload: self.payload.get(),
             concurrency_key: self.concurrency_key.clone(),
             idempotency_key: self.idempotency_key.clone(),
+            idempotency_ttl_ms: self.idempotency_ttl_ms,
             priority: self.priority,
             attempt: self.attempt,
             max_attempts: self.max_attempts,
@@ -189,6 +194,7 @@ impl Task {
             payload: r.payload.into(),
             concurrency_key: r.concurrency_key,
             idempotency_key: r.idempotency_key,
+            idempotency_ttl_ms: r.idempotency_ttl_ms,
             priority: r.priority,
             state: r.state,
             attempt: r.attempt,
@@ -314,7 +320,19 @@ pub struct Scheduler {
     deleted_graphs: Vec<TaskId>,
     /// Task-level concurrency keys of multi-block tasks, by (queue, key).
     graph_keys: HashMap<(String, String), KeyGate>,
+    /// Idempotency keys of removed tasks, by (queue, key, has a plan). With a store, only
+    /// recent ones: older ones are looked up in the store (see `knows_key`).
+    archived: HashMap<ArchivedKey, (Instant, Box<KeyRecord>)>,
+    /// When each archived key is dropped from memory. Lazily cleaned: an entry counts only
+    /// if its time matches the key's in `archived`.
+    archived_drops: BTreeSet<(Instant, ArchivedKey)>,
+    /// How long archived keys stay in memory; `None`: until they expire.
+    archive_hold: Option<Duration>,
+    /// Archived keys not yet handed to the store.
+    new_archived: Vec<KeyRecord>,
 }
+
+type ArchivedKey = (String, String, bool);
 
 /// Admission of multi-block tasks that share a concurrency key.
 #[derive(Debug, Default)]
@@ -333,6 +351,7 @@ struct GraphTask {
     on_failure: Option<Step>,
     graph: Graph,
     idempotency_key: Option<String>,
+    idempotency_ttl_ms: Option<u64>,
     /// Tasks sharing a key run one at a time per the queue's `max_per_key`: the key is
     /// held from the first block to the end of the last, not per block.
     concurrency_key: Option<String>,
@@ -389,6 +408,8 @@ impl GraphTask {
             block: None,
             checkpoints: Vec::new(),
             blocks: Some(blocks),
+            archived: false,
+            finished_at_ms: None,
         }
     }
 
@@ -470,6 +491,7 @@ impl GraphTask {
             plan: self.plan.clone(),
             on_failure: self.on_failure.clone(),
             idempotency_key: self.idempotency_key.clone(),
+            idempotency_ttl_ms: self.idempotency_ttl_ms,
             concurrency_key: self.concurrency_key.clone(),
             seq: self.seq,
             start_deadline_ms: self.start_deadline.map(|t| clock.ms_of(t)),
@@ -509,6 +531,7 @@ impl GraphTask {
             on_failure: r.on_failure,
             graph,
             idempotency_key: r.idempotency_key,
+            idempotency_ttl_ms: r.idempotency_ttl_ms,
             concurrency_key: r.concurrency_key,
             holds_key: false,
             seq: r.seq,
@@ -614,7 +637,79 @@ impl Scheduler {
             dirty_graphs: HashSet::new(),
             deleted_graphs: Vec::new(),
             graph_keys: HashMap::new(),
+            archived: HashMap::new(),
+            archived_drops: BTreeSet::new(),
+            archive_hold: None,
+            new_archived: Vec::new(),
         }
+    }
+
+    /// How long finished tasks stay queryable.
+    pub fn retention(&self) -> Duration {
+        self.retention
+    }
+
+    /// Keeps idempotency keys of removed tasks in memory only for `hold`, instead of until
+    /// they expire. For use with a store that answers `knows_key` misses: `hold` must cover
+    /// the time between handing a change to the store and its commit.
+    pub fn hold_archived_keys_for(&mut self, hold: Duration) {
+        self.archive_hold = Some(hold);
+    }
+
+    /// True if a submit with this key would be answered from memory: by a task still kept, or
+    /// by a recently archived key. When false, a store may still hold an archived record.
+    pub fn knows_key(&self, queue: &str, key: &str, graph: bool, now: Instant) -> bool {
+        let k = (queue.to_owned(), key.to_owned());
+        let live = if graph {
+            self.graph_idempotency
+                .get(&k)
+                .is_some_and(|id| self.graphs.contains_key(id))
+        } else {
+            self.idempotency
+                .get(&k)
+                .is_some_and(|id| self.tasks.contains_key(id))
+        };
+        live || self.archived_key(queue, key, graph, now).is_some()
+    }
+
+    /// The archived record of a key still in memory and not expired.
+    fn archived_key(
+        &self,
+        queue: &str,
+        key: &str,
+        graph: bool,
+        now: Instant,
+    ) -> Option<&KeyRecord> {
+        let now_ms = self.clock.ms_of(now);
+        self.archived
+            .get(&(queue.to_owned(), key.to_owned(), graph))
+            .map(|(_, r)| &**r)
+            .filter(|r| r.expires_at_ms > now_ms)
+    }
+
+    /// Keeps a removed task's idempotency key for `ttl`, or else its queue's `idempotency_ttl_ms`.
+    fn archive_key(&mut self, mut rec: KeyRecord, ttl: Option<u64>, now: Instant) {
+        let ttl = ttl.unwrap_or_else(|| {
+            self.queues
+                .get(&rec.queue)
+                .map_or(self.default_config.idempotency_ttl_ms, |q| {
+                    q.config.idempotency_ttl_ms
+                })
+        });
+        let now_ms = self.clock.ms_of(now);
+        rec.expires_at_ms = rec.finished_at_ms.saturating_add(ttl);
+        if rec.expires_at_ms <= now_ms {
+            return; // already expired: the key may start a new task
+        }
+        let until_expiry = Duration::from_millis(rec.expires_at_ms - now_ms);
+        let drop_at = now
+            + self
+                .archive_hold
+                .map_or(until_expiry, |h| h.min(until_expiry));
+        let k = (rec.queue.clone(), rec.key.clone(), rec.graph);
+        self.archived_drops.insert((drop_at, k.clone()));
+        self.new_archived.push(rec.clone());
+        self.archived.insert(k, (drop_at, Box::new(rec)));
     }
 
     /// Creates or updates a queue's configuration. Running tasks are not affected;
@@ -651,12 +746,18 @@ impl Scheduler {
         {
             return Ok((task.view(), false));
         }
+        if let Some(key) = &req.idempotency_key
+            && let Some(rec) = self.archived_key(&req.queue, key, false, now)
+        {
+            return Ok((rec.view(), false));
+        }
         let id = self.create_task(
             NewTask {
                 queue: req.queue,
                 payload: req.payload,
                 concurrency_key: req.concurrency_key,
                 idempotency_key: req.idempotency_key,
+                idempotency_ttl_ms: req.idempotency_ttl_ms,
                 priority: req.priority,
                 max_attempts: req.max_attempts,
                 start_deadline: req
@@ -709,6 +810,7 @@ impl Scheduler {
             payload: new.payload.into(),
             concurrency_key: new.concurrency_key,
             idempotency_key: new.idempotency_key,
+            idempotency_ttl_ms: new.idempotency_ttl_ms,
             priority: new.priority,
             state: TaskState::Queued,
             attempt: 0,
@@ -769,6 +871,11 @@ impl Scheduler {
         {
             return Ok((g.view(), false));
         }
+        if let Some(key) = &req.idempotency_key
+            && let Some(rec) = self.archived_key(&req.queue, key, true, now)
+        {
+            return Ok((rec.view(), false));
+        }
 
         let plan = req
             .plan
@@ -801,6 +908,7 @@ impl Scheduler {
             on_failure,
             graph,
             idempotency_key: req.idempotency_key,
+            idempotency_ttl_ms: req.idempotency_ttl_ms,
             concurrency_key: req.concurrency_key,
             holds_key: false,
             seq: self.next_seq,
@@ -961,6 +1069,7 @@ impl Scheduler {
                 payload: spec.payload.clone(),
                 concurrency_key: spec.concurrency_key.clone(),
                 idempotency_key: None,
+                idempotency_ttl_ms: None,
                 priority: spec.priority.unwrap_or(g.priority),
                 max_attempts: spec.max_attempts.or(g.max_attempts),
                 // The task's start deadline applies to the blocks it starts with.
@@ -1633,7 +1742,25 @@ impl Scheduler {
                 self.dirty_graphs.remove(&id);
                 self.deleted_graphs.push(id);
                 if let Some(key) = g.idempotency_key {
-                    self.graph_idempotency.remove(&(g.queue, key));
+                    let k = (g.queue, key);
+                    if self.graph_idempotency.get(&k) == Some(&id) {
+                        self.graph_idempotency.remove(&k);
+                        let (queue, key) = k;
+                        let rec = KeyRecord {
+                            queue,
+                            key,
+                            graph: true,
+                            task_id: id,
+                            state: g.state,
+                            attempt: 0,
+                            max_attempts: g.max_attempts.unwrap_or(0),
+                            priority: g.priority,
+                            created_at_ms: g.created_at_ms,
+                            finished_at_ms: self.clock.ms_of(g.finished_at.unwrap_or(at)),
+                            expires_at_ms: 0,
+                        };
+                        self.archive_key(rec, g.idempotency_ttl_ms, now);
+                    }
                 }
             }
         }
@@ -1654,8 +1781,41 @@ impl Scheduler {
                 self.dirty.remove(&id);
                 self.deleted.push(id);
                 if let Some(key) = task.idempotency_key {
-                    self.idempotency.remove(&(task.queue, key));
+                    let k = (task.queue, key);
+                    if self.idempotency.get(&k) == Some(&id) {
+                        self.idempotency.remove(&k);
+                        let (queue, key) = k;
+                        let rec = KeyRecord {
+                            queue,
+                            key,
+                            graph: false,
+                            task_id: id,
+                            state: task.state,
+                            attempt: task.attempt,
+                            max_attempts: task.max_attempts,
+                            priority: task.priority,
+                            created_at_ms: task.created_at_ms,
+                            finished_at_ms: self.clock.ms_of(task.finished_at.unwrap_or(at)),
+                            expires_at_ms: 0,
+                        };
+                        self.archive_key(rec, task.idempotency_ttl_ms, now);
+                    }
                 }
+            }
+        }
+
+        // Archived keys leave memory when they expire or, with a store, once it has them.
+        while let Some((at, _)) = self.archived_drops.first() {
+            if *at > now {
+                break;
+            }
+            if let Some((at, k)) = self.archived_drops.pop_first()
+                && self
+                    .archived
+                    .get(&k)
+                    .is_some_and(|(drop_at, _)| *drop_at == at)
+            {
+                self.archived.remove(&k);
             }
         }
 
@@ -1681,6 +1841,7 @@ impl Scheduler {
         shrink_map(&mut self.graphs);
         shrink_map(&mut self.graph_idempotency);
         shrink_map(&mut self.graph_keys);
+        shrink_map(&mut self.archived);
         for q in self.queues.values_mut() {
             shrink_map(&mut q.key_blocked);
             shrink_map(&mut q.key_active);
@@ -1719,6 +1880,11 @@ impl Scheduler {
             std::mem::take(&mut self.deleted_graphs)
                 .into_iter()
                 .map(Change::DeleteGraph),
+        );
+        out.extend(
+            std::mem::take(&mut self.new_archived)
+                .into_iter()
+                .map(|r| Change::ArchiveKey(Box::new(r))),
         );
         let clock = self.clock;
         for id in std::mem::take(&mut self.dirty_graphs) {
@@ -1954,6 +2120,7 @@ struct NewTask {
     payload: Value,
     concurrency_key: Option<String>,
     idempotency_key: Option<String>,
+    idempotency_ttl_ms: Option<u64>,
     priority: u8,
     max_attempts: Option<u32>,
     start_deadline: Option<Instant>,
@@ -2005,6 +2172,11 @@ fn validate_config(config: &QueueConfig) -> Result<(), Error> {
         return Err(Error::Invalid(
             "max_running, max_per_key and lease_ms must be greater than 0".into(),
         ));
+    }
+    if config.idempotency_ttl_ms > MAX_IDEMPOTENCY_TTL_MS {
+        return Err(Error::Invalid(format!(
+            "idempotency_ttl_ms must be at most {MAX_IDEMPOTENCY_TTL_MS} (400 days)"
+        )));
     }
     Ok(())
 }

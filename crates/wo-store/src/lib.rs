@@ -8,7 +8,7 @@ mod postgres;
 
 use std::future::Future;
 
-use wo_core::{Change, GraphRecord, QueueConfig, TaskRecord};
+use wo_core::{Change, GraphRecord, KeyRecord, QueueConfig, TaskRecord};
 
 pub use postgres::PgStore;
 
@@ -37,6 +37,27 @@ pub enum StoreError {
 pub trait Store: Send + Sync + 'static {
     fn load(&self) -> impl Future<Output = Result<Snapshot, StoreError>> + Send;
     fn apply(&self, changes: &[Change]) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    /// The archived idempotency keys of removed tasks among `keys` (queue, key, has a plan),
+    /// leaving out those expired by `now_ms`.
+    fn find_keys(
+        &self,
+        keys: Vec<(String, String, bool)>,
+        now_ms: u64,
+    ) -> impl Future<Output = Result<Vec<KeyRecord>, StoreError>> + Send {
+        let _ = (keys, now_ms);
+        async { Ok(Vec::new()) }
+    }
+
+    /// Deletes up to `limit` archived keys that expired by `now_ms`; returns how many.
+    fn purge_keys(
+        &self,
+        now_ms: u64,
+        limit: u32,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send {
+        let _ = (now_ms, limit);
+        async { Ok(0) }
+    }
 }
 
 /// Merges a sequence of changes into the minimal equivalent batch: the last snapshot of each
@@ -46,6 +67,7 @@ pub fn coalesce(changes: Vec<Change>) -> Vec<Change> {
     let mut queues: HashMap<String, QueueConfig> = HashMap::new();
     let mut tasks: HashMap<uuid::Uuid, Option<Box<TaskRecord>>> = HashMap::new();
     let mut graphs: HashMap<uuid::Uuid, Option<Box<GraphRecord>>> = HashMap::new();
+    let mut keys: HashMap<(String, String, bool), Box<KeyRecord>> = HashMap::new();
     let mut order = Vec::new();
     let mut graph_order = Vec::new();
     for c in changes {
@@ -77,6 +99,9 @@ pub fn coalesce(changes: Vec<Change>) -> Vec<Change> {
                 }
                 graphs.insert(id, None);
             }
+            Change::ArchiveKey(r) => {
+                keys.insert((r.queue.clone(), r.key.clone(), r.graph), r);
+            }
         }
     }
     let mut out: Vec<Change> = queues
@@ -99,5 +124,6 @@ pub fn coalesce(changes: Vec<Change>) -> Vec<Change> {
         }
     }
     out.extend(upserts);
+    out.extend(keys.into_values().map(Change::ArchiveKey));
     out
 }

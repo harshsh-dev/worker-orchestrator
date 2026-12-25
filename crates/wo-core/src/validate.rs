@@ -48,6 +48,15 @@ pub(crate) fn submit(req: &SubmitRequest) -> Result<(), Error> {
             )));
         }
     }
+    if req
+        .idempotency_ttl_ms
+        .is_some_and(|ttl| ttl > crate::model::MAX_IDEMPOTENCY_TTL_MS)
+    {
+        return Err(Error::Invalid(format!(
+            "idempotency_ttl_ms must be at most {} (400 days)",
+            crate::model::MAX_IDEMPOTENCY_TTL_MS
+        )));
+    }
     if let Some(trace) = &req.trace_context {
         text("trace_context", trace)?;
     }

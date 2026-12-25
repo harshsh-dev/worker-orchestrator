@@ -224,6 +224,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         lease_ms: 10_000,
         max_attempts: 3,
         retry_backoff_ms: 500,
+        ..QueueConfig::default()
     };
     loop {
         match client.configure_queue(&cfg.queue, &queue_config).await {

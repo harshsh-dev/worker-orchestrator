@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, mpsc, oneshot};
-use wo_core::{Change, Event, LeasedTask, RunRef, Scheduler, TaskId, TaskView};
+use wo_core::{Change, Event, KeyRecord, LeasedTask, RunRef, Scheduler, TaskId, TaskView};
 use wo_store::{Store, StoreError, coalesce};
 
 use crate::history;
@@ -18,6 +18,23 @@ use crate::metrics::Metrics;
 const DURABLE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Most changes merged into one database transaction.
 const MAX_BATCH_CHANGES: usize = 20_000;
+/// Longest a submit waits for the store to look up an idempotency key.
+const KEY_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Shortest time archived idempotency keys stay in memory with a store: longer than a
+/// change takes from the scheduler to a commit, so a key is always in one or the other.
+const MIN_ARCHIVE_HOLD: Duration = Duration::from_secs(60);
+/// How often expired idempotency keys are deleted from the store, and how many at a time.
+const PURGE_EVERY: Duration = Duration::from_secs(60);
+const PURGE_BATCH: u32 = 10_000;
+
+/// Most idempotency keys looked up in one query.
+const MAX_KEY_LOOKUPS: usize = 1_000;
+
+/// An idempotency key (queue, key, has a plan) to look up, and where to send the answer.
+type KeyQuery = (
+    (String, String, bool),
+    oneshot::Sender<Result<Option<KeyRecord>, ()>>,
+);
 
 pub struct Inner {
     pub sched: Scheduler,
@@ -65,6 +82,8 @@ pub struct AppState {
     committed: Arc<AtomicU64>,
     /// Set once another orchestrator has taken over the database.
     replaced: Arc<AtomicBool>,
+    /// Looks up idempotency keys the scheduler no longer holds; `None` in in-memory mode.
+    keys: Option<mpsc::UnboundedSender<KeyQuery>>,
     /// Woken whenever capacity or ready work may have changed, so long-polling workers re-check.
     pub work_changed: Arc<Notify>,
     pub metrics: Arc<Metrics>,
@@ -82,6 +101,7 @@ impl AppState {
             // Without a store there is nothing to wait for.
             committed: Arc::new(AtomicU64::new(u64::MAX)),
             replaced: Arc::default(),
+            keys: None,
             work_changed: Arc::new(Notify::new()),
             metrics: Arc::new(Metrics::new()),
         })
@@ -89,7 +109,14 @@ impl AppState {
 
     /// Durable mode: every change is written to `store` by one background writer that
     /// merges concurrent changes into a single transaction (group commit).
-    pub fn with_store<S: Store>(sched: Scheduler, store: S) -> Arc<Self> {
+    ///
+    /// Idempotency keys of removed tasks stay in memory only briefly; after that the store
+    /// answers for them, and expired ones are deleted from it in the background.
+    pub fn with_store<S: Store + Clone>(mut sched: Scheduler, store: S) -> Arc<Self> {
+        sched.hold_archived_keys_for(sched.retention().max(MIN_ARCHIVE_HOLD));
+        let (keys, queries) = mpsc::unbounded_channel();
+        tokio::spawn(find_keys(store.clone(), queries));
+        tokio::spawn(purge_keys(store.clone()));
         let (tx, rx) = mpsc::unbounded_channel();
         let metrics = Arc::new(Metrics::new());
         // Everything restored from the store is committed.
@@ -112,6 +139,7 @@ impl AppState {
             persist: Some(tx),
             committed,
             replaced,
+            keys: Some(keys),
             work_changed,
             metrics,
         })
@@ -131,6 +159,30 @@ impl AppState {
         }
         let committed = self.committed.load(Ordering::Acquire);
         self.run(|inner, now| inner.sched.poll_submitted(queue, max, committed, now))
+    }
+
+    /// The archived record of an idempotency key whose task was removed, if the scheduler no
+    /// longer holds the key but the store does. `Ok(None)` means the key is free or still in
+    /// memory, so the submit goes to the scheduler, which then decides.
+    pub async fn archived_key(
+        &self,
+        queue: &str,
+        key: &str,
+        graph: bool,
+    ) -> Result<Option<KeyRecord>, NotDurable> {
+        let Some(keys) = &self.keys else {
+            return Ok(None);
+        };
+        if self.run(|inner, now| inner.sched.knows_key(queue, key, graph, now)) {
+            return Ok(None);
+        }
+        let (tx, rx) = oneshot::channel();
+        keys.send(((queue.to_owned(), key.to_owned(), graph), tx))
+            .map_err(|_| NotDurable)?;
+        match tokio::time::timeout(KEY_LOOKUP_TIMEOUT, rx).await {
+            Ok(Ok(Ok(found))) => Ok(found),
+            _ => Err(NotDurable),
+        }
     }
 
     /// True once another orchestrator owns the database: nothing done here is kept.
@@ -246,6 +298,63 @@ impl AppState {
     pub async fn flush(&self) -> Result<(), NotDurable> {
         self.run_durable(|_, _| ()).await
     }
+}
+
+/// Looks up idempotency keys for submits: everything asked since the last query goes into
+/// one query, so many concurrent submits cost one round trip.
+async fn find_keys<S: Store>(store: S, mut queries: mpsc::UnboundedReceiver<KeyQuery>) {
+    while let Some(first) = queries.recv().await {
+        let mut batch = vec![first];
+        while batch.len() < MAX_KEY_LOOKUPS {
+            match queries.try_recv() {
+                Ok(q) => batch.push(q),
+                Err(_) => break,
+            }
+        }
+        let wanted = batch.iter().map(|(k, _)| k.clone()).collect();
+        match store.find_keys(wanted, unix_ms()).await {
+            Ok(found) => {
+                let mut found: HashMap<_, _> = found
+                    .into_iter()
+                    .map(|r| ((r.queue.clone(), r.key.clone(), r.graph), r))
+                    .collect();
+                for (k, tx) in batch {
+                    let _ = tx.send(Ok(found.remove(&k)));
+                }
+            }
+            Err(err) => {
+                tracing::error!(%err, "cannot look up idempotency keys");
+                for (_, tx) in batch {
+                    let _ = tx.send(Err(()));
+                }
+            }
+        }
+    }
+}
+
+/// Deletes expired idempotency keys from the store, a batch at a time.
+async fn purge_keys<S: Store>(store: S) {
+    let mut interval = tokio::time::interval(PURGE_EVERY);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        loop {
+            match store.purge_keys(unix_ms(), PURGE_BATCH).await {
+                Ok(n) if n >= u64::from(PURGE_BATCH) => tokio::task::yield_now().await,
+                Ok(_) => break,
+                Err(err) => {
+                    tracing::warn!(%err, "cannot delete expired idempotency keys");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// The single store writer. Takes everything queued since its last write, merges it and

@@ -72,6 +72,9 @@ class Task:
     blocks: List[Dict[str, Any]] = field(default_factory=list)
     #: False if the idempotency key matched an earlier task, which is returned instead.
     created: bool = True
+    #: True if that earlier task was already removed: its state is final, but its result,
+    #: error and blocks are no longer kept.
+    archived: bool = False
 
     @property
     def done(self) -> bool:
@@ -88,6 +91,7 @@ class Task:
             error=v.get("error"),
             blocks=v.get("blocks") or [],
             created=v.get("created", True),
+            archived=v.get("archived", False),
         )
 
 
@@ -122,8 +126,8 @@ class Client:
 
     def configure_queue(self, name: str, **config: int) -> Dict[str, int]:
         """Creates or replaces a queue's settings: ``max_running``, ``max_per_key``,
-        ``lease_ms``, ``max_attempts``, ``retry_backoff_ms``. What is left out gets its
-        default."""
+        ``lease_ms``, ``max_attempts``, ``retry_backoff_ms``, ``idempotency_ttl_ms``. What is
+        left out gets its default."""
         return self._call("PUT", f"/v1/queues/{quote(name, safe='')}", config)
 
     def queues(self) -> List[Dict[str, Any]]:
@@ -138,6 +142,7 @@ class Client:
         on_failure: Optional[Step] = None,
         concurrency_key: Optional[str] = None,
         idempotency_key: Optional[str] = None,
+        idempotency_ttl_ms: Optional[int] = None,
         priority: int = 0,
         max_attempts: Optional[int] = None,
         start_deadline_ms: Optional[int] = None,
@@ -151,8 +156,13 @@ class Client:
         :attr:`Context.failure`. The task still ends as failed or cancelled.
 
         Connection problems are retried. That cannot create a second task: without an
-        ``idempotency_key`` a random one is used.
+        ``idempotency_key`` a random one is used, kept only as long as the task.
+
+        ``idempotency_ttl_ms``: how long after the task finished its key still returns it,
+        instead of the queue's setting (7 days by default).
         """
+        if not idempotency_key and idempotency_ttl_ms is None:
+            idempotency_ttl_ms = 0  # a random key only makes retries safe
         body = {
             "queue": queue,
             "payload": payload,
@@ -160,6 +170,7 @@ class Client:
             "on_failure": None if on_failure is None else _step(on_failure),
             "concurrency_key": concurrency_key,
             "idempotency_key": idempotency_key or str(uuid.uuid4()),
+            "idempotency_ttl_ms": idempotency_ttl_ms,
             "priority": priority,
             "max_attempts": max_attempts,
             "start_deadline_ms": start_deadline_ms,

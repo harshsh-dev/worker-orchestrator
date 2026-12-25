@@ -178,3 +178,41 @@ class SdkTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SubmitBodyTest(unittest.TestCase):
+    """What submit sends, checked against a stand-in server."""
+
+    def test_random_keys_are_kept_only_with_the_task(self):
+        import http.server
+        import json
+
+        bodies = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                bodies.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                out = json.dumps({"id": "t", "queue": "q", "state": "queued", "attempt": 0}).encode()
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        client = Client(f"http://127.0.0.1:{server.server_address[1]}")
+        self.addCleanup(client.close)
+
+        client.submit("q")
+        client.submit("q", idempotency_key="pay-1")
+        client.submit("q", idempotency_key="pay-2", idempotency_ttl_ms=60_000)
+        random, mine, ttl = bodies
+        self.assertTrue(random["idempotency_key"])
+        self.assertEqual(random["idempotency_ttl_ms"], 0)
+        self.assertNotIn("idempotency_ttl_ms", mine)
+        self.assertEqual(ttl["idempotency_ttl_ms"], 60_000)
