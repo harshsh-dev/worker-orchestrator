@@ -1403,3 +1403,129 @@ fn a_block_timeout_overrides_the_task_default() {
     assert_eq!(v.state, TaskState::Failed);
     assert!(v.error.unwrap().contains("timeout_ms (300 ms)"));
 }
+
+mod timers {
+    use super::*;
+
+    fn sched() -> (Scheduler, Instant) {
+        let mut s = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
+        s.configure_queue("q", QueueConfig::default()).unwrap();
+        (s, Instant::now())
+    }
+
+    fn at(t0: Instant, ms: u64) -> Instant {
+        t0 + Duration::from_millis(ms)
+    }
+
+    fn task(plan: Step, delay_ms: Option<u64>) -> SubmitRequest {
+        SubmitRequest {
+            queue: "q".into(),
+            plan: Some(plan),
+            delay_ms,
+            ..SubmitRequest::default()
+        }
+    }
+
+    fn names(leased: &[LeasedTask]) -> Vec<&str> {
+        leased.iter().filter_map(|t| t.block.as_deref()).collect()
+    }
+
+    fn done(s: &mut Scheduler, t: &LeasedTask, now: Instant) {
+        s.complete(
+            t.id,
+            t.lease_token,
+            Outcome::Success { result: json!(1) },
+            now,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_delayed_task_starts_its_blocks_later() {
+        let (mut s, t0) = sched();
+        let plan = Step::Sequence(vec![block("a"), block("b")]);
+        let id = s.submit(task(plan, Some(500)), t0).unwrap().0.id;
+        assert_eq!(s.get(id).unwrap().state, TaskState::Sleeping);
+        assert!(s.poll("q", 10, t0).is_empty());
+        assert_eq!(s.queue_stats()[0].sleeping, 1);
+
+        let mut db = Fake::default();
+        db.apply(s.drain_changes());
+        let mut s = db.restore(t0);
+        assert_eq!(s.queue_stats()[0].sleeping, 1, "restored asleep");
+        s.tick(at(t0, 499));
+        assert!(s.poll("q", 10, at(t0, 499)).is_empty());
+        s.tick(at(t0, 500));
+        assert_eq!(s.queue_stats()[0].sleeping, 0);
+        let a = s.poll("q", 10, at(t0, 500));
+        assert_eq!(names(&a), ["a"]);
+        done(&mut s, &a[0], at(t0, 510));
+        let b = s.poll("q", 10, at(t0, 510));
+        done(&mut s, &b[0], at(t0, 520));
+        assert_eq!(s.get(id).unwrap().state, TaskState::Succeeded);
+    }
+
+    #[test]
+    fn a_block_delay_counts_from_when_the_block_would_start() {
+        let (mut s, t0) = sched();
+        let wait = Step::Block(BlockSpec {
+            name: "b".into(),
+            delay_ms: Some(300),
+            ..BlockSpec::default()
+        });
+        let id = s
+            .submit(task(Step::Sequence(vec![block("a"), wait]), None), t0)
+            .unwrap()
+            .0
+            .id;
+        let a = s.poll("q", 10, t0);
+        done(&mut s, &a[0], at(t0, 100));
+        let view = s.get(id).unwrap();
+        assert_eq!(view.state, TaskState::Running);
+        let b_run = view.blocks.unwrap()[1].run_id.unwrap();
+        assert_eq!(s.get(b_run).unwrap().state, TaskState::Sleeping);
+        s.tick(at(t0, 399));
+        assert!(s.poll("q", 10, at(t0, 399)).is_empty());
+        s.tick(at(t0, 400));
+        assert_eq!(names(&s.poll("q", 10, at(t0, 400))), ["b"]);
+    }
+
+    #[test]
+    fn a_block_can_sleep_and_its_task_waits_for_it() {
+        let (mut s, t0) = sched();
+        let id = s.submit(task(block("a"), None), t0).unwrap().0.id;
+        let a = s.poll("q", 10, t0).pop().unwrap();
+        s.sleep(a.id, a.lease_token, "wait", 1_000, t0).unwrap();
+        assert_eq!(s.get(id).unwrap().state, TaskState::Running);
+        s.tick(at(t0, 1_000));
+        let again = s.poll("q", 10, at(t0, 1_000)).pop().unwrap();
+        assert_eq!((again.id, again.attempt), (a.id, 1));
+        done(&mut s, &again, at(t0, 1_001));
+        assert_eq!(s.get(id).unwrap().state, TaskState::Succeeded);
+    }
+
+    #[test]
+    fn cancelling_a_delayed_task_or_a_sleeping_block() {
+        let (mut s, t0) = sched();
+        let late = s.submit(task(block("a"), Some(1_000)), t0).unwrap().0.id;
+        s.cancel(late, t0).unwrap();
+        assert_eq!(s.get(late).unwrap().state, TaskState::Cancelled);
+        assert_eq!(s.queue_stats()[0].sleeping, 0);
+        s.tick(at(t0, 1_000));
+        assert!(s.poll("q", 10, at(t0, 1_000)).is_empty());
+
+        let on_failure = SubmitRequest {
+            on_failure: Some(block("undo")),
+            ..task(block("b"), None)
+        };
+        let id = s.submit(on_failure, t0).unwrap().0.id;
+        let b = s.poll("q", 10, t0).pop().unwrap();
+        s.sleep(b.id, b.lease_token, "wait", 60_000, t0).unwrap();
+        s.cancel(id, t0).unwrap();
+        assert_eq!(
+            names(&s.poll("q", 10, t0)),
+            ["undo"],
+            "the sleeping block had run, so the failure steps run"
+        );
+    }
+}

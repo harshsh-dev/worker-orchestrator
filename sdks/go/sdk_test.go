@@ -200,6 +200,63 @@ func TestAHungAttemptTimesOutAlthoughItHeartbeats(t *testing.T) {
 	}
 }
 
+func TestASleepFreesTheWorkerAndResumesAfterIt(t *testing.T) {
+	ctx, client, w := setup(t)
+	var mu sync.Mutex
+	runs, charges := 0, 0
+	w.On(w.queue, func(ctx context.Context, e *Execution) (any, error) {
+		mu.Lock()
+		runs++
+		mu.Unlock()
+		if _, err := SubBlock(ctx, e, "charge", func(string) (string, error) {
+			mu.Lock()
+			charges++
+			mu.Unlock()
+			return "ok", nil
+		}); err != nil {
+			return nil, err
+		}
+		if err := e.Sleep(ctx, "cool-down", 1500*time.Millisecond); err != nil {
+			return nil, err
+		}
+		return e.Attempt, nil
+	})
+	start(t, w)
+	started := time.Now()
+	task, err := client.Run(ctx, Request{Queue: w.queue})
+	check(t, err)
+	for !task.State.Done() {
+		time.Sleep(50 * time.Millisecond)
+		task, err = client.Get(ctx, task.ID)
+		check(t, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if string(task.Result) != "1" || runs != 2 || charges != 1 || time.Since(started) < 1500*time.Millisecond {
+		t.Fatal(string(task.Result), runs, charges, time.Since(started))
+	}
+}
+
+func TestADelayedTaskWaitsAsSleeping(t *testing.T) {
+	ctx, client, w := setup(t)
+	w.On(w.queue, func(context.Context, *Execution) (any, error) { return "ran", nil })
+	start(t, w)
+	started := time.Now()
+	task, err := client.Submit(ctx, Request{Queue: w.queue, DelayMs: 1000})
+	check(t, err)
+	if task.State != Sleeping {
+		t.Fatal(task.State)
+	}
+	for !task.State.Done() {
+		time.Sleep(50 * time.Millisecond)
+		task, err = client.Get(ctx, task.ID)
+		check(t, err)
+	}
+	if string(task.Result) != `"ran"` || time.Since(started) < time.Second {
+		t.Fatal(string(task.Result), time.Since(started))
+	}
+}
+
 func TestCancelReachesTheHandler(t *testing.T) {
 	ctx, client, w := setup(t)
 	started, stopped := make(chan struct{}), make(chan struct{})

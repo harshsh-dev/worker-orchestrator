@@ -131,6 +131,47 @@ public final class Context {
         return Json.read(client.mapper, saved.get(name), type, "sub-block " + name);
     }
 
+    /**
+     * Sleeps durably, holding no worker: the orchestrator ends this attempt and runs the handler
+     * again from the start once the time is up, also across restarts of the orchestrator or the
+     * worker. Throws {@link SleepingException}; let it pass.
+     *
+     * <p>When the handler runs again this sleep is recorded under {@code name} and returns at once,
+     * so put work that must not repeat before it into sub-blocks. Names are shared with sub-blocks.
+     * A sleep does not use up an attempt, and the execution keeps its concurrency key while it
+     * sleeps.
+     */
+    public void sleep(String name, Duration duration) {
+        if (saved.containsKey(name)) {
+            return;
+        }
+        ObjectNode body = client.mapper.createObjectNode()
+                .put("name", name)
+                .put("duration_ms", Math.max(1, duration.toMillis()));
+        long backoff = 100;
+        for (int attempt = 1; ; attempt++) {
+            try {
+                post("sleep", body);
+                break;
+            } catch (OrchestratorException e) {
+                // Also a lost answer to an earlier try that did put it to sleep.
+                if (e.leaseLost()) {
+                    break;
+                }
+                if (e.rejected()) {
+                    throw new FatalException("sleep " + name + " was refused: " + e.getMessage(), e);
+                }
+                if (attempt == 5 || Thread.currentThread().isInterrupted()) {
+                    throw e;
+                }
+            }
+            Client.sleep(backoff);
+            backoff *= 2;
+        }
+        lose();
+        throw new SleepingException();
+    }
+
     private void save(String name, JsonNode output) {
         ObjectNode body = client.mapper.createObjectNode().put("name", name);
         body.set("output", output);

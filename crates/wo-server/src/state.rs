@@ -268,13 +268,17 @@ impl AppState {
                         answers.extend(txs.into_iter().map(|tx| (tx, view.clone())));
                     }
                 }
-                Event::Submitted { .. } | Event::Requeued { .. } | Event::LeaseExpired { .. } => {
+                Event::Submitted { .. }
+                | Event::Requeued { .. }
+                | Event::LeaseExpired { .. }
+                | Event::Woke { .. } => {
                     wake_pollers = true;
                 }
                 Event::Started { .. }
                 | Event::Retrying { .. }
                 | Event::Checkpointed { .. }
-                | Event::TimedOut { .. } => {}
+                | Event::TimedOut { .. }
+                | Event::Sleeping { .. } => {}
             }
         }
         drop(inner);

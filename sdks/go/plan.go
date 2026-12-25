@@ -29,6 +29,9 @@ func MaxDurationMs(ms int64) BlockOption {
 	return func(b map[string]any) { b["max_duration_ms"] = ms }
 }
 
+// DelayMs makes the block wait this long before it starts, holding nothing.
+func DelayMs(ms int64) BlockOption { return func(b map[string]any) { b["delay_ms"] = ms } }
+
 // Priority from 0 to 255; higher runs first.
 func Priority(p uint8) BlockOption { return func(b map[string]any) { b["priority"] = p } }
 

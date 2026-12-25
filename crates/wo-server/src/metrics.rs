@@ -30,6 +30,8 @@ pub struct Metrics {
     ready: IntGaugeVec,
     key_blocked: IntGaugeVec,
     retry_wait: IntGaugeVec,
+    sleeping: IntGaugeVec,
+    wake_lag: HistogramVec,
     tasks_in_memory: IntGauge,
     task_graphs_finished: IntCounterVec,
     task_graph_time: HistogramVec,
@@ -152,6 +154,17 @@ impl Metrics {
                 "Tasks waiting behind their concurrency key",
             ),
             retry_wait: gauge(&r, "queue_retry_wait", "Tasks waiting for retry backoff"),
+            sleeping: gauge(
+                &r,
+                "queue_sleeping",
+                "Executions and tasks waiting for a timer (delay_ms or sleep), holding no worker",
+            ),
+            wake_lag: histogram(
+                &r,
+                "timer_wake_lag_seconds",
+                "How late timers fire after their due time (delay_ms and sleep)",
+                &["queue"],
+            ),
             tasks_in_memory,
             task_graphs_finished: counter(
                 &r,
@@ -217,6 +230,11 @@ impl Metrics {
             Event::LeaseExpired { queue, .. } => {
                 self.lease_expired.with_label_values(&[queue]).inc()
             }
+            Event::Woke { queue, lag, .. } => self
+                .wake_lag
+                .with_label_values(&[queue.as_str()])
+                .observe(lag.as_secs_f64()),
+            Event::Sleeping { .. } => {}
             Event::TimedOut { run, queue, total } => self
                 .timeouts
                 .with_label_values(&[
@@ -291,6 +309,7 @@ impl Metrics {
             self.retry_wait
                 .with_label_values(&q)
                 .set(to_i64(s.retry_wait));
+            self.sleeping.with_label_values(&q).set(to_i64(s.sleeping));
         }
         self.tasks_in_memory.set(to_i64(tasks_in_memory));
     }

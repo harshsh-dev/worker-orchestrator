@@ -59,6 +59,32 @@ pub fn log(event: &Event) {
                 "activity will be retried"
             );
         }
+        Event::Sleeping {
+            run,
+            queue,
+            duration,
+        } => {
+            let duration_ms = duration.as_millis() as u64;
+            activity!(
+                info,
+                run,
+                queue,
+                "sleeping",
+                duration_ms,
+                "the activity sleeps; no worker is held"
+            );
+        }
+        Event::Woke { run, queue, lag } => {
+            let lag_ms = lag.as_millis() as u64;
+            activity!(
+                info,
+                run,
+                queue,
+                "woke",
+                lag_ms,
+                "timer fired; the activity is queued"
+            );
+        }
         Event::TimedOut { run, queue, total } => activity!(
             warn,
             run,

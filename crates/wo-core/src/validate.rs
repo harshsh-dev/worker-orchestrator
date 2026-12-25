@@ -6,7 +6,7 @@
 use serde_json::Value;
 
 use crate::error::Error;
-use crate::model::{MAX_TIMEOUT_MS, Outcome, SubmitRequest};
+use crate::model::{MAX_DELAY_MS, MAX_TIMEOUT_MS, Outcome, SubmitRequest};
 use crate::plan::Step;
 
 /// Longest idempotency key. The key is in a unique index together with the queue name,
@@ -45,8 +45,26 @@ fn limit(what: &str, ms: Option<u64>) -> Result<(), Error> {
     }
 }
 
+/// A delay or sleep must be between 1 ms and [`MAX_DELAY_MS`].
+pub(crate) fn delay(what: &str, ms: Option<u64>) -> Result<(), Error> {
+    match ms {
+        Some(ms) if ms == 0 || ms > MAX_DELAY_MS => Err(Error::Invalid(format!(
+            "{what} must be between 1 and {MAX_DELAY_MS} (365 days)"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn submit(req: &SubmitRequest) -> Result<(), Error> {
     json("payload", &req.payload)?;
+    delay("delay_ms", req.delay_ms)?;
+    if let (Some(delay), Some(deadline)) = (req.delay_ms, req.start_deadline_ms)
+        && delay >= deadline
+    {
+        return Err(Error::Invalid(
+            "delay_ms must be shorter than start_deadline_ms, or the task could never start".into(),
+        ));
+    }
     limit("timeout_ms", req.timeout_ms)?;
     limit("max_duration_ms", req.max_duration_ms)?;
     if let Some(key) = &req.concurrency_key {
@@ -83,6 +101,7 @@ pub(crate) fn plan(step: &Step) -> Result<(), Error> {
             json("block payload", &b.payload)?;
             limit("block timeout_ms", b.timeout_ms)?;
             limit("block max_duration_ms", b.max_duration_ms)?;
+            delay("block delay_ms", b.delay_ms)?;
             if let Some(key) = &b.concurrency_key {
                 text("block concurrency_key", key)?;
             }

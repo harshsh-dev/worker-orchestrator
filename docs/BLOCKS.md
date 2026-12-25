@@ -149,6 +149,38 @@ timeout (within 100 ms) is still accepted. Deadlines are stored with the executi
 `wo_task_timeouts_total{queue,block,kind}` counts them (`kind` is `attempt` or `total`; `block` is the queue for a task without a plan). Time spent waiting to
 start is limited by `start_deadline_ms` instead.
 
+## Timers: delayed start and durable sleep
+
+Long waits (a cool-down, polling a slow system, "try again tomorrow") do not need a worker thread that
+sleeps and is lost on a restart.
+
+- **`delay_ms`** on a submit starts the task that long after the submit; with a plan, the whole task
+  waits. On a block it waits that long after the block would have started. The task or block shows
+  `sleeping` meanwhile and holds nothing: no worker, no permit, and no concurrency key, so other tasks of
+  the key run first. It must be shorter than `start_deadline_ms`.
+- **`ctx.sleep(name, duration)`** in a handler (Go: `e.Sleep(ctx, name, d)`, then return the error it gives)
+  records the sleep under `name`, ends the lease and frees the worker. When the time is up the execution
+  is queued again and the handler runs from the start; this time the sleep returns at once. Put work that
+  must not repeat before the sleep into sub-blocks: they are skipped the same way. Names are shared with
+  sub-blocks.
+
+```python
+def remind(ctx):
+    ctx.sub_block("send", lambda key: mail.send(ctx.input, key))
+    ctx.sleep("wait-a-day", timedelta(days=1))
+    return ctx.sub_block("check", lambda key: mail.was_read(ctx.input))
+```
+
+A sleeping execution keeps its concurrency key, so the next task of the key still waits for it, and it does
+not use up an attempt: it starts again with the same attempt number, and gets a fresh `timeout_ms`.
+`max_duration_ms` keeps counting while it sleeps; a sleep that would end after it fails the execution at
+once. Cancelling a sleeping execution ends it at once.
+
+Wake-up times are stored with the execution, so sleeps and delays survive restarts of the orchestrator
+and of the workers. The reaper fires timers within about 100 ms of their time:
+`wo_timer_wake_lag_seconds{queue}` shows how late, and `wo_queue_sleeping{queue}` how many are waiting.
+A delay or sleep is at most 365 days.
+
 ## Sub-blocks: checkpoints, resume, fencing and idempotency
 
 ```rust

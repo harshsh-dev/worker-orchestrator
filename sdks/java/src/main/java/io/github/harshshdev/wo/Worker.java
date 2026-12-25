@@ -243,6 +243,9 @@ public final class Worker implements AutoCloseable {
             }
             JsonNode result = Json.write(mapper, handler.handle(ctx), "the result of " + name);
             return mapper.createObjectNode().put("status", "success").set("result", result);
+        } catch (SleepingException e) {
+            LOG.log(Level.DEBUG, name + " sleeps (task " + ctx.taskId() + "); the worker is free");
+            return null;
         } catch (LeaseLostException e) {
             return null;
         } catch (Throwable e) {

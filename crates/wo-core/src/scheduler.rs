@@ -22,8 +22,8 @@ use uuid::Uuid;
 use crate::error::Error;
 use crate::model::{
     BlockView, Change, Checkpoint, FailedBlock, Failure, GraphRecord, KeyRecord, LeasedTask,
-    MAX_IDEMPOTENCY_TTL_MS, Outcome, QueueConfig, QueueStats, SubmitRequest, TaskId, TaskRecord,
-    TaskState, TaskView, Timeouts,
+    MAX_IDEMPOTENCY_TTL_MS, Outcome, QueueConfig, QueueStats, SleepAck, SubmitRequest, TaskId,
+    TaskRecord, TaskState, TaskView, Timeouts,
 };
 use crate::packed::Packed;
 use crate::plan::{Actions, BlockState, Graph, NodeStatus, Step};
@@ -82,6 +82,19 @@ pub enum Event {
         run_time: Option<Duration>,
         total_time: Duration,
     },
+    /// An execution went to sleep (its handler called `sleep`) for `duration`.
+    Sleeping {
+        run: RunRef,
+        queue: String,
+        duration: Duration,
+    },
+    /// A timer fired: a sleeping execution, or a delayed task, is ready to run. `lag` is
+    /// how late after its due time.
+    Woke {
+        run: RunRef,
+        queue: String,
+        lag: Duration,
+    },
     /// A multi-block task reached a terminal state.
     TaskFinished {
         id: TaskId,
@@ -132,6 +145,8 @@ struct Task {
     checkpoints: Vec<Checkpoint>,
     /// Time limits; boxed because most tasks have none.
     limits: Option<Box<Limits>>,
+    /// While sleeping: when it wakes up.
+    wake_at: Option<Instant>,
     /// See `Task::compact`.
     compacted: bool,
 }
@@ -264,6 +279,7 @@ impl Task {
             block: self.block.clone(),
             checkpoints: self.checkpoints.clone(),
             timeouts: self.limits.as_ref().map(|l| l.record(clock)),
+            wake_at_ms: self.wake_at.map(|t| clock.ms_of(t)),
         }
     }
 
@@ -300,6 +316,7 @@ impl Task {
             block: r.block,
             checkpoints: r.checkpoints,
             limits: r.timeouts.map(|t| Limits::from_record(t, clock)),
+            wake_at: r.wake_at_ms.map(|ms| clock.instant_of(ms)),
             compacted: false,
         }
     }
@@ -314,6 +331,11 @@ impl Task {
 
     fn ready_key(&self) -> ReadyKey {
         (Reverse(self.priority), self.seq, self.ord, self.id)
+    }
+
+    /// True once a worker took the execution: it then holds its key slot until it ends.
+    fn has_run(&self) -> bool {
+        self.attempt > 0 || !self.checkpoints.is_empty()
     }
 }
 
@@ -331,6 +353,8 @@ struct QueueState {
     key_active: HashMap<String, u32>,
     running: u32,
     retry_wait: usize,
+    /// Executions and multi-block tasks waiting for a timer.
+    sleeping: usize,
 }
 
 impl QueueState {
@@ -343,6 +367,7 @@ impl QueueState {
             key_active: HashMap::new(),
             running: 0,
             retry_wait: 0,
+            sleeping: 0,
         }
     }
 
@@ -378,6 +403,8 @@ pub struct Scheduler {
     deadlines: BTreeSet<(Instant, TaskId)>,
     leases: BTreeSet<(Instant, u64, TaskId)>,
     retries: BTreeSet<(Instant, TaskId)>,
+    /// Wake-up times of sleeping executions and delayed multi-block tasks.
+    timers: BTreeSet<(Instant, TaskId)>,
     finished: VecDeque<(Instant, TaskId)>,
     default_config: QueueConfig,
     retention: Duration,
@@ -446,6 +473,8 @@ struct GraphTask {
     max_attempts: Option<u32>,
     trace_context: Option<String>,
     start_deadline: Option<Instant>,
+    /// While the task waits for its `delay_ms`: when it starts.
+    wake_at: Option<Instant>,
     state: TaskState,
     created_at: Instant,
     created_at_ms: u64,
@@ -583,6 +612,7 @@ impl GraphTask {
             max_attempts: self.max_attempts,
             timeout_ms: self.timeout_ms,
             max_duration_ms: self.max_duration_ms,
+            wake_at_ms: self.wake_at.map(|t| clock.ms_of(t)),
             trace_context: self.trace_context.clone(),
             created_at_ms: self.created_at_ms,
             finished_at_ms: self.finished_at.map(|t| clock.ms_of(t)),
@@ -627,6 +657,7 @@ impl GraphTask {
             max_duration_ms: r.max_duration_ms,
             trace_context: r.trace_context,
             start_deadline: r.start_deadline_ms.map(|ms| clock.instant_of(ms)),
+            wake_at: r.wake_at_ms.map(|ms| clock.instant_of(ms)),
             state: r.state,
             created_at: clock.instant_of(r.created_at_ms),
             created_at_ms: r.created_at_ms,
@@ -707,6 +738,7 @@ impl Scheduler {
             deadlines: BTreeSet::new(),
             leases: BTreeSet::new(),
             retries: BTreeSet::new(),
+            timers: BTreeSet::new(),
             finished: VecDeque::new(),
             default_config,
             retention,
@@ -851,6 +883,7 @@ impl Scheduler {
                 start_deadline: req
                     .start_deadline_ms
                     .map(|ms| now + Duration::from_millis(ms)),
+                delay_ms: req.delay_ms,
                 timeout_ms: req.timeout_ms,
                 max_duration_ms: req.max_duration_ms,
                 trace_context: req.trace_context,
@@ -928,6 +961,7 @@ impl Scheduler {
             block: new.block,
             checkpoints: Vec::new(),
             limits: Limits::new(new.timeout_ms, new.max_duration_ms),
+            wake_at: new.delay_ms.map(|ms| now + Duration::from_millis(ms)),
             compacted: false,
         };
         if let Some(deadline) = task.start_deadline {
@@ -941,11 +975,28 @@ impl Scheduler {
             run: task.run_ref(),
             queue: task.queue.clone(),
         };
+        let wake_at = task.wake_at;
+        let queue_name = task.queue.clone();
         self.tasks.insert(id, Box::new(task));
         self.dirty.insert(id);
-        self.admit(id, now);
         self.events.push(submitted);
+        match wake_at {
+            // Delayed: admitted when its timer fires, so it holds no key slot meanwhile.
+            Some(at) => self.put_to_sleep(id, &queue_name, at),
+            None => self.admit(id, now),
+        }
         id
+    }
+
+    /// Starts the timer of an execution or multi-block task that is now `Sleeping`.
+    fn put_to_sleep(&mut self, id: TaskId, queue: &str, at: Instant) {
+        if let Some(t) = self.tasks.get_mut(&id) {
+            t.state = TaskState::Sleeping;
+        }
+        self.timers.insert((at, id));
+        if let Some(q) = self.queues.get_mut(queue) {
+            q.sleeping += 1;
+        }
     }
 
     /// Submits a multi-block task: compiles its plan and starts the first blocks.
@@ -1011,6 +1062,7 @@ impl Scheduler {
             start_deadline: req
                 .start_deadline_ms
                 .map(|ms| now + Duration::from_millis(ms)),
+            wake_at: req.delay_ms.map(|ms| now + Duration::from_millis(ms)),
             state: TaskState::Queued,
             created_at: now,
             created_at_ms: unix_ms(),
@@ -1026,9 +1078,18 @@ impl Scheduler {
             self.graph_idempotency
                 .insert((g.queue.clone(), key.clone()), id);
         }
+        let (wake_at, queue) = (g.wake_at, g.queue.clone());
         self.graphs.insert(id, Box::new(g));
         self.dirty_graphs.insert(id);
-        self.admit_graph(id, now);
+        match wake_at {
+            Some(at) => {
+                if let Some(g) = self.graphs.get_mut(&id) {
+                    g.state = TaskState::Sleeping;
+                }
+                self.put_to_sleep(id, &queue, at);
+            }
+            None => self.admit_graph(id, now),
+        }
         self.pump(now);
         let view = self
             .graphs
@@ -1167,6 +1228,7 @@ impl Scheduler {
                 max_attempts: spec.max_attempts.or(g.max_attempts),
                 // The task's start deadline applies to the blocks it starts with.
                 start_deadline: g.start_deadline,
+                delay_ms: spec.delay_ms,
                 timeout_ms: spec.timeout_ms.or(g.timeout_ms),
                 max_duration_ms: spec.max_duration_ms.or(g.max_duration_ms),
                 trace_context: g.trace_context.clone(),
@@ -1217,6 +1279,12 @@ impl Scheduler {
         let Some(g) = self.graphs.get_mut(&id) else {
             return;
         };
+        if g.state == TaskState::Sleeping
+            && let Some(q) = self.queues.get_mut(&g.queue)
+        {
+            q.sleeping = q.sleeping.saturating_sub(1);
+        }
+        g.wake_at = None;
         g.state = state;
         g.finished_at = Some(now);
         self.dirty_graphs.insert(id);
@@ -1376,6 +1444,8 @@ impl Scheduler {
                     l.total_deadline = l.max_duration_ms.map(|ms| now + Duration::from_millis(ms));
                 }
             }
+            // Started: a later wait (sleep, retry) is no late start.
+            task.start_deadline = None;
             self.next_token += 1;
             let token = self.next_token;
             let expires = task.lease_end(now, lease_ms);
@@ -1514,12 +1584,7 @@ impl Scheduler {
         output: Value,
         now: Instant,
     ) -> Result<CheckpointAck, Error> {
-        if name.is_empty() || name.len() > 128 {
-            return Err(Error::Invalid(
-                "sub-block name must be 1-128 characters".into(),
-            ));
-        }
-        validate::text("sub-block name", name)?;
+        check_sub_block_name(name)?;
         validate::json("sub-block output", &output)?;
         let lease_ms = {
             let task = self.tasks.get(&id).ok_or(Error::NotFound(id))?;
@@ -1555,6 +1620,142 @@ impl Scheduler {
             self.events.push(Event::Checkpointed { queue });
         }
         Ok(ack)
+    }
+
+    /// Puts a running execution to sleep for `duration_ms`: records sub-block `name` (so the
+    /// handler, run again, skips the sleep), ends the lease and frees the worker and permit.
+    /// When the timer fires the execution is queued again and its handler runs from the
+    /// start, without using up an attempt. It keeps its concurrency key while it sleeps.
+    ///
+    /// Fenced like `checkpoint`. A cancelled execution ends as cancelled instead, and one
+    /// that would wake after its `max_duration_ms` fails.
+    pub fn sleep(
+        &mut self,
+        id: TaskId,
+        token: u64,
+        name: &str,
+        duration_ms: u64,
+        now: Instant,
+    ) -> Result<SleepAck, Error> {
+        check_sub_block_name(name)?;
+        validate::delay("sleep duration_ms", Some(duration_ms))?;
+        let at = now + Duration::from_millis(duration_ms);
+        let wake_at_ms = self.clock.ms_of(at);
+        let task = self.running_task_mut(id, token)?;
+        if task.checkpoints.iter().any(|c| c.name == name) {
+            return Err(Error::Invalid(format!(
+                "this execution already has a sub-block or sleep named {name:?}"
+            )));
+        }
+        if task.checkpoints.len() >= MAX_CHECKPOINTS {
+            return Err(Error::Invalid(format!(
+                "an execution records at most {MAX_CHECKPOINTS} sub-blocks"
+            )));
+        }
+        task.lease_token = None;
+        task.lease_expires = None;
+        let queue_name = task.queue.clone();
+        let run = task.run_ref();
+        self.dirty.insert(id);
+        if let Some(queue) = self.queues.get_mut(&queue_name) {
+            queue.running = queue.running.saturating_sub(1);
+        }
+        let Some(task) = self.tasks.get_mut(&id) else {
+            return Err(Error::NotFound(id));
+        };
+        if task.cancel_requested {
+            self.finish(id, TaskState::Cancelled, Some("cancelled".into()), now);
+            self.pump(now);
+            return Ok(SleepAck { wake_at_ms: None });
+        }
+        if let Some(l) = task.limits.as_ref().filter(|l| l.total_passed(at)) {
+            let error = format!("sleep {name:?} would end too late; {}", l.total_error());
+            self.events.push(Event::TimedOut {
+                run,
+                queue: queue_name,
+                total: true,
+            });
+            self.finish(id, TaskState::Failed, Some(error), now);
+            self.pump(now);
+            return Ok(SleepAck { wake_at_ms: None });
+        }
+        task.checkpoints.push(Checkpoint {
+            name: name.to_owned(),
+            output: serde_json::json!({ "wake_at_ms": wake_at_ms }),
+            attempt: task.attempt,
+            at_ms: unix_ms(),
+        });
+        task.wake_at = Some(at);
+        self.put_to_sleep(id, &queue_name, at);
+        self.events.push(Event::Sleeping {
+            run,
+            queue: queue_name,
+            duration: Duration::from_millis(duration_ms),
+        });
+        Ok(SleepAck {
+            wake_at_ms: Some(wake_at_ms),
+        })
+    }
+
+    /// Wakes the sleeping executions and delayed multi-block tasks that are due.
+    fn fire_timers(&mut self, now: Instant) {
+        while let Some(&(at, id)) = self.timers.first() {
+            if at > now {
+                break;
+            }
+            self.timers.pop_first();
+            let lag = now.saturating_duration_since(at);
+            if let Some(task) = self.tasks.get_mut(&id) {
+                if task.state != TaskState::Sleeping || task.wake_at != Some(at) {
+                    continue;
+                }
+                task.state = TaskState::Queued;
+                task.wake_at = None;
+                // The sleep did not use up an attempt: the next start takes the same number.
+                task.attempt = task.attempt.saturating_sub(1);
+                task.ready_since = now;
+                self.dirty.insert(id);
+                let (run, queue_name, holds) =
+                    (task.run_ref(), task.queue.clone(), task.holds_key_slot);
+                let key = task.ready_key();
+                if let Some(q) = self.queues.get_mut(&queue_name) {
+                    q.sleeping = q.sleeping.saturating_sub(1);
+                    if holds {
+                        q.ready.insert(key);
+                    }
+                }
+                if !holds {
+                    self.admit(id, now);
+                }
+                self.events.push(Event::Woke {
+                    run,
+                    queue: queue_name,
+                    lag,
+                });
+            } else if let Some(g) = self.graphs.get_mut(&id) {
+                if g.state != TaskState::Sleeping || g.wake_at != Some(at) {
+                    continue;
+                }
+                g.state = TaskState::Queued;
+                g.wake_at = None;
+                self.dirty_graphs.insert(id);
+                let queue_name = g.queue.clone();
+                if let Some(q) = self.queues.get_mut(&queue_name) {
+                    q.sleeping = q.sleeping.saturating_sub(1);
+                }
+                self.events.push(Event::Woke {
+                    run: RunRef {
+                        workflow_id: id,
+                        id,
+                        block: None,
+                        attempt: 0,
+                    },
+                    queue: queue_name,
+                    lag,
+                });
+                self.admit_graph(id, now);
+            }
+        }
     }
 
     fn schedule_retry(&mut self, id: TaskId, error: String, now: Instant) {
@@ -1609,7 +1810,7 @@ impl Scheduler {
                     .iter()
                     .flatten()
                     // An execution that is gone finished long ago.
-                    .any(|run| self.tasks.get(run).is_none_or(|t| t.attempt > 0));
+                    .any(|run| self.tasks.get(run).is_none_or(|t| t.has_run()));
                 let actions = g.graph.cancel(g.on_failure.is_some() && worked);
                 self.apply_actions(id, actions, now);
             }
@@ -1640,6 +1841,13 @@ impl Scheduler {
                     queue.retry_wait = queue.retry_wait.saturating_sub(1);
                 }
                 task.retry_at = None;
+                self.finish(id, TaskState::Cancelled, None, now);
+            }
+            TaskState::Sleeping => {
+                if let Some(queue) = self.queues.get_mut(&task.queue) {
+                    queue.sleeping = queue.sleeping.saturating_sub(1);
+                }
+                task.wake_at = None;
                 self.finish(id, TaskState::Cancelled, None, now);
             }
             TaskState::Running => {
@@ -1824,6 +2032,8 @@ impl Scheduler {
             }
         }
 
+        self.fire_timers(now);
+
         // Due retries go back to the ready set (they still hold their key slot).
         while let Some(&(at, id)) = self.retries.first() {
             if at > now {
@@ -1856,10 +2066,9 @@ impl Scheduler {
                 break;
             }
             self.deadlines.pop_first();
-            let expired = self
-                .tasks
-                .get(&id)
-                .is_some_and(|t| t.state == TaskState::Queued && t.attempt == 0);
+            let expired = self.tasks.get(&id).is_some_and(|t| {
+                t.state == TaskState::Queued && t.attempt == 0 && t.start_deadline.is_some()
+            });
             if expired {
                 self.remove_from_waiting(id);
                 self.finish(
@@ -2101,6 +2310,13 @@ impl Scheduler {
             match g.state {
                 TaskState::Queued => queued_graphs.push(g.id),
                 TaskState::Running => {}
+                TaskState::Sleeping => {
+                    s.timers.insert((g.wake_at.unwrap_or(now), g.id));
+                    s.queues
+                        .entry(g.queue.clone())
+                        .or_insert_with(|| QueueState::new(s.default_config.clone()))
+                        .sleeping += 1;
+                }
                 _ => s
                     .finished_graphs
                     .push_back((g.finished_at.unwrap_or(now), g.id)),
@@ -2181,6 +2397,19 @@ impl Scheduler {
                     }
                     queued.push(id);
                 }
+                TaskState::Sleeping => {
+                    s.timers.insert((task.wake_at.unwrap_or(now), id));
+                    if let Some(q) = s.queues.get_mut(&task.queue) {
+                        q.sleeping += 1;
+                        // Asleep mid-run: it keeps its key, as it did before the restart.
+                        if task.has_run()
+                            && let Some(key) = &task.concurrency_key
+                        {
+                            *q.key_active.entry(key.clone()).or_insert(0) += 1;
+                            task.holds_key_slot = true;
+                        }
+                    }
+                }
                 _ => {
                     s.finished.push_back((task.finished_at.unwrap_or(now), id));
                     task.compact();
@@ -2242,6 +2471,7 @@ impl Scheduler {
                 ready: q.ready.len(),
                 key_blocked: q.key_blocked_count + waiting.get(name.as_str()).unwrap_or(&0),
                 retry_wait: q.retry_wait,
+                sleeping: q.sleeping,
             })
             .collect();
         stats.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2274,6 +2504,8 @@ struct NewTask {
     priority: u8,
     max_attempts: Option<u32>,
     start_deadline: Option<Instant>,
+    /// Starts the execution `Sleeping`, for this long.
+    delay_ms: Option<u64>,
     timeout_ms: Option<u64>,
     max_duration_ms: Option<u64>,
     trace_context: Option<String>,
@@ -2302,6 +2534,15 @@ fn shrink_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
     if let Some(cap) = spare_capacity(map.len(), map.capacity()) {
         map.shrink_to(cap);
     }
+}
+
+fn check_sub_block_name(name: &str) -> Result<(), Error> {
+    if name.is_empty() || name.len() > 128 {
+        return Err(Error::Invalid(
+            "sub-block name must be 1-128 characters".into(),
+        ));
+    }
+    validate::text("sub-block name", name)
 }
 
 fn validate_name(name: &str) -> Result<(), Error> {

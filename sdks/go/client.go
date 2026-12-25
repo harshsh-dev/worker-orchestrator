@@ -99,6 +99,7 @@ const (
 	Queued    State = "queued"
 	Running   State = "running"
 	RetryWait State = "retry_wait"
+	Sleeping  State = "sleeping"
 	Succeeded State = "succeeded"
 	Failed    State = "failed"
 	Cancelled State = "cancelled"
@@ -179,6 +180,9 @@ type Request struct {
 	// from the first start. With a plan, both are defaults of its blocks.
 	TimeoutMs     int64 `json:"timeout_ms,omitempty"`
 	MaxDurationMs int64 `json:"max_duration_ms,omitempty"`
+	// DelayMs starts the task this long after the submit; until then it is sleeping and
+	// holds nothing.
+	DelayMs int64 `json:"delay_ms,omitempty"`
 	// Traceparent continues a W3C trace.
 	Traceparent string `json:"-"`
 	WaitMs      *int64 `json:"wait_ms,omitempty"`

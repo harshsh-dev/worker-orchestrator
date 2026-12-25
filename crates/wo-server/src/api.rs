@@ -40,6 +40,7 @@ pub fn router_with_token(state: Arc<AppState>, token: Option<String>) -> Router 
         .route("/v1/tasks/{id}/heartbeat", post(heartbeat))
         .route("/v1/tasks/{id}/complete", post(complete))
         .route("/v1/tasks/{id}/checkpoint", post(checkpoint))
+        .route("/v1/tasks/{id}/sleep", post(sleep))
         .route("/v1/workers/poll", post(poll))
         .route_layer(middleware::from_fn(trace_requests))
         .route_layer(middleware::from_fn(move |req, next| {
@@ -340,6 +341,30 @@ async fn checkpoint(
         recorded: ack.recorded,
         cancel_requested: ack.cancel_requested,
     }))
+}
+
+#[derive(Deserialize)]
+struct SleepBody {
+    lease_token: u64,
+    name: String,
+    duration_ms: u64,
+}
+
+/// Puts a running execution to sleep: its lease ends, and it runs again when the time is up.
+/// Answers only after the sleep is durable, so the worker can drop the handler right away.
+async fn sleep(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<TaskId>,
+    Json(body): Json<SleepBody>,
+) -> ApiResult<Json<wo_core::SleepAck>> {
+    let ack = st
+        .run_durable(|inner, now| {
+            inner
+                .sched
+                .sleep(id, body.lease_token, &body.name, body.duration_ms, now)
+        })
+        .await??;
+    Ok(Json(ack))
 }
 
 #[derive(Deserialize)]
