@@ -327,7 +327,9 @@ class Worker:
                 "wait_ms": int(self._poll_wait * 1000),
             }
             try:
-                tasks = self._client._call("POST", "/v1/workers/poll", request, conn=self._poll_conn)["tasks"]
+                tasks = self._client._call(
+                    "POST", "/v1/workers/poll", request, conn=self._poll_conn, broken_off=self._stopping
+                )["tasks"]
                 backoff = 0.2
             except OrchestratorError as err:
                 if self._stopping.is_set():

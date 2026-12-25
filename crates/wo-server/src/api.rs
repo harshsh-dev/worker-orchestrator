@@ -46,9 +46,41 @@ pub fn router_with_token(state: Arc<AppState>, token: Option<String>) -> Router 
         .route_layer(middleware::from_fn(move |req, next| {
             require_token(token.clone(), req, next)
         }))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_leader,
+        ))
         .route("/metrics", get(metrics))
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .with_state(state)
+}
+
+/// Answer of an orchestrator that does not lead: a standby, or a leader whose lease lapsed
+/// or that was replaced. Clients retry, at another address if they know one.
+pub fn not_leader() -> Response {
+    let body = serde_json::json!({ "error": {
+        "code": "not_leader",
+        "message": "this orchestrator does not lead; retry, or use another address",
+    }});
+    (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
+}
+
+async fn require_leader(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    if st.is_serving() {
+        next.run(req).await
+    } else {
+        not_leader()
+    }
+}
+
+/// Ready while this orchestrator leads; for load balancers and Kubernetes readiness probes.
+async fn readyz(State(st): State<Arc<AppState>>) -> (StatusCode, &'static str) {
+    if st.is_serving() {
+        (StatusCode::OK, "leader")
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, "not leader")
+    }
 }
 
 async fn healthz(State(st): State<Arc<AppState>>) -> (StatusCode, &'static str) {

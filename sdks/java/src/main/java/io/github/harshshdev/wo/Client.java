@@ -13,15 +13,24 @@ import java.net.http.HttpResponse;
 import java.net.http.HttpResponse.BodyHandlers;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** Talks to the orchestrator. Safe to share between threads. */
 public final class Client {
     /** Longest the server lets one request wait for a result. */
     private static final long MAX_WAIT_MS = 30_000;
 
-    private final String base;
+    /** How long a submit keeps retrying: longer than a failover to a standby takes. */
+    private static final long SUBMIT_RETRY_MS = 15_000;
+
+    /** Addresses of the orchestrators of one database: the leader and its standbys. */
+    private final List<String> bases;
+    /** Index of the address that answered last. */
+    private final AtomicInteger current = new AtomicInteger();
     private final String token;
     private final HttpClient http;
     final ObjectMapper mapper;
@@ -37,9 +46,25 @@ public final class Client {
                 .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES));
     }
 
-    /** @param mapper turns payloads and results into JSON and back */
+    /**
+     * With a leader and standbys, give all their addresses separated by commas: requests go to
+     * the one that leads, and move on when it cannot be reached or answers that it does not lead.
+     *
+     * @param mapper turns payloads and results into JSON and back
+     */
     public Client(String url, String token, ObjectMapper mapper) {
-        this.base = url.replaceAll("/+$", "");
+        List<String> bases = new ArrayList<>();
+        for (String one : url.split(",")) {
+            String base = one.strip().replaceAll("/+$", "");
+            if (!base.isEmpty()) {
+                URI.create(base); // fails early on a malformed address
+                bases.add(base);
+            }
+        }
+        if (bases.isEmpty()) {
+            throw new IllegalArgumentException("no address in " + url);
+        }
+        this.bases = List.copyOf(bases);
         this.token = token;
         this.mapper = Objects.requireNonNull(mapper);
         this.http = HttpClient.newBuilder()
@@ -150,37 +175,61 @@ public final class Client {
             body.put("wait_ms", waitMs);
         }
         long backoff = 100;
-        for (int attempt = 1; ; attempt++) {
+        long giveUp = System.nanoTime() + SUBMIT_RETRY_MS * 1_000_000;
+        while (true) {
             try {
                 return new Task(call("POST", "/v1/tasks", body, options.traceparent), mapper);
             } catch (OrchestratorException e) {
-                if (attempt > 5 || e.rejected() || Thread.currentThread().isInterrupted()) {
+                if (System.nanoTime() + backoff * 1_000_000 - giveUp > 0
+                        || e.rejected() || Thread.currentThread().isInterrupted()) {
                     throw e;
                 }
             }
             sleep(backoff);
-            backoff *= 2;
+            backoff = Math.min(backoff * 2, 1000);
         }
     }
 
+    /** Sends one request, to each address in turn until one leads. */
     JsonNode call(String method, String path, JsonNode body, String traceparent) {
-        try {
-            return read(http.send(request(method, path, body, traceparent), BodyHandlers.ofByteArray()));
-        } catch (IOException e) {
-            throw new OrchestratorException(method + " " + path + ": " + e, e);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new OrchestratorException("interrupted", e);
+        for (int step = 0; ; step++) {
+            int used = current.get();
+            try {
+                return read(http.send(request(used, method, path, body, traceparent),
+                        BodyHandlers.ofByteArray()));
+            } catch (IOException e) {
+                if (step + 1 >= bases.size()) {
+                    throw new OrchestratorException(method + " " + path + ": " + e, e);
+                }
+            } catch (ApiException e) {
+                if (!e.code().equals("not_leader") || step + 1 >= bases.size()) {
+                    throw e;
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new OrchestratorException("interrupted", e);
+            }
+            failedAt(used);
         }
+    }
+
+    /** The index of the address in use, for {@link #request(int, String, String, JsonNode, String)}. */
+    int current() {
+        return current.get();
+    }
+
+    /** The address {@code used} failed: move on to the next, unless another thread already did. */
+    void failedAt(int used) {
+        current.compareAndSet(used, (used + 1) % bases.size());
     }
 
     HttpClient http() {
         return http;
     }
 
-    HttpRequest request(String method, String path, JsonNode body, String traceparent) {
+    HttpRequest request(int at, String method, String path, JsonNode body, String traceparent) {
         try {
-            HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(base + path))
+            HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(bases.get(at) + path))
                     .timeout(Duration.ofSeconds(40))
                     .header("content-type", "application/json")
                     .method(method, body == null

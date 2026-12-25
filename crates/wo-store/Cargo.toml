@@ -9,6 +9,7 @@ rust-version.workspace = true
 serde_json = "1.0.157"
 sqlx = { version = "0.8.6", default-features = false, features = ["postgres", "runtime-tokio", "migrate", "uuid", "json", "macros"] }
 thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["time"] }
 tracing = "0.1.45"
 uuid = "1.26.1"
 wo-core = { version = "0.2.0", path = "../wo-core" }

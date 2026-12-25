@@ -14,27 +14,52 @@ pub struct PgStore {
 }
 
 impl PgStore {
-    /// Connects, runs migrations and takes over the database: stores connected earlier can
-    /// no longer write.
+    /// Connects, runs migrations and takes over the database at once, whoever leads: stores
+    /// connected earlier can no longer write. Without election; see [`PgStore::standby`].
     ///
     /// Taking over waits for a write in progress. When an orchestrator is killed, PostgreSQL
     /// may still be committing its last batch; loading before that lands would miss tasks
     /// that then exist in the database but not in memory.
     pub async fn connect(url: &str, max_connections: u32) -> Result<Self, StoreError> {
-        let pool = PgPoolOptions::new()
-            .max_connections(max_connections)
-            .connect(url)
-            .await?;
-        // A newer version may have added migrations; going back to this one must still start.
-        let mut migrator = sqlx::migrate!("./migrations");
-        migrator.set_ignore_missing(true);
-        migrator.run(&pool).await?;
+        let pool = Self::open(url, max_connections, "wo").await?;
         let epoch = sqlx::query_scalar(
             "UPDATE wo_owner SET epoch = epoch + 1, since = now() RETURNING epoch",
         )
         .fetch_one(&pool)
         .await?;
         Ok(Self { pool, epoch })
+    }
+
+    /// Connects and runs migrations without taking over: the returned standby waits until
+    /// it may lead (see [`crate::Standby::lead`]). The leader keeps a lease of `lease` that it
+    /// renews; `node` names this orchestrator in `wo_owner.holder`.
+    pub async fn standby(
+        url: &str,
+        max_connections: u32,
+        node: &str,
+        lease: std::time::Duration,
+    ) -> Result<crate::Standby, StoreError> {
+        let tag = crate::election::tag(node);
+        let pool = Self::open(url, max_connections, &crate::election::app_name(&tag)).await?;
+        Ok(crate::Standby::new(url, pool, tag, lease))
+    }
+
+    pub(crate) fn with_epoch(pool: PgPool, epoch: i64) -> Self {
+        Self { pool, epoch }
+    }
+
+    /// `app_name` tags the sessions, so a new leader can end those of a hung one.
+    async fn open(url: &str, max_connections: u32, app_name: &str) -> Result<PgPool, StoreError> {
+        let options: sqlx::postgres::PgConnectOptions = url.parse()?;
+        let pool = PgPoolOptions::new()
+            .max_connections(max_connections)
+            .connect_with(options.application_name(app_name))
+            .await?;
+        // A newer version may have added migrations; going back to this one must still start.
+        let mut migrator = sqlx::migrate!("./migrations");
+        migrator.set_ignore_missing(true);
+        migrator.run(&pool).await?;
+        Ok(pool)
     }
 
     pub fn pool(&self) -> &PgPool {

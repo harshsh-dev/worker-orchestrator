@@ -190,8 +190,9 @@ its state from PostgreSQL.
 - **A key runs its task once.** Within its TTL, an idempotency key returns its task instead of starting another one,
   also after the task was removed and after restarts.
 - **A late worker cannot overwrite a newer one.** Every lease has a higher token, and old tokens are refused.
-- **One orchestrator owns the database.** Starting a second one takes over; the first can no longer write, stops
-  handing out work, and answers `503` on `/healthz`.
+- **One orchestrator leads at a time.** Others on the same database wait as standbys and take over by themselves
+  when the leader dies (in about 0.25 s) or hangs (after its lease, 5 s by default). A replaced leader can no
+  longer write and exits. Nothing acknowledged is lost (RPO 0). See [failover](docs/FAILOVER.md).
 
 ## Performance
 
@@ -220,7 +221,7 @@ HTTP and JSON, version 1.
 | `POST /v1/tasks/{id}/checkpoint` | Save a completed sub-block (`lease_token`, `name`, `output`); answers after commit |
 | `POST /v1/tasks/{id}/sleep` | Sleep durably (`lease_token`, `name`, `duration_ms`); ends the lease, answers after commit |
 | `POST /v1/tasks/{id}/complete` | Report `{"status":"success","result":...}` or `{"status":"failure","error":...,"retryable":bool}` |
-| `GET /metrics`, `GET /healthz` | Prometheus metrics, liveness |
+| `GET /metrics`, `GET /healthz`, `GET /readyz` | Prometheus metrics, liveness, and whether this orchestrator leads (`200`) or is a standby (`503`) |
 
 A `traceparent` header is continued, so one trace covers submit, queue, execution and completion.
 
@@ -235,6 +236,12 @@ A `traceparent` header is continued, so one trace covers submit, queue, executio
 | `DEFAULT_MAX_RUNNING` | 100 | Limit of queues that were not configured |
 | `DATABASE_POOL_SIZE` | 8 | Database connections |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | Where to send traces and logs |
+| `LEADER_LEASE_MS` | 5000 | With standbys: how long a hung leader keeps leadership. See [failover](docs/FAILOVER.md) |
+| `NODE_ID` | host name and process id | Name of this orchestrator in logs and in the database |
+| `EXIT_WHEN_REPLACED` | `true` | A leader that was replaced exits with code 3, to be restarted as a standby |
+
+Clients take `ORCH_URL`; with standbys, list all addresses separated by commas
+(`http://orch-a:8080,http://orch-b:8080`), and the SDKs follow the leader.
 
 Migrations run on start.
 
@@ -267,7 +274,7 @@ yourself.
 
 ## Limits today
 
-- One active orchestrator per database: no automatic failover and no sharding yet.
+- One active orchestrator per database (plus standbys): no sharding yet.
 - Unfinished tasks are held in memory: 1 GB is enough for a little over 200,000 waiting three-block workflows.
 - The Java, Python and Go SDKs are installed from this repository, not from Maven Central or PyPI yet.
 - Version 0.1: the API may still change.

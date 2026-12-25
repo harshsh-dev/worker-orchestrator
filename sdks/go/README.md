@@ -8,6 +8,7 @@ go get github.com/harshsh-dev/worker-orchestrator/sdks/go@v0.2.0
 
 ```go
 client := wo.NewClient("http://localhost:8080") // wo.WithToken("...") if the server has one
+// With standbys, all addresses: wo.NewClient("http://orch-a:8080,http://orch-b:8080")
 
 worker := wo.NewWorker(client, "orders")
 worker.On("load", func(ctx context.Context, e *wo.Execution) (any, error) {

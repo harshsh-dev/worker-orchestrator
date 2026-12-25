@@ -1,3 +1,5 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, HeaderValue};
@@ -29,12 +31,32 @@ impl ClientError {
         matches!(self, ClientError::Api { code, .. } if code == "lease_lost")
     }
 
+    /// True if the orchestrator at this address does not lead (a standby, or one being replaced).
+    pub fn is_not_leader(&self) -> bool {
+        matches!(self, ClientError::Api { code, .. } if code == "not_leader")
+    }
+
     /// True if the orchestrator refused the request itself, so sending it again is useless.
     pub(crate) fn is_rejected(&self) -> bool {
         matches!(self, ClientError::Api { status, .. } if status.is_client_error()
             && *status != StatusCode::REQUEST_TIMEOUT
             && *status != StatusCode::TOO_MANY_REQUESTS)
     }
+}
+
+/// How long a submit keeps retrying: longer than a failover to a standby takes.
+const SUBMIT_RETRY: Duration = Duration::from_secs(15);
+
+/// `request`, with a random idempotency key if it has none, so that sending it again cannot
+/// create a second task. That key is kept only as long as the task.
+fn retry_safe(request: &SubmitRequest) -> std::borrow::Cow<'_, SubmitRequest> {
+    if request.idempotency_key.is_some() {
+        return std::borrow::Cow::Borrowed(request);
+    }
+    let mut request = request.clone();
+    request.idempotency_key = Some(uuid::Uuid::new_v4().simple().to_string());
+    request.idempotency_ttl_ms.get_or_insert(0);
+    std::borrow::Cow::Owned(request)
 }
 
 #[derive(Deserialize)]
@@ -62,13 +84,18 @@ struct HeartbeatResponse {
 #[derive(Clone, Debug)]
 pub struct Client {
     http: reqwest::Client,
-    base: String,
+    /// Addresses of the orchestrators of one database: the leader and its standbys.
+    bases: Arc<[String]>,
+    /// Index of the address that answered last.
+    current: Arc<AtomicUsize>,
     /// `Authorization` header; marked sensitive, so it never shows up in debug output.
     auth: Option<HeaderValue>,
 }
 
 impl Client {
-    /// `base_url` like `http://localhost:8080`.
+    /// `base_url` like `http://localhost:8080`. With a leader and standbys, list their
+    /// addresses separated by commas: requests go to the one that leads, and move on when it
+    /// cannot be reached or answers that it does not lead.
     pub fn new(base_url: impl Into<String>) -> Result<Self, ClientError> {
         let http = reqwest::Client::builder()
             // Keep connections of a busy worker open between requests: closing and reopening
@@ -76,9 +103,20 @@ impl Client {
             .pool_max_idle_per_host(4_096)
             .timeout(Duration::from_secs(40)) // above the server's 30 s long-poll cap
             .build()?;
+        let bases: Vec<String> = base_url
+            .into()
+            .split(',')
+            .map(|b| b.trim().trim_end_matches('/').to_owned())
+            .filter(|b| !b.is_empty())
+            .collect();
         Ok(Self {
             http,
-            base: base_url.into().trim_end_matches('/').to_owned(),
+            bases: if bases.is_empty() {
+                vec![String::new()].into()
+            } else {
+                bases.into()
+            },
+            current: Arc::default(),
             auth: None,
         })
     }
@@ -101,8 +139,74 @@ impl Client {
         }
     }
 
+    /// The address requests go to now.
+    pub fn base_url(&self) -> &str {
+        &self.bases[self.current.load(Ordering::Relaxed) % self.bases.len()]
+    }
+
     fn url(&self, path: &str) -> String {
-        format!("{}{}", self.base, path)
+        format!("{}{}", self.base_url(), path)
+    }
+
+    /// Sends `req`, built against the current address, to each address in turn until one
+    /// leads. Moves on only when the request cannot have had an effect: no connection, or an
+    /// answer that the orchestrator there does not lead.
+    async fn execute(&self, req: RequestBuilder) -> Result<reqwest::Response, ClientError> {
+        let req = req.build()?;
+        let first = self.current.load(Ordering::Relaxed) % self.bases.len();
+        let path = req.url().as_str()[self.bases[first].len()..].to_owned();
+        let mut last = None;
+        for step in 0..self.bases.len() {
+            let i = (first + step) % self.bases.len();
+            // Bodies here are JSON, which clones; a streamed body could go only once.
+            let Some(mut attempt) = req.try_clone() else {
+                return Ok(self.http.execute(req).await?);
+            };
+            if i != first {
+                match reqwest::Url::parse(&format!("{}{}", self.bases[i], path)) {
+                    Ok(url) => *attempt.url_mut() = url,
+                    Err(_) => continue,
+                }
+            }
+            match self.http.execute(attempt).await {
+                Err(err) if err.is_connect() && self.bases.len() > 1 => last = Some(err.into()),
+                Err(err) => return Err(err.into()),
+                Ok(resp)
+                    if resp.status() == StatusCode::SERVICE_UNAVAILABLE
+                        && self.bases.len() > 1
+                        && step + 1 < self.bases.len() =>
+                {
+                    let status = resp.status();
+                    let body = resp.json::<ErrorBody>().await.ok();
+                    let code = body
+                        .as_ref()
+                        .map_or("unknown", |b| b.error.code.as_str())
+                        .to_owned();
+                    if code != "not_leader" {
+                        let message = body.map(|b| b.error.message).unwrap_or_default();
+                        return Err(ClientError::Api {
+                            status,
+                            code,
+                            message,
+                        });
+                    }
+                    last = Some(ClientError::Api {
+                        status,
+                        code,
+                        message: String::new(),
+                    });
+                }
+                Ok(resp) => {
+                    self.current.store(i, Ordering::Relaxed);
+                    return Ok(resp);
+                }
+            }
+        }
+        Err(last.unwrap_or(ClientError::Api {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "not_leader".into(),
+            message: "no orchestrator leads".into(),
+        }))
     }
 
     async fn send<T: DeserializeOwned>(
@@ -116,7 +220,7 @@ impl Client {
         for (k, v) in propagation::current_headers() {
             req = req.header(k, v);
         }
-        let resp = req.send().await?;
+        let resp = self.execute(req).await?;
         let status = resp.status();
         if status.is_success() {
             return Ok((status, resp.json().await?));
@@ -150,10 +254,14 @@ impl Client {
     }
 
     /// Submits a task and returns at once.
+    ///
+    /// Connection problems and a failover are retried for up to 15 s. That cannot create a
+    /// second task: without an `idempotency_key` a random one is sent, kept only as long as
+    /// the task.
     #[tracing::instrument(name = "task.submit", skip_all, fields(queue = %request.queue, otel.kind = "client"))]
     pub async fn submit(&self, request: &SubmitRequest) -> Result<TaskView, ClientError> {
-        let req = self.http.post(self.url("/v1/tasks")).json(request);
-        Ok(self.send(req).await?.1)
+        let body = serde_json::to_value(retry_safe(request)).unwrap_or_default();
+        self.submit_retrying(&body).await
     }
 
     /// Submits a task and waits up to `wait` (max 30 s) for it to finish.
@@ -164,13 +272,33 @@ impl Client {
         request: &SubmitRequest,
         wait: Duration,
     ) -> Result<TaskView, ClientError> {
-        let mut body = serde_json::to_value(request).unwrap_or_default();
+        let mut body = serde_json::to_value(retry_safe(request)).unwrap_or_default();
         if let Some(obj) = body.as_object_mut() {
             let ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
             obj.insert("wait_ms".into(), ms.into());
         }
-        let req = self.http.post(self.url("/v1/tasks")).json(&body);
-        Ok(self.send(req).await?.1)
+        self.submit_retrying(&body).await
+    }
+
+    async fn submit_retrying(&self, body: &serde_json::Value) -> Result<TaskView, ClientError> {
+        let give_up = tokio::time::Instant::now() + SUBMIT_RETRY;
+        let mut backoff = Duration::from_millis(100);
+        loop {
+            let req = self.http.post(self.url("/v1/tasks")).json(body);
+            match self.send(req).await {
+                Ok((_, task)) => return Ok(task),
+                Err(err)
+                    if err.is_rejected()
+                        || matches!(err, ClientError::InvalidToken)
+                        || tokio::time::Instant::now() + backoff > give_up =>
+                {
+                    return Err(err);
+                }
+                Err(err) => tracing::debug!(%err, "submit failed; trying again"),
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(1));
+        }
     }
 
     pub async fn get(&self, id: TaskId) -> Result<TaskView, ClientError> {

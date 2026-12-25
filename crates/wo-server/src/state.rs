@@ -74,8 +74,48 @@ struct Batch {
 #[derive(Debug)]
 pub struct NotDurable;
 
+/// Until when this orchestrator may serve, as it sees its leader lease. It stops serving a
+/// little before the lease could run out in the database, where a standby would take over.
+pub struct Lease {
+    base: Instant,
+    /// Milliseconds after `base`; `u64::MAX`: always (no election).
+    until_ms: AtomicU64,
+}
+
+impl Lease {
+    /// Without election: always serves.
+    pub fn always() -> Arc<Self> {
+        Arc::new(Self {
+            base: Instant::now(),
+            until_ms: AtomicU64::new(u64::MAX),
+        })
+    }
+
+    /// With election: serves only until a renewal extends it.
+    pub fn until(t: Instant) -> Arc<Self> {
+        let lease = Self {
+            base: Instant::now(),
+            until_ms: AtomicU64::new(0),
+        };
+        lease.extend_to(t);
+        Arc::new(lease)
+    }
+
+    pub fn extend_to(&self, t: Instant) {
+        let ms = t.saturating_duration_since(self.base).as_millis();
+        self.until_ms
+            .store(u64::try_from(ms).unwrap_or(u64::MAX - 1), Ordering::Release);
+    }
+
+    pub fn is_valid(&self) -> bool {
+        let now = u64::try_from(self.base.elapsed().as_millis()).unwrap_or(u64::MAX);
+        now < self.until_ms.load(Ordering::Acquire)
+    }
+}
+
 pub struct AppState {
     inner: Mutex<Inner>,
+    lease: Arc<Lease>,
     /// Ordered channel to the single store writer; `None` in in-memory mode.
     persist: Option<mpsc::UnboundedSender<Batch>>,
     /// Every submit up to this number is committed.
@@ -97,6 +137,7 @@ impl AppState {
                 sched,
                 waiters: HashMap::new(),
             }),
+            lease: Lease::always(),
             persist: None,
             // Without a store there is nothing to wait for.
             committed: Arc::new(AtomicU64::new(u64::MAX)),
@@ -112,7 +153,16 @@ impl AppState {
     ///
     /// Idempotency keys of removed tasks stay in memory only briefly; after that the store
     /// answers for them, and expired ones are deleted from it in the background.
-    pub fn with_store<S: Store + Clone>(mut sched: Scheduler, store: S) -> Arc<Self> {
+    pub fn with_store<S: Store + Clone>(sched: Scheduler, store: S) -> Arc<Self> {
+        Self::with_store_and_lease(sched, store, Lease::always())
+    }
+
+    /// Like `with_store`, for a leader that serves only while `lease` is valid.
+    pub fn with_store_and_lease<S: Store + Clone>(
+        mut sched: Scheduler,
+        store: S,
+        lease: Arc<Lease>,
+    ) -> Arc<Self> {
         sched.hold_archived_keys_for(sched.retention().max(MIN_ARCHIVE_HOLD));
         let (keys, queries) = mpsc::unbounded_channel();
         tokio::spawn(find_keys(store.clone(), queries));
@@ -136,6 +186,7 @@ impl AppState {
                 sched,
                 waiters: HashMap::new(),
             }),
+            lease,
             persist: Some(tx),
             committed,
             replaced,
@@ -154,8 +205,8 @@ impl AppState {
     /// blocks of a task get the same ids when they are created again, and a lost lease just
     /// means the same execution is handed out again.
     pub fn lease(&self, queue: &str, max: usize) -> Vec<LeasedTask> {
-        if self.is_replaced() {
-            return Vec::new(); // the new owner hands them out
+        if !self.is_serving() {
+            return Vec::new(); // the leader hands them out
         }
         let committed = self.committed.load(Ordering::Acquire);
         self.run(|inner, now| inner.sched.poll_submitted(queue, max, committed, now))
@@ -188,6 +239,16 @@ impl AppState {
     /// True once another orchestrator owns the database: nothing done here is kept.
     pub fn is_replaced(&self) -> bool {
         self.replaced.load(Ordering::Acquire)
+    }
+
+    /// Marks this orchestrator as replaced: another one has taken over the database.
+    pub fn mark_replaced(&self) {
+        self.replaced.store(true, Ordering::Release);
+    }
+
+    /// True while this orchestrator leads: not replaced, and its lease is valid.
+    pub fn is_serving(&self) -> bool {
+        !self.is_replaced() && self.lease.is_valid()
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -294,6 +355,12 @@ impl AppState {
 
     /// Periodic housekeeping plus gauge refresh.
     pub fn tick(&self) {
+        let serving = self.is_serving();
+        self.metrics.set_leader(serving);
+        if !serving {
+            // Expiring leases now would only punish workers that cannot reach a leader.
+            return;
+        }
         let (stats, count) = self.run(|inner, now| {
             inner.sched.tick(now);
             (inner.sched.queue_stats(), inner.sched.task_count())

@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -22,10 +23,16 @@ const maxWait = 30 * time.Second
 
 // Client talks to the orchestrator. It is safe for concurrent use.
 type Client struct {
-	base  string
-	token string
-	http  *http.Client
+	// Addresses of the orchestrators of one database: the leader and its standbys.
+	bases []string
+	// Index of the address that answered last.
+	current atomic.Int64
+	token   string
+	http    *http.Client
 }
+
+// How long Submit keeps retrying: longer than a failover to a standby takes.
+const submitRetry = 15 * time.Second
 
 // ClientOption changes a Client.
 type ClientOption func(*Client)
@@ -37,15 +44,22 @@ func WithToken(token string) ClientOption { return func(c *Client) { c.token = t
 // request can wait at the server.
 func WithHTTPClient(h *http.Client) ClientOption { return func(c *Client) { c.http = h } }
 
-// NewClient makes a client for an address like http://localhost:8080.
+// NewClient makes a client for an address like http://localhost:8080. With a leader and
+// standbys, list their addresses separated by commas: requests go to the one that leads, and
+// move on when it cannot be reached or answers that it does not lead.
 func NewClient(baseURL string, options ...ClientOption) *Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	// Keep the connections of a busy worker open between requests.
 	transport.MaxIdleConns = 0
 	transport.MaxIdleConnsPerHost = 4096
-	c := &Client{
-		base: strings.TrimRight(baseURL, "/"),
-		http: &http.Client{Transport: transport, Timeout: 40 * time.Second},
+	c := &Client{http: &http.Client{Transport: transport, Timeout: 40 * time.Second}}
+	for _, b := range strings.Split(baseURL, ",") {
+		if b = strings.TrimRight(strings.TrimSpace(b), "/"); b != "" {
+			c.bases = append(c.bases, b)
+		}
+	}
+	if len(c.bases) == 0 {
+		c.bases = []string{""}
 	}
 	for _, o := range options {
 		o(c)
@@ -221,8 +235,9 @@ func (c *Client) Submit(ctx context.Context, r Request) (*Task, error) {
 			r.IdempotencyTTLMs = &zero
 		}
 	}
-	backoff := 100 * time.Millisecond
-	for try := 1; ; try++ {
+	// Long enough to ride out a failover to a standby.
+	backoff, giveUp := 100*time.Millisecond, time.Now().Add(submitRetry)
+	for {
 		var t Task
 		err := c.call(ctx, http.MethodPost, "/v1/tasks", r.Traceparent, r, &t)
 		if err == nil {
@@ -230,13 +245,13 @@ func (c *Client) Submit(ctx context.Context, r Request) (*Task, error) {
 		}
 		var bad *json.UnsupportedValueError
 		var badType *json.UnsupportedTypeError
-		if try > 5 || rejected(err) || errors.As(err, &bad) || errors.As(err, &badType) {
+		if time.Now().Add(backoff).After(giveUp) || rejected(err) || errors.As(err, &bad) || errors.As(err, &badType) {
 			return nil, err
 		}
 		if !sleep(ctx, backoff) {
 			return nil, err
 		}
-		backoff *= 2
+		backoff = min(backoff*2, time.Second)
 	}
 }
 
@@ -295,16 +310,35 @@ func (c *Client) Cancel(ctx context.Context, id string) (*Task, error) {
 	return &t, nil
 }
 
+// call sends one request, to each address in turn until one leads.
 func (c *Client) call(ctx context.Context, method, path, traceparent string, in, out any) error {
-	var body io.Reader
+	var data []byte
 	if in != nil {
-		data, err := json.Marshal(in)
-		if err != nil {
+		var err error
+		if data, err = json.Marshal(in); err != nil {
 			return fmt.Errorf("cannot encode the request: %w", err)
 		}
+	}
+	n := int64(len(c.bases))
+	for step := int64(0); ; step++ {
+		used := c.current.Load()
+		err := c.callAt(ctx, c.bases[used%n], method, path, traceparent, data, in != nil, out)
+		var e *APIError
+		elsewhere := err != nil && ctx.Err() == nil &&
+			(!errors.As(err, &e) || e.Code == "not_leader")
+		if !elsewhere || step+1 == n {
+			return err
+		}
+		c.current.CompareAndSwap(used, (used+1)%n)
+	}
+}
+
+func (c *Client) callAt(ctx context.Context, base, method, path, traceparent string, data []byte, hasBody bool, out any) error {
+	var body io.Reader
+	if hasBody {
 		body = bytes.NewReader(data)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
+	req, err := http.NewRequestWithContext(ctx, method, base+path, body)
 	if err != nil {
 		return err
 	}
@@ -321,7 +355,7 @@ func (c *Client) call(ctx context.Context, method, path, traceparent string, in,
 	}
 	defer resp.Body.Close()
 	// Read to the end, or the connection is not used again.
-	data, err := io.ReadAll(resp.Body)
+	answer, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return err
 	}
@@ -329,15 +363,15 @@ func (c *Client) call(ctx context.Context, method, path, traceparent string, in,
 		var e struct {
 			Error struct{ Code, Message string }
 		}
-		if json.Unmarshal(data, &e) != nil || e.Error.Code == "" {
-			e.Error.Code, e.Error.Message = "unknown", string(data[:min(len(data), 200)])
+		if json.Unmarshal(answer, &e) != nil || e.Error.Code == "" {
+			e.Error.Code, e.Error.Message = "unknown", string(answer[:min(len(answer), 200)])
 		}
 		return &APIError{resp.StatusCode, e.Error.Code, e.Error.Message}
 	}
 	if out == nil {
 		return nil
 	}
-	return json.Unmarshal(data, out)
+	return json.Unmarshal(answer, out)
 }
 
 // sleep returns false if ctx ended first.

@@ -3,6 +3,7 @@ package io.github.harshshdev.wo;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.IOException;
 import java.lang.System.Logger.Level;
 import java.net.http.HttpResponse;
 import java.net.http.HttpResponse.BodyHandlers;
@@ -12,6 +13,7 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -189,12 +191,25 @@ public final class Worker implements AutoCloseable {
                 .put("worker_id", id)
                 .put("max_tasks", max)
                 .put("wait_ms", pollWait.toMillis());
+        int at = client.current();
         polling = client.http().sendAsync(
-                client.request("POST", "/v1/workers/poll", body, null), BodyHandlers.ofByteArray());
+                client.request(at, "POST", "/v1/workers/poll", body, null), BodyHandlers.ofByteArray());
         if (stopped()) {
             polling.cancel(true); // close() came before there was something to cancel
         }
-        return client.read(polling.get()).path("tasks");
+        try {
+            return client.read(polling.get()).path("tasks");
+        } catch (ExecutionException e) {
+            if (e.getCause() instanceof IOException) {
+                client.failedAt(at); // try the next address
+            }
+            throw e;
+        } catch (ApiException e) {
+            if (e.code().equals("not_leader")) {
+                client.failedAt(at);
+            }
+            throw e;
+        }
     }
 
     private void execute(Context ctx) {

@@ -4,12 +4,14 @@
 //! and queue so the scheduler can be rebuilt after a restart. Changes arrive as full
 //! snapshots in order, so applying a batch is idempotent and the latest write wins.
 
+mod election;
 mod postgres;
 
 use std::future::Future;
 
 use wo_core::{Change, GraphRecord, KeyRecord, QueueConfig, TaskRecord};
 
+pub use election::{Leader, Standby};
 pub use postgres::PgStore;
 
 /// Everything needed to rebuild the scheduler.
