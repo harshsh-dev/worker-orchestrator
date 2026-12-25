@@ -56,11 +56,12 @@ fn free_port() -> u16 {
     l.local_addr().unwrap().port()
 }
 
+/// Waits until the server leads and serves.
 async fn wait_healthy(base: &str) {
     let http = reqwest::Client::new();
     for _ in 0..200 {
         if http
-            .get(format!("{base}/healthz"))
+            .get(format!("{base}/readyz"))
             .send()
             .await
             .is_ok_and(|r| r.status().is_success())
@@ -304,9 +305,13 @@ async fn an_unconfirmed_task_never_runs_under_two_ids() {
     let worker = tokio::spawn(
         Worker::new(client.clone(), cfg).run(Arc::clone(&seen), std::future::pending()),
     );
+    // When the server was killed. A submit under way then was cut off, and sent again: by
+    // the SDK, which retries, or here.
+    let killed_at: Arc<std::sync::OnceLock<Instant>> = Arc::default();
     let submitters: Vec<_> = (0..CLIENTS)
         .map(|c| {
             let client = client.clone();
+            let killed_at = Arc::clone(&killed_at);
             tokio::spawn(async move {
                 let mut resubmitted = 0;
                 for i in (c..N).step_by(CLIENTS as usize) {
@@ -316,13 +321,15 @@ async fn an_unconfirmed_task_never_runs_under_two_ids() {
                         idempotency_key: Some(format!("s{i}")),
                         ..SubmitRequest::default()
                     };
+                    let started = Instant::now();
                     let mut tries = 0;
                     while let Err(err) = client.submit(&req).await {
                         tries += 1;
                         assert!(tries < 400, "submit {i} never succeeded: {err}");
                         tokio::time::sleep(Duration::from_millis(25)).await;
                     }
-                    resubmitted += u32::from(tries > 0);
+                    let cut_off = killed_at.get().is_some_and(|&k| started < k);
+                    resubmitted += u32::from(tries > 0 || cut_off);
                 }
                 resubmitted
             })
@@ -337,6 +344,7 @@ async fn an_unconfirmed_task_never_runs_under_two_ids() {
     }
     server.kill().unwrap(); // SIGKILL
     server.wait().unwrap();
+    killed_at.set(Instant::now()).unwrap();
     let mut server = spawn_server(&db, port);
 
     let mut resubmitted = 0;

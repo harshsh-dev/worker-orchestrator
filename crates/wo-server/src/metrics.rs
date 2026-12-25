@@ -33,6 +33,7 @@ pub struct Metrics {
     sleeping: IntGaugeVec,
     wake_lag: HistogramVec,
     tasks_in_memory: IntGauge,
+    leader: IntGauge,
     task_graphs_finished: IntCounterVec,
     task_graph_time: HistogramVec,
     checkpoints: IntCounterVec,
@@ -88,7 +89,15 @@ impl Metrics {
         .unwrap_or_else(|e| panic!("invalid metric: {e}"));
         r.register(Box::new(tasks_in_memory.clone()))
             .unwrap_or_else(|e| panic!("cannot register: {e}"));
+        let leader = IntGauge::new(
+            "leader",
+            "1 while this orchestrator leads and serves; 0 as a standby or with a lapsed lease",
+        )
+        .unwrap_or_else(|e| panic!("invalid metric: {e}"));
+        r.register(Box::new(leader.clone()))
+            .unwrap_or_else(|e| panic!("cannot register: {e}"));
         Self {
+            leader,
             submitted: counter(&r, "tasks_submitted_total", "Tasks accepted", &["queue"]),
             started: counter(
                 &r,
@@ -293,6 +302,10 @@ impl Metrics {
     pub fn record_poll(&self, queue: &str, got_tasks: bool) {
         let result = if got_tasks { "tasks" } else { "empty" };
         self.polls.with_label_values(&[queue, result]).inc();
+    }
+
+    pub fn set_leader(&self, serving: bool) {
+        self.leader.set(i64::from(serving));
     }
 
     pub fn set_queue_stats(&self, stats: &[QueueStats], tasks_in_memory: usize) {

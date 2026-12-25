@@ -7,13 +7,15 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlsplit
 
 from .plan import Step, _step
 
 #: Longest the server lets one request wait for a result.
 _MAX_WAIT = 30.0
+# How long a submit keeps retrying: longer than a failover to a standby takes.
+_SUBMIT_RETRY_SECS = 15.0
 
 
 class OrchestratorError(Exception):
@@ -96,7 +98,11 @@ class Task:
 
 
 class Client:
-    """Talks to the orchestrator. Safe to share between threads."""
+    """Talks to the orchestrator. Safe to share between threads.
+
+    With a leader and standbys, give all their addresses separated by commas: requests go to
+    the one that leads, and move on when it cannot be reached or answers that it does not lead.
+    """
 
     def __init__(
         self,
@@ -105,12 +111,19 @@ class Client:
         token: Optional[str] = None,
         timeout: float = 40.0,
     ):
-        parts = urlsplit(url)
-        if parts.scheme not in ("http", "https") or not parts.hostname:
-            raise ValueError(f"not an http(s) address: {url!r}")
-        self._tls = parts.scheme == "https"
-        self._host, self._port = parts.hostname, parts.port
-        self._path = parts.path.rstrip("/")
+        self._bases: List[Tuple[str, int, str]] = []
+        schemes = set()
+        for one in url.split(","):
+            parts = urlsplit(one.strip())
+            if parts.scheme not in ("http", "https") or not parts.hostname:
+                raise ValueError(f"not an http(s) address: {one!r}")
+            schemes.add(parts.scheme)
+            port = parts.port or (443 if parts.scheme == "https" else 80)
+            self._bases.append((parts.hostname, port, parts.path.rstrip("/")))
+        if len(schemes) > 1:
+            raise ValueError("use either http or https for all addresses")
+        self._tls = schemes == {"https"}
+        self._current = 0
         self._timeout = timeout
         self._headers = {"content-type": "application/json"}
         if token is not None:
@@ -190,16 +203,16 @@ class Client:
             "wait_ms": None if _wait is None else int(_wait * 1000),
         }
         body = {k: v for k, v in body.items() if v is not None}
-        backoff, tries = 0.1, 0
+        # Long enough to ride out a failover to a standby.
+        backoff, give_up = 0.1, time.monotonic() + _SUBMIT_RETRY_SECS
         while True:
             try:
                 return Task._of(self._call("POST", "/v1/tasks", body, traceparent))
             except OrchestratorError as err:
-                tries += 1
-                if tries > 5 or (isinstance(err, ApiError) and err.rejected):
+                if time.monotonic() + backoff > give_up or (isinstance(err, ApiError) and err.rejected):
                     raise
             time.sleep(backoff)
-            backoff *= 2
+            backoff = min(backoff * 2, 1.0)
 
     def run(self, queue: str, payload: Any = None, *, timeout: float = 30.0, **options: Any) -> Task:
         """Submits a task, waits until it is finished and returns it. Takes the options of
@@ -237,7 +250,25 @@ class Client:
 
     def _connect(self) -> http.client.HTTPConnection:
         kind = http.client.HTTPSConnection if self._tls else http.client.HTTPConnection
-        return kind(self._host, self._port, timeout=self._timeout)
+        host, port, _ = self._bases[self._current]
+        return kind(host, port, timeout=self._timeout)
+
+    def _aim(self, conn: http.client.HTTPConnection, at: int) -> None:
+        """Points a connection at address ``at``, closing it if it is open to another."""
+        host, port, _ = self._bases[at]
+        if (conn.host, conn.port) != (host, port):
+            conn.close()
+            conn.host, conn.port = host, port
+
+    def _next_address(self, used: int) -> None:
+        """Moves on from address ``used``, unless another thread already did."""
+        with self._lock:
+            if self._current != used:
+                return
+            self._current = (used + 1) % len(self._bases)
+            idle, self._idle = self._idle, []
+        for conn in idle:  # they point at the address left behind
+            conn.close()
 
     def _call(
         self,
@@ -246,8 +277,33 @@ class Client:
         body: Any = None,
         traceparent: Optional[str] = None,
         conn: Optional[http.client.HTTPConnection] = None,
+        broken_off: Optional[threading.Event] = None,
     ) -> Any:
-        """One request. Uses ``conn`` if given, else one of the open connections."""
+        """One request, at each address in turn until one leads. Uses ``conn`` if given, else
+        one of the open connections. Once ``broken_off`` is set, a failure is the caller
+        closing ``conn``, not the address."""
+        for step in range(len(self._bases)):
+            used = self._current
+            try:
+                return self._call_once(used, method, path, body, traceparent, conn)
+            except (TransportError, ApiError) as err:
+                elsewhere = isinstance(err, TransportError) or err.code == "not_leader"
+                if not elsewhere or step + 1 == len(self._bases):
+                    raise
+                if broken_off is not None and broken_off.is_set():
+                    raise
+                self._next_address(used)
+        raise AssertionError("unreachable")
+
+    def _call_once(
+        self,
+        at: int,
+        method: str,
+        path: str,
+        body: Any,
+        traceparent: Optional[str],
+        conn: Optional[http.client.HTTPConnection],
+    ) -> Any:
         data = None
         if body is not None:
             # NaN and Infinity are not JSON; refuse them here with a clear error.
@@ -260,8 +316,10 @@ class Client:
             with self._lock:
                 conn = self._idle.pop() if self._idle else None
             conn = conn or self._connect()
+        self._aim(conn, at)  # a pooled connection may be open to an address left behind
+        prefix = self._bases[at][2]
         try:
-            conn.request(method, self._path + path, data, headers)
+            conn.request(method, prefix + path, data, headers)
             response = conn.getresponse()
             status, raw = response.status, response.read()
         except (OSError, http.client.HTTPException, AttributeError, ValueError) as err:

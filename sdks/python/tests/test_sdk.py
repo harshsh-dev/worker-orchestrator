@@ -263,3 +263,70 @@ class SubmitBodyTest(unittest.TestCase):
         self.assertEqual(random["idempotency_ttl_ms"], 0)
         self.assertNotIn("idempotency_ttl_ms", mine)
         self.assertEqual(ttl["idempotency_ttl_ms"], 60_000)
+
+
+class _Standby:
+    """A fake orchestrator that does not lead: answers 503 not_leader to everything."""
+
+    def __init__(self):
+        import http.server
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def _refuse(self):
+                self.rfile.read(int(self.headers.get("content-length") or 0))
+                body = b'{"error":{"code":"not_leader","message":"standby"}}'
+                self.send_response(503)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST = do_PUT = _refuse
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+@unittest.skipUnless(os.environ.get("ORCH_URL"), "needs ORCH_URL")
+class FailoverTest(unittest.TestCase):
+    def test_moves_past_dead_and_standby_addresses(self):
+        standby = _Standby()
+        self.addCleanup(standby.close)
+        real = os.environ["ORCH_URL"]
+        client = Client(f"http://127.0.0.1:1,{standby.url},{real}", token=os.environ.get("API_TOKEN"))
+        self.addCleanup(client.close)
+        queue = f"py-{uuid.uuid4().hex[:12]}"
+        client.configure_queue(queue, retry_backoff_ms=10)
+        worker = Worker(client, queue)
+        worker.on(queue, lambda ctx: ctx.payload * 2)
+        worker.start()
+        self.addCleanup(worker.stop)
+        self.assertEqual(client.run(queue, 21).result, 42)
+        self.assertEqual(client._current, 2, "remembers the leader")
+
+    def test_only_standbys_is_an_error(self):
+        standby = _Standby()
+        self.addCleanup(standby.close)
+        client = Client(f"{standby.url},http://127.0.0.1:1")
+        self.addCleanup(client.close)
+        with self.assertRaises(TransportError):
+            client.queues()
+        with self.assertRaises(ApiError) as caught:
+            client.queues()  # now starting at the standby again
+        self.assertEqual(caught.exception.code, "not_leader")
+
+    def test_other_errors_are_not_retried_elsewhere(self):
+        client = Client(f"{os.environ['ORCH_URL']},http://127.0.0.1:1", token=os.environ.get("API_TOKEN"))
+        self.addCleanup(client.close)
+        with self.assertRaises(ApiError) as caught:
+            client.get(str(uuid.uuid4()))
+        self.assertEqual(caught.exception.status, 404)
+        self.assertEqual(client._current, 0)

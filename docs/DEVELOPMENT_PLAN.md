@@ -34,7 +34,8 @@ a trace spans client, orchestrator and worker; dashboard populated from Promethe
 Design choice: the scheduler stays in memory and makes every decision; Postgres is a write-through log of
 task snapshots, not a queue that workers claim from (`FOR UPDATE SKIP LOCKED`). That keeps dispatch
 latency independent of the database and group commit keeps write cost per task low. The cost is that one node
-owns a set of queues, which Slice 4 addresses with sharding and failover.
+owns a set of queues, which Slice 4 addresses with sharding. Standbys that take over automatically are in
+[failover](FAILOVER.md).
 
 Acceptance (met, see [benchmarks](benchmarks.md)): `docker kill` under load lost 0 of 11,171 acknowledged
 tasks; idempotency held across the restart; about 12k durable submits/s with p99 under 10 ms on 4 vCPU.

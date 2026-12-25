@@ -139,7 +139,7 @@ jobs:
         run: |
           cargo build --release --locked -p wo-server
           RUST_LOG=error nohup target/release/wo-server > server.log 2>&1 &
-          curl -fsS --retry 30 --retry-delay 1 --retry-connrefused "$ORCH_URL/healthz"
+          curl -fsS --retry 30 --retry-delay 1 --retry-connrefused "$ORCH_URL/readyz"
       - name: Python
         working-directory: sdks/python
         run: |

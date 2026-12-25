@@ -10,6 +10,7 @@ pip install "git+https://github.com/harshsh-dev/worker-orchestrator@v0.2.0#subdi
 from worker_orchestrator import Client, Worker, sequence
 
 client = Client("http://localhost:8080")  # token="..." if the server has one
+# With standbys, all addresses: Client("http://orch-a:8080,http://orch-b:8080")
 worker = Worker(client, "greetings")
 
 @worker.on("load")

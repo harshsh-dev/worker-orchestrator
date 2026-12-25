@@ -1,15 +1,18 @@
 //! Worker orchestrator server.
 
 use std::future::IntoFuture;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use wo_store::{PgStore, Store};
-
+use axum::Router;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use tower::ServiceExt;
 use wo_core::{QueueConfig, Scheduler};
-
 use wo_server::api;
-use wo_server::state::AppState;
+use wo_server::state::{AppState, Lease};
+use wo_store::{Leader, PgStore, Standby, Store};
 
 /// The system allocator keeps the memory of a backlog long after the backlog is gone.
 #[global_allocator]
@@ -47,49 +50,44 @@ async fn main() -> std::io::Result<()> {
     let retention = Duration::from_secs(env_or("RETENTION_SECS", 300));
     let tick = Duration::from_millis(env_or("TICK_MS", 100));
 
-    let state = match std::env::var("DATABASE_URL") {
-        Ok(url) => {
-            let pool_size = env_or("DATABASE_POOL_SIZE", 8);
-            let store = connect_with_retry(&url, pool_size).await;
-            let started = Instant::now();
-            let snapshot = match store.load().await {
-                Ok(s) => s,
-                Err(err) => {
-                    tracing::error!(%err, "cannot load state from the store");
-                    return Err(std::io::Error::other(err.to_string()));
-                }
-            };
-            let (queues, tasks, graphs) = (
-                snapshot.queues.len(),
-                snapshot.tasks.len(),
-                snapshot.graphs.len(),
-            );
-            let sched = match Scheduler::restore(
-                default_config,
-                retention,
-                snapshot.queues,
-                snapshot.tasks,
-                snapshot.graphs,
-                Instant::now(),
-            ) {
-                Ok(s) => s,
-                Err(err) => {
-                    tracing::error!(%err, "cannot rebuild state from the store");
-                    return Err(std::io::Error::other(err.to_string()));
-                }
-            };
-            tracing::info!(
-                queues,
-                tasks,
-                graphs,
-                took_ms = started.elapsed().as_millis() as u64,
-                "state restored from PostgreSQL"
-            );
-            AppState::with_store(sched, store)
+    // Serves at once: a standby answers its probes while it waits to lead.
+    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    tracing::info!(%bind, "orchestrator listening");
+    let active: Arc<OnceLock<Router>> = Arc::default();
+    let stopping = Arc::new(tokio::sync::Notify::new());
+    let signal = {
+        let stopping = Arc::clone(&stopping);
+        async move {
+            shutdown_signal().await;
+            stopping.notify_one(); // kept until someone waits for it
         }
-        Err(_) => {
-            tracing::warn!("DATABASE_URL not set: running in memory, nothing survives a restart");
-            AppState::in_memory(Scheduler::new(default_config, retention))
+    };
+    let server = axum::serve(listener, dispatcher(Arc::clone(&active)))
+        .with_graceful_shutdown(signal)
+        .into_future();
+    let mut server = tokio::spawn(server);
+
+    let started = async {
+        match std::env::var("DATABASE_URL") {
+            Ok(url) => lead(&url, default_config, retention)
+                .await
+                .map(|(state, leading)| (state, Some(leading))),
+            Err(_) => {
+                tracing::warn!(
+                    "DATABASE_URL not set: running in memory, nothing survives a restart"
+                );
+                Ok((
+                    AppState::in_memory(Scheduler::new(default_config, retention)),
+                    None,
+                ))
+            }
+        }
+    };
+    let (state, renewal) = tokio::select! {
+        r = started => r?,
+        () = stopping.notified() => {
+            tracing::info!("stopped before leading");
+            return Ok(());
         }
     };
 
@@ -104,21 +102,11 @@ async fn main() -> std::io::Result<()> {
             }
         })
     };
+    let _ = active.set(api::router_with_token(Arc::clone(&state), token));
+    tracing::info!("serving as leader");
 
-    let listener = tokio::net::TcpListener::bind(&bind).await?;
-    tracing::info!(%bind, "orchestrator listening");
-    let stopping = Arc::new(tokio::sync::Notify::new());
-    let signal = {
-        let stopping = Arc::clone(&stopping);
-        async move {
-            shutdown_signal().await;
-            stopping.notify_one();
-        }
-    };
-    let app = api::router_with_token(Arc::clone(&state), token);
-    let server = axum::serve(listener, app).with_graceful_shutdown(signal);
     tokio::select! {
-        served = server.into_future() => served?,
+        served = &mut server => served.map_err(std::io::Error::other)??,
         () = async {
             stopping.notified().await;
             tokio::time::sleep(SHUTDOWN_GRACE).await;
@@ -128,16 +116,174 @@ async fn main() -> std::io::Result<()> {
     if state.flush().await.is_err() {
         tracing::error!("final flush to the store did not complete");
     }
+    if let Some(renewal) = renewal {
+        // Hands over at once instead of letting a standby wait for the lease to run out.
+        renewal.resign().await;
+    }
     tracing::info!("orchestrator stopped");
     Ok(())
 }
 
+/// Leadership of a database: the task that renews the lease.
+struct Leading {
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Option<Leader>>,
+}
+
+impl Leading {
+    async fn resign(self) {
+        let _ = self.stop.send(());
+        if let Ok(Some(leader)) = self.task.await {
+            leader.resign().await;
+            tracing::info!("resigned; a standby can take over at once");
+        }
+    }
+}
+
+/// Waits to lead the database at `url` as a warm standby, takes over and restores the state.
+async fn lead(
+    url: &str,
+    default_config: QueueConfig,
+    retention: Duration,
+) -> std::io::Result<(Arc<AppState>, Leading)> {
+    let pool_size = env_or("DATABASE_POOL_SIZE", 8);
+    let lease = Duration::from_millis(env_or("LEADER_LEASE_MS", 5_000).max(500));
+    let node = std::env::var("NODE_ID").unwrap_or_else(|_| {
+        let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "orchestrator".into());
+        format!("{host}-{}", std::process::id())
+    });
+    let standby = standby_with_retry(url, pool_size, &node, lease).await;
+    let asked = Instant::now();
+    let (store, leader) = standby.lead(Duration::from_millis(250)).await;
+    let lease_state = Lease::until(asked + lease_margin(lease));
+    // Renew while loading: restoring a large state can take longer than the lease.
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let state_slot: Arc<OnceLock<Arc<AppState>>> = Arc::default();
+    let task = tokio::spawn(renew(
+        leader,
+        Arc::clone(&lease_state),
+        Arc::clone(&state_slot),
+        stopped,
+    ));
+
+    let started = Instant::now();
+    let snapshot = store.load().await.map_err(|err| {
+        tracing::error!(%err, "cannot load state from the store");
+        std::io::Error::other(err.to_string())
+    })?;
+    let (queues, tasks, graphs) = (
+        snapshot.queues.len(),
+        snapshot.tasks.len(),
+        snapshot.graphs.len(),
+    );
+    let sched = Scheduler::restore(
+        default_config,
+        retention,
+        snapshot.queues,
+        snapshot.tasks,
+        snapshot.graphs,
+        Instant::now(),
+    )
+    .map_err(|err| {
+        tracing::error!(%err, "cannot rebuild state from the store");
+        std::io::Error::other(err.to_string())
+    })?;
+    tracing::info!(
+        queues,
+        tasks,
+        graphs,
+        took_ms = started.elapsed().as_millis() as u64,
+        "state restored from PostgreSQL"
+    );
+    let state = AppState::with_store_and_lease(sched, store, lease_state);
+    let _ = state_slot.set(Arc::clone(&state));
+    Ok((state, Leading { stop, task }))
+}
+
+/// Serves a little less than the lease, so the clocks of this host and the database may
+/// differ in rate a bit before a standby could take over while this one still serves.
+fn lease_margin(lease: Duration) -> Duration {
+    lease - lease / 10
+}
+
+/// Renews the lease every third of it. Exits the process when another orchestrator took
+/// over (unless `EXIT_WHEN_REPLACED=false`), so its supervisor restarts it as a standby.
+/// Returns the leadership when asked to stop, to resign it.
+async fn renew(
+    mut leader: Leader,
+    lease: Arc<Lease>,
+    state: Arc<OnceLock<Arc<AppState>>>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) -> Option<Leader> {
+    let every = leader.lease() / 3;
+    loop {
+        tokio::select! {
+            _ = &mut stop => return Some(leader),
+            () = tokio::time::sleep(every) => {}
+        }
+        let asked = Instant::now();
+        let replaced = state.get().is_some_and(|s| s.is_replaced());
+        let renewed = if replaced {
+            Ok(false)
+        } else {
+            leader.renew().await
+        };
+        match renewed {
+            Ok(true) => lease.extend_to(asked + lease_margin(leader.lease())),
+            Ok(false) => {
+                if let Some(s) = state.get() {
+                    s.mark_replaced();
+                    s.metrics.set_leader(false);
+                }
+                if env_or("EXIT_WHEN_REPLACED", true) {
+                    tracing::error!(
+                        "another orchestrator has taken over the database; exiting so this one restarts as a standby"
+                    );
+                    std::process::exit(EXIT_REPLACED);
+                }
+                tracing::error!(
+                    "another orchestrator has taken over the database; no longer serving"
+                );
+                return None;
+            }
+            Err(err) => tracing::warn!(%err, "cannot renew the leader lease; retrying"),
+        }
+    }
+}
+
+/// Exit code of an orchestrator that another one replaced.
+const EXIT_REPLACED: i32 = 3;
+
+/// The API once leading; before that, standby answers.
+fn dispatcher(active: Arc<OnceLock<Router>>) -> Router {
+    Router::new().fallback(move |req: Request| {
+        let active = Arc::clone(&active);
+        async move {
+            match active.get() {
+                Some(app) => match app.clone().oneshot(req).await {
+                    Ok(res) => res,
+                    Err(never) => match never {},
+                },
+                None => standby_answer(req.uri().path()),
+            }
+        }
+    })
+}
+
+fn standby_answer(path: &str) -> Response {
+    match path {
+        "/healthz" => (StatusCode::OK, "standby").into_response(),
+        "/readyz" => (StatusCode::SERVICE_UNAVAILABLE, "standby").into_response(),
+        _ => api::not_leader(),
+    }
+}
+
 /// The database may start after the orchestrator (e.g. in Compose), so keep trying.
-async fn connect_with_retry(url: &str, pool_size: u32) -> PgStore {
+async fn standby_with_retry(url: &str, pool_size: u32, node: &str, lease: Duration) -> Standby {
     let mut delay = Duration::from_millis(500);
     loop {
-        match PgStore::connect(url, pool_size).await {
-            Ok(store) => return store,
+        match PgStore::standby(url, pool_size, node, lease).await {
+            Ok(standby) => return standby,
             Err(err) => {
                 tracing::warn!(%err, ?delay, "cannot connect to PostgreSQL; retrying");
                 tokio::time::sleep(delay).await;

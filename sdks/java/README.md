@@ -15,6 +15,7 @@ clone of tag `v0.2.0` with `cd sdks/java && mvn install`, then:
 import static io.github.harshshdev.wo.Step.sequence;
 
 Client client = new Client("http://localhost:8080"); // or new Client(url, token)
+// With standbys, all addresses: new Client("http://orch-a:8080,http://orch-b:8080")
 
 Worker worker = new Worker(client, "orders")
         .on("load", ctx -> orders.load(ctx.input("orderId")))

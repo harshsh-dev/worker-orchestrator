@@ -3280,6 +3280,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-opentelemetry",
+ "uuid",
  "wo-core",
 ]
 
@@ -3297,6 +3298,7 @@ dependencies = [
  "sqlx",
  "subtle",
  "tokio",
+ "tower",
  "tracing",
  "tracing-opentelemetry",
  "uuid",

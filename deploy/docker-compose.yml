@@ -1,7 +1,7 @@
 # Local stack: orchestrator + PostgreSQL + demo client + OpenTelemetry Collector + Jaeger + Prometheus + Grafana.
 #   docker compose -f deploy/docker-compose.yml up --build
 # Grafana http://localhost:3000 (dashboard "Worker Orchestrator"), Jaeger http://localhost:16686,
-# Prometheus http://localhost:9090, orchestrator API http://localhost:8080
+# Prometheus http://localhost:9090, orchestrator API http://localhost:8080 (its standby: 8081)
 # Ports are open to this machine only: Grafana has no login and the passwords are defaults.
 name: worker-orchestrator
 
@@ -22,13 +22,31 @@ services:
       OTEL_SERVICE_NAME: wo-orchestrator
       BIND_ADDR: 0.0.0.0:8080
       RETENTION_SECS: "120"
-      # Remove to run in memory only (nothing survives a restart).
+      # Remove to run in memory only (nothing survives a restart), and remove the standby.
       DATABASE_URL: postgres://wo:wo@postgres:5432/wo
+      NODE_ID: orchestrator
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:
       - otel-collector
       - postgres
+    restart: unless-stopped
+
+  # Waits, and takes over when the orchestrator above stops: docs/FAILOVER.md.
+  orchestrator-standby:
+    image: worker-orchestrator:dev
+    command: ["wo-server"]
+    environment:
+      <<: *otel-env
+      OTEL_SERVICE_NAME: wo-orchestrator
+      BIND_ADDR: 0.0.0.0:8080
+      RETENTION_SECS: "120"
+      DATABASE_URL: postgres://wo:wo@postgres:5432/wo
+      NODE_ID: orchestrator-standby
+    ports:
+      - "127.0.0.1:8081:8080"
+    depends_on:
+      - orchestrator
     restart: unless-stopped
 
   demo-client:
@@ -37,7 +55,7 @@ services:
     environment:
       <<: *otel-env
       OTEL_SERVICE_NAME: demo-client
-      ORCH_URL: http://orchestrator:8080
+      ORCH_URL: http://orchestrator:8080,http://orchestrator-standby:8080
       QUEUE: demo
       MAX_RUNNING: "500"
       WORKERS: "2"

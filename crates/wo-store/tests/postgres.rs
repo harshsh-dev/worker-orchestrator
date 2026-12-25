@@ -475,3 +475,116 @@ async fn archived_keys_are_found_until_they_expire_and_then_purged() {
     assert_eq!(store.purge_keys(6_000, 100).await.unwrap(), 0);
     assert_eq!(store.find_keys(one("a", false), 0).await.unwrap().len(), 1);
 }
+
+/// A throwaway database's URL.
+async fn fresh_url() -> Option<String> {
+    let url = std::env::var("DATABASE_URL").ok()?;
+    let name = format!("wo_test_{}", uuid::Uuid::new_v4().simple());
+    let mut admin = sqlx::PgConnection::connect(&url).await.unwrap();
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&mut admin)
+        .await
+        .unwrap();
+    let base = url.rsplit_once('/').map_or(url.as_str(), |(b, _)| b);
+    Some(format!("{base}/{name}"))
+}
+
+#[tokio::test]
+async fn one_leader_at_a_time_and_a_lapsed_one_is_fenced() {
+    let Some(url) = fresh_url().await else {
+        return;
+    };
+    let lease = Duration::from_millis(300);
+    let mut a = PgStore::standby(&url, 2, "a", lease).await.unwrap();
+    let mut b = PgStore::standby(&url, 2, "b", lease).await.unwrap();
+    let (a_store, mut a_lead) = a.try_lead().await.unwrap().expect("nobody leads yet");
+    assert!(b.try_lead().await.unwrap().is_none(), "a leads");
+    assert!(a_lead.renew().await.unwrap());
+    assert!(b.try_lead().await.unwrap().is_none(), "a renewed");
+
+    // a hangs in the middle of a write, which holds `wo_owner`, and stops renewing.
+    let mut hung = a_store.pool().begin().await.unwrap();
+    sqlx::query("SELECT epoch FROM wo_owner FOR SHARE")
+        .execute(&mut *hung)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let took = Instant::now();
+    let (b_store, b_lead) = b.try_lead().await.unwrap().expect("a's lease ran out");
+    assert!(
+        took.elapsed() < Duration::from_secs(1),
+        "waited {:?} for the hung write",
+        took.elapsed()
+    );
+    drop(hung); // its session was ended
+    assert!(b_lead.epoch() > a_lead.epoch());
+    assert!(!a_lead.renew().await.unwrap(), "a learns it was replaced");
+    let mut s = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
+    s.submit(req(None), Instant::now()).unwrap();
+    let changes = s.drain_changes();
+    // The first try may meet a connection that the takeover ended.
+    let mut refused = a_store.apply(&changes).await;
+    if !matches!(refused, Err(StoreError::NotOwner)) {
+        refused = a_store.apply(&changes).await;
+    }
+    assert!(matches!(refused, Err(StoreError::NotOwner)), "{refused:?}");
+    b_store.apply(&changes).await.unwrap();
+
+    // Resigning hands over at once, long before the lease would run out.
+    let mut c = PgStore::standby(&url, 2, "c", Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(c.try_lead().await.unwrap().is_none());
+    b_lead.resign().await;
+    assert!(c.try_lead().await.unwrap().is_some(), "b resigned");
+}
+
+#[tokio::test]
+async fn racing_standbys_elect_one_leader() {
+    let Some(url) = fresh_url().await else {
+        return;
+    };
+    let mut standbys = Vec::new();
+    for n in 0..4 {
+        standbys.push(
+            PgStore::standby(&url, 2, &format!("s{n}"), Duration::from_secs(60))
+                .await
+                .unwrap(),
+        );
+    }
+    let rounds = standbys.iter_mut().map(|s| s.try_lead());
+    let won = futures_join_all(rounds).await;
+    assert_eq!(won.into_iter().filter(|w| w.is_some()).count(), 1);
+}
+
+async fn futures_join_all<F, T, E>(futures: impl Iterator<Item = F>) -> Vec<T>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Debug,
+{
+    let mut out = Vec::new();
+    let pending: Vec<_> = futures.map(Box::pin).collect();
+    // Polled together on one task, so their round trips interleave.
+    let mut pending: Vec<_> = pending.into_iter().map(Some).collect();
+    std::future::poll_fn(|cx| {
+        let mut all = true;
+        for slot in pending.iter_mut() {
+            if let Some(f) = slot {
+                match f.as_mut().poll(cx) {
+                    std::task::Poll::Ready(r) => {
+                        out.push(r.unwrap());
+                        *slot = None;
+                    }
+                    std::task::Poll::Pending => all = false,
+                }
+            }
+        }
+        if all {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    out
+}
