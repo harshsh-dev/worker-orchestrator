@@ -115,8 +115,9 @@ impl Metrics {
             timeouts: counter(
                 &r,
                 "task_timeouts_total",
-                "Executions out of time: kind=attempt (timeout_ms) or total (max_duration_ms)",
-                &["queue", "kind"],
+                "Executions out of time, by block (the queue for a task without a plan): \
+                 kind=attempt (timeout_ms) or total (max_duration_ms)",
+                &["queue", "block", "kind"],
             ),
             polls: counter(
                 &r,
@@ -216,9 +217,13 @@ impl Metrics {
             Event::LeaseExpired { queue, .. } => {
                 self.lease_expired.with_label_values(&[queue]).inc()
             }
-            Event::TimedOut { queue, total, .. } => self
+            Event::TimedOut { run, queue, total } => self
                 .timeouts
-                .with_label_values(&[queue.as_str(), if *total { "total" } else { "attempt" }])
+                .with_label_values(&[
+                    queue.as_str(),
+                    run.block.as_deref().unwrap_or(queue),
+                    if *total { "total" } else { "attempt" },
+                ])
                 .inc(),
             Event::Finished {
                 queue,

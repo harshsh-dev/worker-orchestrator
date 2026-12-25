@@ -146,7 +146,7 @@ as for a cancel (Go cancels its context; Python and Java set the context's cance
 result. A handler that ignores the signal keeps running, so its work should be safe to repeat, as for any
 retry. A result that arrives before the reaper notices the
 timeout (within 100 ms) is still accepted. Deadlines are stored with the execution and survive restarts;
-`wo_task_timeouts_total{queue,kind}` counts them (`kind` is `attempt` or `total`). Time spent waiting to
+`wo_task_timeouts_total{queue,block,kind}` counts them (`kind` is `attempt` or `total`; `block` is the queue for a task without a plan). Time spent waiting to
 start is limited by `start_deadline_ms` instead.
 
 ## Sub-blocks: checkpoints, resume, fencing and idempotency

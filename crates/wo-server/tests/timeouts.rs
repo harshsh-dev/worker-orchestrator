@@ -29,7 +29,7 @@ async fn fresh_db() -> Option<String> {
 }
 
 /// An orchestrator restored from the database at `url`, with a fast ticker.
-async fn start(url: &str) -> (Client, tokio::task::JoinHandle<()>) {
+async fn start(url: &str) -> (Client, tokio::task::JoinHandle<()>, String) {
     let store = PgStore::connect(url, 4).await.unwrap();
     let snap = store.load().await.unwrap();
     let sched = Scheduler::restore(
@@ -57,7 +57,8 @@ async fn start(url: &str) -> (Client, tokio::task::JoinHandle<()>) {
             () = ticker => {}
         }
     });
-    (Client::new(format!("http://{addr}")).unwrap(), handle)
+    let base = format!("http://{addr}");
+    (Client::new(base.clone()).unwrap(), handle, base)
 }
 
 /// Hangs on payload "hang" (while the SDK keeps heartbeating), answers otherwise.
@@ -79,7 +80,7 @@ async fn a_hung_attempt_times_out_and_frees_its_key() {
         eprintln!("DATABASE_URL not set; skipping");
         return;
     };
-    let (client, server) = start(&url).await;
+    let (client, server, _) = start(&url).await;
     // Leases of 3 s with heartbeats every second: only the timeout can end the attempt.
     client
         .configure_queue(
@@ -113,7 +114,7 @@ async fn a_hung_attempt_times_out_and_frees_its_key() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     server.abort();
     worker.abort();
-    let (client, _server) = start(&url).await;
+    let (client, _server, base) = start(&url).await;
     tokio::spawn(
         Worker::new(client.clone(), WorkerConfig::new("q"))
             .run(Arc::new(Hang(Arc::clone(&runs))), std::future::pending()),
@@ -143,4 +144,15 @@ async fn a_hung_attempt_times_out_and_frees_its_key() {
     assert_eq!(after.state, TaskState::Succeeded);
     let next = client.get(next.id).await.unwrap();
     assert_eq!(next.state, TaskState::Succeeded, "the key was freed");
+    // Counted after the restart: the second attempt's timeout, by block and kind.
+    let metrics = reqwest::get(format!("{base}/metrics"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics.contains(r#"wo_task_timeouts_total{block="q",kind="attempt",queue="q"} "#),
+        "{metrics}"
+    );
 }
