@@ -169,6 +169,7 @@ impl IntoResponse for ApiError {
                     Error::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
                     Error::LeaseLost(_) => (StatusCode::CONFLICT, "lease_lost"),
                     Error::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
+                    Error::Overloaded(_) => (StatusCode::TOO_MANY_REQUESTS, "overloaded"),
                 };
                 (status, code, e.to_string())
             }
@@ -242,12 +243,15 @@ async fn submit(
     // A key whose task was already removed returns that task's outcome instead of running it again.
     // With a TTL of 0 the key only protects retries, so only tasks still kept count.
     if let Some(key) = &request.idempotency_key
-        && request.idempotency_ttl_ms != Some(0)
-        && let Some(rec) = st
-            .archived_key(&request.queue, key, request.plan.is_some())
+        && let Some(task) = st
+            .stored_key(
+                &request.queue,
+                key,
+                request.plan.is_some(),
+                request.idempotency_ttl_ms != Some(0),
+            )
             .await?
     {
-        let task = rec.view();
         tracing::Span::current().record("workflow.id", field::display(task.id));
         return Ok((
             StatusCode::OK,
@@ -304,7 +308,12 @@ async fn get_task(
     State(st): State<Arc<AppState>>,
     Path(id): Path<TaskId>,
 ) -> ApiResult<Json<TaskView>> {
-    st.run(|inner, _| inner.sched.get(id))
+    if let Some(view) = st.run(|inner, _| inner.sched.get(id)) {
+        return Ok(Json(view));
+    }
+    // Waiting in the store, not in memory.
+    st.stored_view(id)
+        .await?
         .map(Json)
         .ok_or(ApiError::Domain(Error::NotFound(id)))
 }
@@ -313,10 +322,23 @@ async fn cancel(
     State(st): State<Arc<AppState>>,
     Path(id): Path<TaskId>,
 ) -> ApiResult<Json<TaskView>> {
-    Ok(Json(
-        st.run_durable(|inner, now| inner.sched.cancel(id, now))
-            .await??,
-    ))
+    match st
+        .run_durable(|inner, now| inner.sched.cancel(id, now))
+        .await?
+    {
+        Err(Error::NotFound(_)) => {
+            // Waiting in the store: load it, then cancel it.
+            let item = st.claim(id).await?.ok_or(Error::NotFound(id))?;
+            Ok(Json(
+                st.run_durable(|inner, now| {
+                    inner.sched.page_in_one(item, now);
+                    inner.sched.cancel(id, now)
+                })
+                .await??,
+            ))
+        }
+        done => Ok(Json(done?)),
+    }
 }
 
 #[derive(Deserialize)]

@@ -16,4 +16,6 @@ pub use scheduler::{CheckpointAck, Event, HeartbeatAck, RunRef, Scheduler};
 #[cfg(test)]
 mod graph_tests;
 #[cfg(test)]
+mod paging_tests;
+#[cfg(test)]
 mod tests;

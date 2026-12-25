@@ -130,7 +130,10 @@ pub fn log(event: &Event) {
             state,
             total_time,
         } => finished(*id, queue, *state, *total_time),
-        Event::Started { .. } | Event::Requeued { .. } | Event::Checkpointed { .. } => {}
+        Event::Started { .. }
+        | Event::Requeued { .. }
+        | Event::Checkpointed { .. }
+        | Event::PagedIn { .. } => {}
     }
 }
 

@@ -3,12 +3,14 @@
 //! durable writes.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, mpsc, oneshot};
-use wo_core::{Change, Event, KeyRecord, LeasedTask, RunRef, Scheduler, TaskId, TaskView};
+use wo_core::{Change, Event, KeyRecord, LeasedTask, RunRef, Scheduler, Stored, TaskId, TaskView};
 use wo_store::{Store, StoreError, coalesce};
 
 use crate::history;
@@ -30,11 +32,41 @@ const PURGE_BATCH: u32 = 10_000;
 /// Most idempotency keys looked up in one query.
 const MAX_KEY_LOOKUPS: usize = 1_000;
 
-/// An idempotency key (queue, key, has a plan) to look up, and where to send the answer.
-type KeyQuery = (
-    (String, String, bool),
-    oneshot::Sender<Result<Option<KeyRecord>, ()>>,
-);
+/// How often the pager looks for queues whose hot window runs low.
+const PAGE_EVERY: Duration = Duration::from_millis(20);
+
+/// An idempotency key (queue, key, has a plan) to look up: among stored tasks (`live`), among
+/// archived keys (`archived`), and where to send the answer.
+struct KeyQuery {
+    key: (String, String, bool),
+    live: bool,
+    archived: bool,
+    answer: oneshot::Sender<Result<Option<Found>, ()>>,
+}
+
+/// What a key lookup found in the store.
+enum Found {
+    Archived(KeyRecord),
+    Live(Stored),
+}
+
+type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, StoreError>> + Send + 'a>>;
+
+/// The store calls the API makes directly, without the scheduler's writer.
+trait StoreCalls: Send + Sync {
+    fn fetch(&self, id: TaskId) -> StoreFuture<'_, Option<Stored>>;
+    fn claim(&self, id: TaskId) -> StoreFuture<'_, Option<Stored>>;
+}
+
+impl<S: Store> StoreCalls for S {
+    fn fetch(&self, id: TaskId) -> StoreFuture<'_, Option<Stored>> {
+        Box::pin(Store::fetch(self, id))
+    }
+
+    fn claim(&self, id: TaskId) -> StoreFuture<'_, Option<Stored>> {
+        Box::pin(Store::claim(self, id))
+    }
+}
 
 pub struct Inner {
     pub sched: Scheduler,
@@ -124,6 +156,8 @@ pub struct AppState {
     replaced: Arc<AtomicBool>,
     /// Looks up idempotency keys the scheduler no longer holds; `None` in in-memory mode.
     keys: Option<mpsc::UnboundedSender<KeyQuery>>,
+    /// Reads tasks the scheduler does not hold; `None` in in-memory mode.
+    store: Option<Arc<dyn StoreCalls>>,
     /// Woken whenever capacity or ready work may have changed, so long-polling workers re-check.
     pub work_changed: Arc<Notify>,
     pub metrics: Arc<Metrics>,
@@ -143,6 +177,7 @@ impl AppState {
             committed: Arc::new(AtomicU64::new(u64::MAX)),
             replaced: Arc::default(),
             keys: None,
+            store: None,
             work_changed: Arc::new(Notify::new()),
             metrics: Arc::new(Metrics::new()),
         })
@@ -173,6 +208,9 @@ impl AppState {
         let committed = Arc::new(AtomicU64::new(sched.last_submit_seq()));
         let replaced = Arc::new(AtomicBool::new(false));
         let work_changed = Arc::new(Notify::new());
+        let calls: Arc<dyn StoreCalls> = Arc::new(store.clone());
+        let paging = sched.is_paging();
+        let pager_store = store.clone();
         tokio::spawn(writer(
             store,
             rx,
@@ -181,7 +219,7 @@ impl AppState {
             Arc::clone(&work_changed),
             Arc::clone(&metrics),
         ));
-        Arc::new(Self {
+        let state = Arc::new(Self {
             inner: Mutex::new(Inner {
                 sched,
                 waiters: HashMap::new(),
@@ -191,9 +229,14 @@ impl AppState {
             committed,
             replaced,
             keys: Some(keys),
+            store: Some(calls),
             work_changed,
             metrics,
-        })
+        });
+        if paging {
+            tokio::spawn(pager(Arc::downgrade(&state), pager_store));
+        }
+        state
     }
 
     /// Leases ready tasks to a worker, passing over those whose submit is not committed yet.
@@ -212,28 +255,75 @@ impl AppState {
         self.run(|inner, now| inner.sched.poll_submitted(queue, max, committed, now))
     }
 
-    /// The archived record of an idempotency key whose task was removed, if the scheduler no
-    /// longer holds the key but the store does. `Ok(None)` means the key is free or still in
-    /// memory, so the submit goes to the scheduler, which then decides.
-    pub async fn archived_key(
+    /// The task of an idempotency key that only the store holds: a waiting task paged out
+    /// of memory, or (with `archived`) the archived record of a removed task. `Ok(None)`
+    /// means the key is free or in memory, so the submit goes to the scheduler, which decides.
+    pub async fn stored_key(
         &self,
         queue: &str,
         key: &str,
         graph: bool,
-    ) -> Result<Option<KeyRecord>, NotDurable> {
+        archived: bool,
+    ) -> Result<Option<TaskView>, NotDurable> {
         let Some(keys) = &self.keys else {
             return Ok(None);
         };
-        if self.run(|inner, now| inner.sched.knows_key(queue, key, graph, now)) {
+        let (known, live) = self.run(|inner, now| {
+            (
+                inner.sched.knows_key(queue, key, graph, now),
+                inner.sched.has_paged(queue),
+            )
+        });
+        if known || !(live || archived) {
             return Ok(None);
         }
         let (tx, rx) = oneshot::channel();
-        keys.send(((queue.to_owned(), key.to_owned(), graph), tx))
-            .map_err(|_| NotDurable)?;
+        keys.send(KeyQuery {
+            key: (queue.to_owned(), key.to_owned(), graph),
+            live,
+            archived,
+            answer: tx,
+        })
+        .map_err(|_| NotDurable)?;
         match tokio::time::timeout(KEY_LOOKUP_TIMEOUT, rx).await {
-            Ok(Ok(Ok(found))) => Ok(found),
+            Ok(Ok(Ok(None))) => Ok(None),
+            Ok(Ok(Ok(Some(Found::Archived(rec))))) => Ok(Some(rec.view())),
+            Ok(Ok(Ok(Some(Found::Live(stored))))) => Ok(self
+                .run(|inner, now| inner.sched.view_of(&stored, now))
+                .ok()),
             _ => Err(NotDurable),
         }
+    }
+
+    /// A task only the store holds, as a client sees it.
+    pub async fn stored_view(&self, id: TaskId) -> Result<Option<TaskView>, NotDurable> {
+        let Some(store) = &self.store else {
+            return Ok(None);
+        };
+        match store.fetch(id).await {
+            Ok(Some(stored)) => Ok(self
+                .run(|inner, now| inner.sched.view_of(&stored, now))
+                .ok()),
+            Ok(None) => Ok(None),
+            Err(err) => {
+                tracing::error!(%err, "cannot read a task from the store");
+                Err(NotDurable)
+            }
+        }
+    }
+
+    /// Takes a waiting task out of the store into memory, if only the store holds it.
+    pub async fn claim(&self, id: TaskId) -> Result<Option<Stored>, NotDurable> {
+        let Some(store) = &self.store else {
+            return Ok(None);
+        };
+        if self.flush().await.is_err() {
+            return Err(NotDurable);
+        }
+        store.claim(id).await.map_err(|err| {
+            tracing::error!(%err, "cannot load a task from the store");
+            NotDurable
+        })
     }
 
     /// True once another orchestrator owns the database: nothing done here is kept.
@@ -330,6 +420,7 @@ impl AppState {
                     }
                 }
                 Event::Submitted { .. }
+                | Event::PagedIn { .. }
                 | Event::Requeued { .. }
                 | Event::LeaseExpired { .. }
                 | Event::Woke { .. } => {
@@ -361,8 +452,10 @@ impl AppState {
             // Expiring leases now would only punish workers that cannot reach a leader.
             return;
         }
+        let committed = self.committed.load(Ordering::Acquire);
         let (stats, count) = self.run(|inner, now| {
             inner.sched.tick(now);
+            inner.sched.forget_paged_keys(committed);
             (inner.sched.queue_stats(), inner.sched.task_count())
         });
         self.metrics.set_queue_stats(&stats, count);
@@ -385,25 +478,132 @@ async fn find_keys<S: Store>(store: S, mut queries: mpsc::UnboundedReceiver<KeyQ
                 Err(_) => break,
             }
         }
-        let wanted = batch.iter().map(|(k, _)| k.clone()).collect();
-        match store.find_keys(wanted, unix_ms()).await {
-            Ok(found) => {
-                let mut found: HashMap<_, _> = found
-                    .into_iter()
-                    .map(|r| ((r.queue.clone(), r.key.clone(), r.graph), r))
-                    .collect();
-                for (k, tx) in batch {
-                    let _ = tx.send(Ok(found.remove(&k)));
+        let live_keys: Vec<_> = batch
+            .iter()
+            .filter(|q| q.live)
+            .map(|q| q.key.clone())
+            .collect();
+        let archived_keys: Vec<_> = batch
+            .iter()
+            .filter(|q| q.archived)
+            .map(|q| q.key.clone())
+            .collect();
+        let found = async {
+            let mut found = HashMap::new();
+            if !archived_keys.is_empty() {
+                for r in store.find_keys(archived_keys, unix_ms()).await? {
+                    found.insert(
+                        (r.queue.clone(), r.key.clone(), r.graph),
+                        Found::Archived(r),
+                    );
+                }
+            }
+            // A task that is still stored wins over an archived record of an older one.
+            if !live_keys.is_empty() {
+                for stored in store.find_live(live_keys).await? {
+                    let key = match &stored {
+                        Stored::Task(r) => r
+                            .idempotency_key
+                            .clone()
+                            .map(|k| (r.queue.clone(), k, false)),
+                        Stored::Graph(r) => r
+                            .idempotency_key
+                            .clone()
+                            .map(|k| (r.queue.clone(), k, true)),
+                    };
+                    if let Some(key) = key {
+                        found.insert(key, Found::Live(stored));
+                    }
+                }
+            }
+            Ok::<_, StoreError>(found)
+        };
+        match found.await {
+            Ok(mut found) => {
+                for q in batch {
+                    let _ = q.answer.send(Ok(found.remove(&q.key)));
                 }
             }
             Err(err) => {
                 tracing::error!(%err, "cannot look up idempotency keys");
-                for (_, tx) in batch {
-                    let _ = tx.send(Err(()));
+                for q in batch {
+                    let _ = q.answer.send(Err(()));
                 }
             }
         }
     }
+}
+
+/// Keeps each queue's hot window filled: loads the next waiting tasks from the store as the
+/// ones in memory start. A page-in starts only once every change so far is committed, so
+/// the store's view of what waits matches the scheduler's.
+async fn pager<S: Store>(state: Weak<AppState>, store: S) {
+    let mut interval = tokio::time::interval(PAGE_EVERY);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // After a full page-in, goes again at once: workers may drain faster than one window a tick.
+    let mut more = false;
+    // Queues whose last page-in failed.
+    let mut repair = std::collections::HashSet::new();
+    loop {
+        if !more {
+            interval.tick().await;
+        }
+        more = false;
+        let Some(st) = state.upgrade() else {
+            return;
+        };
+        if !st.is_serving() {
+            continue;
+        }
+        let requests = st.run(|inner, now| inner.sched.page_requests(now));
+        if requests.is_empty() {
+            continue;
+        }
+        if st.flush().await.is_err() {
+            st.run(|inner, now| {
+                for r in &requests {
+                    inner.sched.page_failed(&r.queue, now);
+                }
+            });
+            continue;
+        }
+        for request in requests {
+            let queue = request.queue.clone();
+            // A page-in that failed may have committed without an answer: its tasks are marked
+            // as in memory but are not. Release them before loading more.
+            if repair.contains(&queue) {
+                if let Err(err) = unpage(&st, &store, &queue).await {
+                    tracing::warn!(%err, %queue, "cannot release tasks of a failed page-in");
+                    st.run(|inner, now| inner.sched.page_failed(&queue, now));
+                    continue;
+                }
+                repair.remove(&queue);
+            }
+            match store.page_in(request.clone()).await {
+                Ok(items) => {
+                    let full = items.len() >= request.limit;
+                    st.run(|inner, now| inner.sched.page_in(&request, items, now));
+                    more |= full;
+                }
+                Err(err) => {
+                    tracing::warn!(%err, %queue, "page-in failed; retrying");
+                    repair.insert(queue.clone());
+                    st.run(|inner, now| inner.sched.page_failed(&queue, now));
+                }
+            }
+        }
+    }
+}
+
+/// Releases a queue's tasks the store marks as in memory that are not.
+async fn unpage<S: Store>(st: &AppState, store: &S, queue: &str) -> Result<(), StoreError> {
+    let (keep, up_to) =
+        st.run(|inner, _| (inner.sched.resident(queue), inner.sched.last_submit_seq()));
+    let released = store.unpage(queue.to_owned(), keep, up_to).await?;
+    if released > 0 {
+        tracing::info!(released, %queue, "released tasks of a failed page-in");
+    }
+    Ok(())
 }
 
 /// Deletes expired idempotency keys from the store, a batch at a time.

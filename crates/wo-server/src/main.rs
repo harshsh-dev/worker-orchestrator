@@ -21,6 +21,14 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 /// How long requests in progress, mostly workers waiting for tasks, may go on at shutdown.
 /// Well below the 10 s `docker stop` allows, so the final flush still happens.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
+/// Waiting tasks held in memory per queue; the rest wait in PostgreSQL until loaded.
+/// `HOT_TASKS_PER_QUEUE=0` keeps everything in memory.
+const DEFAULT_HOT_PER_QUEUE: usize = 10_000;
+/// Unfinished executions and multi-block tasks held in memory at most. Beyond it, new work
+/// waits in PostgreSQL, or (in memory or with paging off) submits get 429.
+const DEFAULT_MAX_IN_MEMORY: usize = 1_000_000;
+/// Finished tasks kept in memory (queryable) at most, besides `RETENTION_SECS`.
+const DEFAULT_MAX_FINISHED: usize = 100_000;
 
 fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name)
@@ -76,10 +84,10 @@ async fn main() -> std::io::Result<()> {
                 tracing::warn!(
                     "DATABASE_URL not set: running in memory, nothing survives a restart"
                 );
-                Ok((
-                    AppState::in_memory(Scheduler::new(default_config, retention)),
-                    None,
-                ))
+                let mut sched = Scheduler::new(default_config, retention);
+                sched.limit_unfinished(env_or("MAX_TASKS_IN_MEMORY", DEFAULT_MAX_IN_MEMORY));
+                sched.limit_finished(env_or("MAX_FINISHED_IN_MEMORY", DEFAULT_MAX_FINISHED));
+                Ok((AppState::in_memory(sched), None))
             }
         }
     };
@@ -167,7 +175,13 @@ async fn lead(
     ));
 
     let started = Instant::now();
-    let snapshot = store.load().await.map_err(|err| {
+    let hot = env_or("HOT_TASKS_PER_QUEUE", DEFAULT_HOT_PER_QUEUE);
+    let snapshot = if hot > 0 {
+        store.load_paged().await
+    } else {
+        store.load().await
+    }
+    .map_err(|err| {
         tracing::error!(%err, "cannot load state from the store");
         std::io::Error::other(err.to_string())
     })?;
@@ -176,7 +190,9 @@ async fn lead(
         snapshot.tasks.len(),
         snapshot.graphs.len(),
     );
-    let sched = Scheduler::restore(
+    let paged: u64 = snapshot.paged.iter().map(|p| p.count).sum();
+    let (paged_counts, max_seq) = (snapshot.paged, snapshot.max_seq);
+    let mut sched = Scheduler::restore(
         default_config,
         retention,
         snapshot.queues,
@@ -188,10 +204,20 @@ async fn lead(
         tracing::error!(%err, "cannot rebuild state from the store");
         std::io::Error::other(err.to_string())
     })?;
+    sched.raise_seq(max_seq);
+    for count in paged_counts {
+        sched.add_paged(count);
+    }
+    if hot > 0 {
+        sched.enable_paging(hot);
+    }
+    sched.limit_unfinished(env_or("MAX_TASKS_IN_MEMORY", DEFAULT_MAX_IN_MEMORY));
+    sched.limit_finished(env_or("MAX_FINISHED_IN_MEMORY", DEFAULT_MAX_FINISHED));
     tracing::info!(
         queues,
         tasks,
         graphs,
+        paged,
         took_ms = started.elapsed().as_millis() as u64,
         "state restored from PostgreSQL"
     );

@@ -30,6 +30,29 @@ and a complete, both persisted.
 - Memory: about 2 KB per task held by the orchestrator (1.1 M queued tasks = 2.3 GB). Large backlogs should
   eventually stay in the database and be paged in (planned with sharding, Slice 4).
 
+## Large backlog: 5 million queued tasks (2026-12-26)
+
+Paging on (default `HOT_TASKS_PER_QUEUE=10000`, `MAX_FINISHED_IN_MEMORY=100000`), PostgreSQL 17 in Docker with
+default settings, on a 10-core, 16 GB laptop. 5 million tasks submitted through the API, the orchestrator
+restarted with all of them waiting, then drained. RSS of the orchestrator sampled every 0.5 s.
+
+```sh
+TOTAL=5000000 PHASE=submit ./target/release/wo-bench   # then restart wo-server
+TOTAL=5000000 PHASE=drain DRAIN_SECS=1800 ./target/release/wo-bench
+```
+
+| Phase | Result | Orchestrator memory (RSS) |
+| --- | --- | --- |
+| Submit 5,000,000 (64 clients, durable) | 15,861/s, p50 3.5 ms, p99 10.8 ms, 0 errors | peak **42 MB**; 10,000 tasks in memory, 4,990,000 in PostgreSQL |
+| Restart with 5,000,000 waiting | ready in **3.4 s** (restore 3.26 s) | 11 MB after restore |
+| Drain 5,000,000 (4 workers x 500 slots) | 11,647/s, 429 s | peak **276 MB** (window plus the last 100,000 finished tasks) |
+
+- Without paging the same backlog would need about 10 GB (about 2 KB per task held), and its restart would load every row:
+  1.12 million took 8.8 s before.
+- Memory no longer grows with the backlog: the window, running tasks and recently finished tasks set it.
+- Draining is slower than with everything in memory (15,100/s in Slice 2): each task now also costs its
+  page-in and its early removal (a delete) once 100,000 newer tasks finished. Not tuned yet.
+
 ## Crash test (2026-12-15)
 
 Compose stack under the demo load (500 running), plus 8 clients submitting with idempotency keys to a

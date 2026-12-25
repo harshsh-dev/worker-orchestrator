@@ -10,4 +10,7 @@ pub enum Error {
     LeaseLost(TaskId),
     #[error("invalid request: {0}")]
     Invalid(String),
+    /// Too much unfinished work is held in memory; send the request again later.
+    #[error("overloaded: {0}")]
+    Overloaded(String),
 }

@@ -55,6 +55,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let keys: u64 = env_or("KEYS", 0);
     // Send an idempotency key with every task, as a caller that needs exactly-once submits does.
     let idempotent: bool = env_or("IDEMPOTENT", false);
+    // Submit exactly this many tasks instead of for SECS seconds (0: for SECS seconds).
+    let total: u64 = env_or("TOTAL", 0);
+    // "submit", "drain" (TOTAL tasks already queued) or "both".
+    let phase: String = env_or("PHASE", "both".to_owned());
     let run = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -66,22 +70,67 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     client.configure_queue(&queue, &config).await?;
 
+    let submitted = if phase == "drain" {
+        total
+    } else {
+        submit(
+            &client,
+            &queue,
+            concurrency,
+            secs,
+            total,
+            keys,
+            idempotent,
+            run,
+        )
+        .await?
+    };
+    if phase != "submit" {
+        drain(
+            &client,
+            &queue,
+            submitted,
+            workers,
+            worker_concurrency,
+            max_running,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn submit(
+    client: &Client,
+    queue: &str,
+    concurrency: usize,
+    secs: u64,
+    total: u64,
+    keys: u64,
+    idempotent: bool,
+    run: u128,
+) -> Result<u64, Box<dyn std::error::Error>> {
     // Phase 1: submit.
     let stop = Arc::new(AtomicBool::new(false));
+    let issued = Arc::new(AtomicU64::new(0));
     let errors = Arc::new(AtomicU64::new(0));
     let started = Instant::now();
     let mut tasks = Vec::with_capacity(concurrency);
     for c in 0..concurrency {
-        let (client, queue, stop, errors) = (
+        let (client, queue, stop, errors, issued) = (
             client.clone(),
-            queue.clone(),
+            queue.to_owned(),
             Arc::clone(&stop),
             Arc::clone(&errors),
+            Arc::clone(&issued),
         );
         tasks.push(tokio::spawn(async move {
             let mut latencies = Vec::new();
             let mut i: u64 = 0;
             while !stop.load(Ordering::Relaxed) {
+                if total > 0 && issued.fetch_add(1, Ordering::Relaxed) >= total {
+                    break;
+                }
                 i += 1;
                 let request = SubmitRequest {
                     queue: queue.clone(),
@@ -102,8 +151,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             latencies
         }));
     }
-    tokio::time::sleep(Duration::from_secs(secs)).await;
-    stop.store(true, Ordering::Relaxed);
+    if total == 0 {
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+        stop.store(true, Ordering::Relaxed);
+    }
     let mut latencies = Vec::new();
     for t in tasks {
         latencies.extend(t.await?);
@@ -120,7 +171,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         percentile(&latencies, 0.99),
         percentile(&latencies, 1.0),
     );
+    Ok(submitted)
+}
 
+async fn drain(
+    client: &Client,
+    queue: &str,
+    submitted: u64,
+    workers: usize,
+    worker_concurrency: usize,
+    max_running: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
     // Phase 2: drain with no-op workers.
     let done = Arc::new(AtomicU64::new(0));
     let handler = Arc::new(Noop(Arc::clone(&done)));
@@ -128,7 +189,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
     let mut pool = Vec::new();
     for w in 0..workers {
-        let mut config = WorkerConfig::new(queue.clone());
+        let mut config = WorkerConfig::new(queue.to_owned());
         config.worker_id = format!("bench-{w}");
         config.concurrency = worker_concurrency;
         config.max_batch = 256;

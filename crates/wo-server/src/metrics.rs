@@ -31,6 +31,8 @@ pub struct Metrics {
     key_blocked: IntGaugeVec,
     retry_wait: IntGaugeVec,
     sleeping: IntGaugeVec,
+    paged: IntGaugeVec,
+    paged_in: IntCounterVec,
     wake_lag: HistogramVec,
     tasks_in_memory: IntGauge,
     leader: IntGauge,
@@ -168,6 +170,17 @@ impl Metrics {
                 "queue_sleeping",
                 "Executions and tasks waiting for a timer (delay_ms or sleep), holding no worker",
             ),
+            paged: gauge(
+                &r,
+                "queue_paged",
+                "Tasks waiting in PostgreSQL, not in memory, until those ahead of them start",
+            ),
+            paged_in: counter(
+                &r,
+                "paged_in_total",
+                "Waiting tasks loaded from PostgreSQL into memory",
+                &["queue"],
+            ),
             wake_lag: histogram(
                 &r,
                 "timer_wake_lag_seconds",
@@ -281,6 +294,10 @@ impl Metrics {
                     .observe(total_time.as_secs_f64());
             }
             Event::Checkpointed { queue } => self.checkpoints.with_label_values(&[queue]).inc(),
+            Event::PagedIn { queue, count } => self
+                .paged_in
+                .with_label_values(&[queue])
+                .inc_by(u64::try_from(*count).unwrap_or(u64::MAX)),
         }
     }
 
@@ -323,6 +340,9 @@ impl Metrics {
                 .with_label_values(&q)
                 .set(to_i64(s.retry_wait));
             self.sleeping.with_label_values(&q).set(to_i64(s.sleeping));
+            self.paged
+                .with_label_values(&q)
+                .set(i64::try_from(s.paged).unwrap_or(i64::MAX));
         }
         self.tasks_in_memory.set(to_i64(tasks_in_memory));
     }
