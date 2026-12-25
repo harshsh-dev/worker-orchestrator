@@ -163,14 +163,92 @@ public final class Client {
         return new Task(call("POST", "/v1/tasks/" + encode(id) + "/cancel", null, null), mapper);
     }
 
-    private Task submit(String queue, Object payload, Step plan, TaskOptions options, Long waitMs) {
+    private ObjectNode submitBody(String queue, Object payload, Step plan, TaskOptions options) {
         ObjectNode body = mapper.createObjectNode();
         body.put("queue", queue);
         body.set("payload", mapper.valueToTree(payload));
         if (plan != null) {
             body.set("plan", mapper.valueToTree(plan));
         }
-        options.writeTo(body, mapper);
+        (options != null ? options : new TaskOptions()).writeTo(body, mapper);
+        return body;
+    }
+
+    /** Tasks per batch request at most, as the orchestrator accepts. */
+    private static final int BATCH_MAX = 1000;
+
+    /**
+     * Submits many tasks with few requests (1,000 per request). Returns one result per task, in
+     * order: the task, or the error it was refused with.
+     *
+     * <p>Like {@link #submit}, retries what failed for a transient reason (also 429 of single
+     * tasks) for a while; tasks without an idempotency key get a random one, so a retry creates
+     * nothing twice.
+     *
+     * @throws OrchestratorException only if a whole request was refused or never got through
+     */
+    public List<BatchResult> submitBatch(List<NewTask> tasks) {
+        List<ObjectNode> bodies = new ArrayList<>(tasks.size());
+        for (NewTask t : tasks) {
+            bodies.add(submitBody(t.queue(), t.payload(), t.plan(), t.options()));
+        }
+        List<BatchResult> out = new ArrayList<>(tasks.size());
+        for (int start = 0; start < bodies.size(); start += BATCH_MAX) {
+            out.addAll(submitChunk(bodies.subList(start, Math.min(start + BATCH_MAX, bodies.size()))));
+        }
+        return out;
+    }
+
+    private List<BatchResult> submitChunk(List<ObjectNode> bodies) {
+        BatchResult[] results = new BatchResult[bodies.size()];
+        List<Integer> pending = new ArrayList<>();
+        for (int i = 0; i < bodies.size(); i++) {
+            pending.add(i);
+        }
+        long backoff = 100;
+        long giveUp = System.nanoTime() + SUBMIT_RETRY_MS * 1_000_000;
+        while (true) {
+            boolean late = System.nanoTime() + backoff * 1_000_000 - giveUp > 0;
+            ObjectNode body = mapper.createObjectNode();
+            var array = body.putArray("tasks");
+            for (int i : pending) {
+                array.add(bodies.get(i));
+            }
+            try {
+                JsonNode answer = call("POST", "/v1/tasks:batch", body, null).path("results");
+                List<Integer> again = new ArrayList<>();
+                for (int k = 0; k < pending.size(); k++) {
+                    int i = pending.get(k);
+                    JsonNode item = answer.path(k);
+                    int status = item.path("status").asInt();
+                    if (status >= 200 && status < 300 && item.path("task").isObject()) {
+                        ObjectNode task = (ObjectNode) item.get("task");
+                        task.put("created", item.path("created").asBoolean(true));
+                        results[i] = new BatchResult(new Task(task, mapper), null);
+                    } else if (status == 429 && !late) {
+                        again.add(i);
+                    } else {
+                        JsonNode error = item.path("error");
+                        results[i] = new BatchResult(null, new ApiException(status,
+                                error.path("code").asText("unknown"), error.path("message").asText("")));
+                    }
+                }
+                if (again.isEmpty()) {
+                    return List.of(results);
+                }
+                pending = again;
+            } catch (OrchestratorException e) {
+                if (late || e.rejected() || Thread.currentThread().isInterrupted()) {
+                    throw e;
+                }
+            }
+            sleep(backoff);
+            backoff = Math.min(backoff * 2, 1000);
+        }
+    }
+
+    private Task submit(String queue, Object payload, Step plan, TaskOptions options, Long waitMs) {
+        ObjectNode body = submitBody(queue, payload, plan, options);
         if (waitMs != null) {
             body.put("wait_ms", waitMs);
         }

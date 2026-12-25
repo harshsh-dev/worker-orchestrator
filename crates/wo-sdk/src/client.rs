@@ -59,6 +59,21 @@ fn retry_safe(request: &SubmitRequest) -> std::borrow::Cow<'_, SubmitRequest> {
     std::borrow::Cow::Owned(request)
 }
 
+/// Tasks per batch request at most, as the orchestrator accepts.
+const BATCH_MAX: usize = 1_000;
+
+#[derive(Deserialize)]
+struct BatchResponse {
+    results: Vec<BatchItem>,
+}
+
+#[derive(Deserialize)]
+struct BatchItem {
+    status: u16,
+    task: Option<TaskView>,
+    error: Option<ErrorDetail>,
+}
+
 #[derive(Deserialize)]
 struct ErrorBody {
     error: ErrorDetail,
@@ -295,6 +310,88 @@ impl Client {
                     return Err(err);
                 }
                 Err(err) => tracing::debug!(%err, "submit failed; trying again"),
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(1));
+        }
+    }
+
+    /// Submits many tasks with few requests (1,000 per request). Returns one result per
+    /// request, in order: the task, or why it was refused. Like [`Client::submit`], retries
+    /// what failed for a transient reason (also `429` of single tasks) for a while, and sends
+    /// tasks without an idempotency key with a random one, so that a retry creates nothing
+    /// twice. Errs only if a whole request was refused or never got through.
+    #[tracing::instrument(name = "task.submit_batch", skip_all, fields(count = requests.len(), otel.kind = "client"))]
+    pub async fn submit_batch(
+        &self,
+        requests: &[SubmitRequest],
+    ) -> Result<Vec<Result<TaskView, ClientError>>, ClientError> {
+        let mut out = Vec::with_capacity(requests.len());
+        for chunk in requests.chunks(BATCH_MAX) {
+            let tasks: Vec<_> = chunk
+                .iter()
+                .map(|r| serde_json::to_value(retry_safe(r)).unwrap_or_default())
+                .collect();
+            out.extend(self.submit_chunk(tasks).await?);
+        }
+        Ok(out)
+    }
+
+    async fn submit_chunk(
+        &self,
+        tasks: Vec<serde_json::Value>,
+    ) -> Result<Vec<Result<TaskView, ClientError>>, ClientError> {
+        let give_up = tokio::time::Instant::now() + SUBMIT_RETRY;
+        let mut backoff = Duration::from_millis(100);
+        let mut results: Vec<Option<Result<TaskView, ClientError>>> =
+            (0..tasks.len()).map(|_| None).collect();
+        let mut pending: Vec<usize> = (0..tasks.len()).collect();
+        loop {
+            let body = serde_json::json!({
+                "tasks": pending.iter().map(|&i| &tasks[i]).collect::<Vec<_>>()
+            });
+            let req = self.http.post(self.url("/v1/tasks:batch")).json(&body);
+            let late = tokio::time::Instant::now() + backoff > give_up;
+            match self.send::<BatchResponse>(req).await {
+                Ok((_, batch)) => {
+                    let mut again = Vec::new();
+                    for (i, item) in pending.iter().copied().zip(batch.results) {
+                        let status = StatusCode::from_u16(item.status)
+                            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                        results[i] = Some(match (item.task, item.error) {
+                            (Some(task), _) if status.is_success() => Ok(task),
+                            _ if status == StatusCode::TOO_MANY_REQUESTS && !late => {
+                                again.push(i);
+                                continue;
+                            }
+                            (_, error) => {
+                                let error = error.unwrap_or(ErrorDetail {
+                                    code: "unknown".into(),
+                                    message: String::new(),
+                                });
+                                Err(ClientError::Api {
+                                    status,
+                                    code: error.code,
+                                    message: error.message,
+                                })
+                            }
+                        });
+                    }
+                    if again.is_empty() {
+                        return Ok(results.into_iter().flatten().collect());
+                    }
+                    tracing::debug!(
+                        count = again.len(),
+                        "tasks of a batch were refused for now; trying again"
+                    );
+                    pending = again;
+                }
+                Err(err)
+                    if err.is_rejected() || matches!(err, ClientError::InvalidToken) || late =>
+                {
+                    return Err(err);
+                }
+                Err(err) => tracing::debug!(%err, "batch submit failed; trying again"),
             }
             tokio::time::sleep(backoff).await;
             backoff = (backoff * 2).min(Duration::from_secs(1));

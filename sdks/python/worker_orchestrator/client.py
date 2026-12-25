@@ -7,7 +7,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 from urllib.parse import quote, urlsplit
 
 from .plan import Step, _step
@@ -97,6 +97,46 @@ class Task:
         )
 
 
+
+#: Tasks per batch request at most, as the orchestrator accepts.
+_BATCH_MAX = 1000
+
+
+def _submit_body(
+    queue: str,
+    payload: Any = None,
+    *,
+    plan: Optional[Step] = None,
+    on_failure: Optional[Step] = None,
+    concurrency_key: Optional[str] = None,
+    idempotency_key: Optional[str] = None,
+    idempotency_ttl_ms: Optional[int] = None,
+    priority: int = 0,
+    max_attempts: Optional[int] = None,
+    start_deadline_ms: Optional[int] = None,
+    delay_ms: Optional[int] = None,
+    timeout_ms: Optional[int] = None,
+    max_duration_ms: Optional[int] = None,
+) -> Dict[str, Any]:
+    if not idempotency_key and idempotency_ttl_ms is None:
+        idempotency_ttl_ms = 0  # a random key only makes retries safe
+    body = {
+        "queue": queue,
+        "payload": payload,
+        "plan": None if plan is None else _step(plan),
+        "on_failure": None if on_failure is None else _step(on_failure),
+        "concurrency_key": concurrency_key,
+        "idempotency_key": idempotency_key or str(uuid.uuid4()),
+        "idempotency_ttl_ms": idempotency_ttl_ms,
+        "priority": priority,
+        "max_attempts": max_attempts,
+        "start_deadline_ms": start_deadline_ms,
+        "delay_ms": delay_ms,
+        "timeout_ms": timeout_ms,
+        "max_duration_ms": max_duration_ms,
+    }
+    return {k: v for k, v in body.items() if v is not None}
+
 class Client:
     """Talks to the orchestrator. Safe to share between threads.
 
@@ -184,25 +224,23 @@ class Client:
         ``delay_ms``: start the task this long after the submit; until then it is
         ``sleeping`` and holds nothing.
         """
-        if not idempotency_key and idempotency_ttl_ms is None:
-            idempotency_ttl_ms = 0  # a random key only makes retries safe
-        body = {
-            "queue": queue,
-            "payload": payload,
-            "plan": None if plan is None else _step(plan),
-            "on_failure": None if on_failure is None else _step(on_failure),
-            "concurrency_key": concurrency_key,
-            "idempotency_key": idempotency_key or str(uuid.uuid4()),
-            "idempotency_ttl_ms": idempotency_ttl_ms,
-            "priority": priority,
-            "max_attempts": max_attempts,
-            "start_deadline_ms": start_deadline_ms,
-            "delay_ms": delay_ms,
-            "timeout_ms": timeout_ms,
-            "max_duration_ms": max_duration_ms,
-            "wait_ms": None if _wait is None else int(_wait * 1000),
-        }
-        body = {k: v for k, v in body.items() if v is not None}
+        body = _submit_body(
+            queue,
+            payload,
+            plan=plan,
+            on_failure=on_failure,
+            concurrency_key=concurrency_key,
+            idempotency_key=idempotency_key,
+            idempotency_ttl_ms=idempotency_ttl_ms,
+            priority=priority,
+            max_attempts=max_attempts,
+            start_deadline_ms=start_deadline_ms,
+            delay_ms=delay_ms,
+            timeout_ms=timeout_ms,
+            max_duration_ms=max_duration_ms,
+        )
+        if _wait is not None:
+            body["wait_ms"] = int(_wait * 1000)
         # Long enough to ride out a failover to a standby.
         backoff, give_up = 0.1, time.monotonic() + _SUBMIT_RETRY_SECS
         while True:
@@ -211,6 +249,54 @@ class Client:
             except OrchestratorError as err:
                 if time.monotonic() + backoff > give_up or (isinstance(err, ApiError) and err.rejected):
                     raise
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 1.0)
+
+    def submit_batch(
+        self, tasks: Iterable[Dict[str, Any]], *, traceparent: Optional[str] = None
+    ) -> List[Union[Task, ApiError]]:
+        """Submits many tasks with few requests (1,000 per request). Each task is a dict of
+        the arguments of :meth:`submit` (``queue``, ``payload``, ``concurrency_key``, ...).
+
+        Returns one entry per task, in order: the :class:`Task`, or the :class:`ApiError`
+        it was refused with. Like :meth:`submit`, retries what failed for a transient
+        reason (also ``429`` of single tasks) for a while; tasks without an idempotency key
+        get a random one, so a retry creates nothing twice. Raises only if a whole request
+        was refused or never got through.
+        """
+        bodies = [_submit_body(**t) for t in tasks]
+        out: List[Union[Task, ApiError]] = []
+        for start in range(0, len(bodies), _BATCH_MAX):
+            out.extend(self._submit_chunk(bodies[start : start + _BATCH_MAX], traceparent))
+        return out
+
+    def _submit_chunk(
+        self, bodies: List[Dict[str, Any]], traceparent: Optional[str]
+    ) -> List[Union[Task, ApiError]]:
+        results: List[Optional[Union[Task, ApiError]]] = [None] * len(bodies)
+        pending = list(range(len(bodies)))
+        backoff, give_up = 0.1, time.monotonic() + _SUBMIT_RETRY_SECS
+        while True:
+            late = time.monotonic() + backoff > give_up
+            try:
+                answer = self._call("POST", "/v1/tasks:batch", {"tasks": [bodies[i] for i in pending]}, traceparent)
+            except OrchestratorError as err:
+                if late or (isinstance(err, ApiError) and err.rejected):
+                    raise
+            else:
+                again = []
+                for i, item in zip(pending, answer["results"]):
+                    status = item["status"]
+                    if 200 <= status < 300:
+                        results[i] = Task._of({**item["task"], "created": item.get("created", True)})
+                    elif status == 429 and not late:
+                        again.append(i)
+                    else:
+                        error = item.get("error") or {}
+                        results[i] = ApiError(status, error.get("code", "unknown"), error.get("message", ""))
+                if not again:
+                    return [r for r in results if r is not None]
+                pending = again
             time.sleep(backoff)
             backoff = min(backoff * 2, 1.0)
 

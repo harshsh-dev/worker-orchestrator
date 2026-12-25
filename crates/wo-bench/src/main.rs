@@ -8,7 +8,9 @@
 //! submitted. Reports completed tasks per second (poll + complete round trips included).
 //!
 //! Env: ORCH_URL (http://localhost:8080), QUEUE (bench), CONCURRENCY (64), SECS (20),
-//! WORKERS (4), WORKER_CONCURRENCY (500), MAX_RUNNING (2000), KEYS (0 = no concurrency key).
+//! WORKERS (4), WORKER_CONCURRENCY (500), MAX_RUNNING (2000), KEYS (0 = no concurrency key),
+//! BATCH (1; above 1, each client submits that many tasks per request to the batch endpoint),
+//! TOTAL (0 = for SECS seconds), PHASE (both, submit or drain).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -57,6 +59,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let idempotent: bool = env_or("IDEMPOTENT", false);
     // Submit exactly this many tasks instead of for SECS seconds (0: for SECS seconds).
     let total: u64 = env_or("TOTAL", 0);
+    // Tasks per submit request: above 1, the batch endpoint.
+    let batch: u64 = env_or("BATCH", 1).max(1);
     // "submit", "drain" (TOTAL tasks already queued) or "both".
     let phase: String = env_or("PHASE", "both".to_owned());
     let run = std::time::SystemTime::now()
@@ -79,6 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             concurrency,
             secs,
             total,
+            batch,
             keys,
             idempotent,
             run,
@@ -106,6 +111,7 @@ async fn submit(
     concurrency: usize,
     secs: u64,
     total: u64,
+    batch: u64,
     keys: u64,
     idempotent: bool,
     run: u128,
@@ -128,23 +134,52 @@ async fn submit(
             let mut latencies = Vec::new();
             let mut i: u64 = 0;
             while !stop.load(Ordering::Relaxed) {
-                if total > 0 && issued.fetch_add(1, Ordering::Relaxed) >= total {
-                    break;
+                let mut n = batch;
+                if total > 0 {
+                    let before = issued.fetch_add(batch, Ordering::Relaxed);
+                    if before >= total {
+                        break;
+                    }
+                    n = n.min(total - before);
                 }
-                i += 1;
-                let request = SubmitRequest {
-                    queue: queue.clone(),
-                    payload: json!({ "c": c, "i": i }),
-                    concurrency_key: (keys > 0)
-                        .then(|| format!("k{}", (c as u64 * 7919 + i) % keys)),
-                    idempotency_key: idempotent.then(|| format!("bench-{run}-{c}-{i}")),
-                    ..SubmitRequest::default()
-                };
+                let requests: Vec<_> = (0..n)
+                    .map(|_| {
+                        i += 1;
+                        SubmitRequest {
+                            queue: queue.clone(),
+                            payload: json!({ "c": c, "i": i }),
+                            concurrency_key: (keys > 0)
+                                .then(|| format!("k{}", (c as u64 * 7919 + i) % keys)),
+                            idempotency_key: idempotent.then(|| format!("bench-{run}-{c}-{i}")),
+                            ..SubmitRequest::default()
+                        }
+                    })
+                    .collect();
                 let t = Instant::now();
-                match client.submit(&request).await {
-                    Ok(_) => latencies.push(t.elapsed()),
+                if batch == 1 {
+                    match client.submit(&requests[0]).await {
+                        Ok(_) => latencies.push(t.elapsed()),
+                        Err(_) => {
+                            errors.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    continue;
+                }
+                // Latency of a batch counts for each of its tasks.
+                match client.submit_batch(&requests).await {
+                    Ok(results) => {
+                        let took = t.elapsed();
+                        for r in results {
+                            match r {
+                                Ok(_) => latencies.push(took),
+                                Err(_) => {
+                                    errors.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
                     Err(_) => {
-                        errors.fetch_add(1, Ordering::Relaxed);
+                        errors.fetch_add(n, Ordering::Relaxed);
                     }
                 }
             }

@@ -27,6 +27,25 @@ class SdkTest(unittest.TestCase):
         task = self.client.run(self.queue, {"a": [1, "ü"]})
         self.assertEqual(task.result, {"got": {"a": [1, "ü"]}, "same": True})
 
+    def test_batch_submit(self):
+        seen = []
+        self.worker.on(self.queue, lambda ctx: seen.append(ctx.payload) or ctx.payload)
+        tasks = [{"queue": self.queue, "payload": i} for i in range(1500)]
+        tasks[700] = {"queue": self.queue, "payload": 700, "on_failure": block("undo")}  # no plan
+        tasks.append({"queue": self.queue, "payload": "once", "idempotency_key": "k"})
+        tasks.append({"queue": self.queue, "payload": "once", "idempotency_key": "k"})
+        results = self.client.submit_batch(tasks)
+        self.assertEqual(len(results), 1502)
+        self.assertIsInstance(results[700], ApiError)
+        self.assertEqual(results[700].status, 400)
+        self.assertEqual(results[1500].id, results[1501].id)
+        self.assertFalse(results[1501].created)
+        self.worker.start()
+        deadline = time.time() + 20
+        while len(seen) < 1500 and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(sorted(p for p in seen if p != "once"), [i for i in range(1500) if i != 700])
+
     def test_plan_passes_input_payload_and_results(self):
         self.worker.on("a", lambda ctx: ctx.input["n"] + 1)
 

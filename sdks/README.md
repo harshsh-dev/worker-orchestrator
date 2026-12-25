@@ -23,6 +23,8 @@ What they do for you:
 - Submitting is safe to retry: without an idempotency key, a random one is sent, kept only as long as the task.
 - With a key of yours, submitting it again returns the first task for 7 days by default, even after the task was
   removed (`archived` is then true). Set `idempotency_ttl_ms` per queue or per submit.
+- Many tasks at once: `submitBatch` / `submit_batch` / `SubmitBatch` send 1,000 per request and return a result per
+  task. See [batch submit](../docs/OUTBOX.md#batch-submit).
 
 **A step can run twice** if its worker dies before the result is saved. The `key` a sub-block gets is
 the same on every attempt: pass it to the system you call, such as a payment provider, so that it can

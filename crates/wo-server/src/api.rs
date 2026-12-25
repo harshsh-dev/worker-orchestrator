@@ -35,6 +35,10 @@ pub fn router_with_token(state: Arc<AppState>, token: Option<String>) -> Router 
         .route("/v1/queues", get(list_queues))
         .route("/v1/queues/{name}", put(configure_queue).get(get_queue))
         .route("/v1/tasks", post(submit))
+        .route(
+            "/v1/tasks:batch",
+            post(submit_batch).layer(axum::extract::DefaultBodyLimit::max(BATCH_BODY_LIMIT)),
+        )
         .route("/v1/tasks/{id}", get(get_task))
         .route("/v1/tasks/{id}/cancel", post(cancel))
         .route("/v1/tasks/{id}/heartbeat", post(heartbeat))
@@ -161,16 +165,21 @@ impl From<NotDurable> for ApiError {
     }
 }
 
+/// HTTP status and error code of a scheduler error.
+fn status_of(e: &Error) -> (StatusCode, &'static str) {
+    match e {
+        Error::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+        Error::LeaseLost(_) => (StatusCode::CONFLICT, "lease_lost"),
+        Error::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
+        Error::Overloaded(_) => (StatusCode::TOO_MANY_REQUESTS, "overloaded"),
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code, message) = match &self {
             Self::Domain(e) => {
-                let (status, code) = match e {
-                    Error::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
-                    Error::LeaseLost(_) => (StatusCode::CONFLICT, "lease_lost"),
-                    Error::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
-                    Error::Overloaded(_) => (StatusCode::TOO_MANY_REQUESTS, "overloaded"),
-                };
+                let (status, code) = status_of(e);
                 (status, code, e.to_string())
             }
             Self::NotDurable => (
@@ -218,6 +227,118 @@ struct SubmitBody {
     /// Wait up to this long for the task to finish before answering (synchronous mode).
     #[serde(default)]
     wait_ms: Option<u64>,
+}
+
+/// Tasks in one batch submit at most.
+const MAX_BATCH: usize = 1_000;
+/// Size of a batch request at most: 1,000 payloads of 16 KB.
+const BATCH_BODY_LIMIT: usize = 16 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct BatchBody {
+    tasks: Vec<SubmitRequest>,
+}
+
+#[derive(Serialize)]
+struct BatchResponse {
+    /// One per submitted task, in order.
+    results: Vec<BatchItem>,
+}
+
+/// Outcome of one task of a batch: `201` created, `200` its idempotency key matched an
+/// existing task (returned instead), or an error status with `error`.
+#[derive(Serialize)]
+struct BatchItem {
+    status: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task: Option<TaskView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<serde_json::Value>,
+}
+
+impl BatchItem {
+    fn task(task: TaskView, created: bool) -> Self {
+        Self {
+            status: if created { 201 } else { 200 },
+            task: Some(task),
+            created: Some(created),
+            error: None,
+        }
+    }
+
+    fn error(e: &Error) -> Self {
+        let (status, code) = status_of(e);
+        Self {
+            status: status.as_u16(),
+            task: None,
+            created: None,
+            error: Some(serde_json::json!({ "code": code, "message": e.to_string() })),
+        }
+    }
+}
+
+/// Submits up to 1,000 tasks at once. Each is accepted or refused on its own (see
+/// [`BatchItem`]); all accepted ones are committed together before the answer. If that
+/// commit is not confirmed, the whole batch answers 503 and can be sent again: with
+/// idempotency keys, nothing is created twice.
+async fn submit_batch(
+    State(st): State<Arc<AppState>>,
+    Json(body): Json<BatchBody>,
+) -> ApiResult<Json<BatchResponse>> {
+    let mut requests = body.tasks;
+    if requests.is_empty() || requests.len() > MAX_BATCH {
+        return Err(Error::Invalid(format!(
+            "a batch holds 1 to {MAX_BATCH} tasks, not {}",
+            requests.len()
+        ))
+        .into());
+    }
+    let trace = wo_telemetry::current_traceparent();
+    for r in &mut requests {
+        if r.trace_context.is_none() {
+            r.trace_context.clone_from(&trace);
+        }
+    }
+    // Keys only the store holds, looked up together (the lookups share queries).
+    let mut found: Vec<Option<TaskView>> = vec![None; requests.len()];
+    let mut lookups = tokio::task::JoinSet::new();
+    for (i, r) in requests.iter().enumerate() {
+        if let Some(key) = &r.idempotency_key {
+            let (st, queue, key) = (Arc::clone(&st), r.queue.clone(), key.clone());
+            let (graph, archived) = (r.plan.is_some(), r.idempotency_ttl_ms != Some(0));
+            lookups.spawn(async move { (i, st.stored_key(&queue, &key, graph, archived).await) });
+        }
+    }
+    while let Some(done) = lookups.join_next().await {
+        let (i, task) = done.map_err(|_| ApiError::NotDurable)?;
+        found[i] = task?;
+    }
+    let results = st
+        .run_durable(|inner, now| {
+            requests
+                .into_iter()
+                .zip(found)
+                .map(|(request, found)| {
+                    if let Some(task) = found {
+                        return BatchItem::task(task, false);
+                    }
+                    let label = request.idempotency_key.clone();
+                    match inner.sched.submit(request, now) {
+                        Ok((task, created)) => {
+                            if created {
+                                history::submitted(&task, label.as_deref());
+                            }
+                            BatchItem::task(task, created)
+                        }
+                        Err(e) => BatchItem::error(&e),
+                    }
+                })
+                .collect()
+        })
+        .await?;
+    Ok(Json(BatchResponse { results }))
 }
 
 #[derive(Serialize)]
