@@ -291,6 +291,8 @@ pub(crate) mod persistence {
         pub(crate) keys: HashMap<(String, String, bool), KeyRecord>,
         /// Tasks and multi-block tasks that are not in memory.
         pub(crate) paged: std::collections::HashSet<TaskId>,
+        /// Tasks that failed for good.
+        pub(crate) dead: Vec<crate::DeadLetter>,
     }
 
     impl Fake {
@@ -320,6 +322,7 @@ pub(crate) mod persistence {
                         self.paged.insert(r.id);
                         self.tasks.insert(r.id, *r);
                     }
+                    Change::DeadLetter(d) => self.dead.push(*d),
                     Change::PageOutGraph(r) => {
                         self.paged.insert(r.id);
                         self.graphs.insert(r.id, *r);

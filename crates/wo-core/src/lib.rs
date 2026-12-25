@@ -14,6 +14,8 @@ pub use plan::{BlockSpec, BlockState, Join, NodeStatus, OnFailure, ParallelSpec,
 pub use scheduler::{CheckpointAck, Event, HeartbeatAck, RunRef, Scheduler};
 
 #[cfg(test)]
+mod dead_letter_tests;
+#[cfg(test)]
 mod graph_tests;
 #[cfg(test)]
 mod paging_tests;

@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, mpsc, oneshot};
 use wo_core::{Change, Event, KeyRecord, LeasedTask, RunRef, Scheduler, Stored, TaskId, TaskView};
-use wo_store::{Store, StoreError, coalesce};
+use wo_store::{DeadLetterEntry, DeadLetterQuery, Store, StoreError, coalesce};
 
+use crate::dead::MemoryDeadLetters;
 use crate::history;
 use crate::metrics::Metrics;
 
@@ -28,6 +29,21 @@ const MIN_ARCHIVE_HOLD: Duration = Duration::from_secs(60);
 /// How often expired idempotency keys are deleted from the store, and how many at a time.
 const PURGE_EVERY: Duration = Duration::from_secs(60);
 const PURGE_BATCH: u32 = 10_000;
+
+/// How long dead letters are kept unless `DEAD_LETTER_RETENTION_SECS` says otherwise.
+pub const DEAD_LETTER_RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
+
+fn dead_letter_retention() -> Duration {
+    retention_of(std::env::var("DEAD_LETTER_RETENTION_SECS").ok().as_deref())
+}
+
+/// Seconds from the environment, or the default if unset or not a number.
+fn retention_of(secs: Option<&str>) -> Duration {
+    secs.and_then(|v| v.parse().ok())
+        .map_or(DEAD_LETTER_RETENTION, Duration::from_secs)
+}
+/// Most dead letters kept without a store.
+const MAX_DEAD_IN_MEMORY: usize = 100_000;
 
 /// Most idempotency keys looked up in one query.
 const MAX_KEY_LOOKUPS: usize = 1_000;
@@ -56,6 +72,10 @@ type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, StoreError>> + S
 trait StoreCalls: Send + Sync {
     fn fetch(&self, id: TaskId) -> StoreFuture<'_, Option<Stored>>;
     fn claim(&self, id: TaskId) -> StoreFuture<'_, Option<Stored>>;
+    fn dead_letters(&self, q: DeadLetterQuery) -> StoreFuture<'_, Vec<DeadLetterEntry>>;
+    fn dead_letter(&self, id: TaskId) -> StoreFuture<'_, Option<DeadLetterEntry>>;
+    fn record_replay(&self, original: TaskId, replay: TaskId) -> StoreFuture<'_, ()>;
+    fn replay_of(&self, id: TaskId) -> StoreFuture<'_, Option<TaskId>>;
 }
 
 impl<S: Store> StoreCalls for S {
@@ -65,6 +85,22 @@ impl<S: Store> StoreCalls for S {
 
     fn claim(&self, id: TaskId) -> StoreFuture<'_, Option<Stored>> {
         Box::pin(Store::claim(self, id))
+    }
+
+    fn dead_letters(&self, q: DeadLetterQuery) -> StoreFuture<'_, Vec<DeadLetterEntry>> {
+        Box::pin(Store::dead_letters(self, q))
+    }
+
+    fn dead_letter(&self, id: TaskId) -> StoreFuture<'_, Option<DeadLetterEntry>> {
+        Box::pin(Store::dead_letter(self, id))
+    }
+
+    fn record_replay(&self, original: TaskId, replay: TaskId) -> StoreFuture<'_, ()> {
+        Box::pin(Store::record_replay(self, original, replay, unix_ms()))
+    }
+
+    fn replay_of(&self, id: TaskId) -> StoreFuture<'_, Option<TaskId>> {
+        Box::pin(Store::replay_of(self, id))
     }
 }
 
@@ -158,6 +194,10 @@ pub struct AppState {
     keys: Option<mpsc::UnboundedSender<KeyQuery>>,
     /// Reads tasks the scheduler does not hold; `None` in in-memory mode.
     store: Option<Arc<dyn StoreCalls>>,
+    /// Dead letters in in-memory mode (the store keeps them otherwise).
+    dead: Mutex<MemoryDeadLetters>,
+    /// How long dead letters are kept.
+    dead_retention: Duration,
     /// Woken whenever capacity or ready work may have changed, so long-polling workers re-check.
     pub work_changed: Arc<Notify>,
     pub metrics: Arc<Metrics>,
@@ -178,6 +218,8 @@ impl AppState {
             replaced: Arc::default(),
             keys: None,
             store: None,
+            dead: Mutex::new(MemoryDeadLetters::new(MAX_DEAD_IN_MEMORY)),
+            dead_retention: dead_letter_retention(),
             work_changed: Arc::new(Notify::new()),
             metrics: Arc::new(Metrics::new()),
         })
@@ -202,6 +244,7 @@ impl AppState {
         let (keys, queries) = mpsc::unbounded_channel();
         tokio::spawn(find_keys(store.clone(), queries));
         tokio::spawn(purge_keys(store.clone()));
+        tokio::spawn(purge_dead_letters(store.clone(), dead_letter_retention()));
         let (tx, rx) = mpsc::unbounded_channel();
         let metrics = Arc::new(Metrics::new());
         // Everything restored from the store is committed.
@@ -230,6 +273,8 @@ impl AppState {
             replaced,
             keys: Some(keys),
             store: Some(calls),
+            dead: Mutex::new(MemoryDeadLetters::new(0)),
+            dead_retention: dead_letter_retention(),
             work_changed,
             metrics,
         });
@@ -326,6 +371,73 @@ impl AppState {
         })
     }
 
+    fn memory_dead(&self) -> MutexGuard<'_, MemoryDeadLetters> {
+        self.dead.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Dead letters of a queue, oldest failure first, including those of tasks that just
+    /// failed.
+    pub async fn dead_letters(
+        &self,
+        query: DeadLetterQuery,
+    ) -> Result<Vec<DeadLetterEntry>, NotDurable> {
+        let Some(store) = &self.store else {
+            return Ok(self.memory_dead().list(&query));
+        };
+        self.flush().await?;
+        store.dead_letters(query).await.map_err(|err| {
+            tracing::error!(%err, "cannot read dead letters");
+            NotDurable
+        })
+    }
+
+    /// The dead letter of task `id`, if it failed for good.
+    pub async fn dead_letter(&self, id: TaskId) -> Result<Option<DeadLetterEntry>, NotDurable> {
+        let Some(store) = &self.store else {
+            return Ok(self.memory_dead().get(id));
+        };
+        self.flush().await?;
+        store.dead_letter(id).await.map_err(|err| {
+            tracing::error!(%err, "cannot read a dead letter");
+            NotDurable
+        })
+    }
+
+    /// Records that task `replay` was made from dead letter `original`.
+    pub async fn record_replay(&self, original: TaskId, replay: TaskId) -> Result<(), NotDurable> {
+        let Some(store) = &self.store else {
+            self.memory_dead().record_replay(original, replay);
+            return Ok(());
+        };
+        // The store refuses if another orchestrator took over.
+        store.record_replay(original, replay).await.map_err(|err| {
+            if matches!(err, StoreError::NotOwner) {
+                self.mark_replaced();
+            }
+            tracing::error!(%err, "cannot record a replay");
+            NotDurable
+        })
+    }
+
+    /// The dead letter task `id` was replayed from, if it is a replay.
+    pub async fn replay_of(&self, id: TaskId) -> Result<Option<TaskId>, NotDurable> {
+        let Some(store) = &self.store else {
+            return Ok(self.memory_dead().replay_of(id));
+        };
+        store.replay_of(id).await.map_err(|err| {
+            tracing::error!(%err, "cannot read replay lineage");
+            NotDurable
+        })
+    }
+
+    /// Drops dead letters older than their retention (in-memory mode; a store purges its own).
+    fn purge_memory_dead(&self) {
+        if self.store.is_none() {
+            let before = unix_ms().saturating_sub(duration_ms(self.dead_retention));
+            self.memory_dead().purge(before);
+        }
+    }
+
     /// True once another orchestrator owns the database: nothing done here is kept.
     pub fn is_replaced(&self) -> bool {
         self.replaced.load(Ordering::Acquire)
@@ -378,7 +490,15 @@ impl AppState {
         let out = f(&mut inner, now);
 
         // Hand changes to the writer while still holding the lock, so batches stay in order.
-        let changes = inner.sched.drain_changes();
+        let mut changes = inner.sched.drain_changes();
+        if self.persist.is_none() {
+            let mut dead = self.dead.lock().unwrap_or_else(PoisonError::into_inner);
+            for c in changes.drain(..) {
+                if let Change::DeadLetter(d) = c {
+                    dead.add(*d);
+                }
+            }
+        }
         let mut ack_rx = None;
         if let Some(persist) = &self.persist
             && (!changes.is_empty() || want_ack)
@@ -448,6 +568,7 @@ impl AppState {
     pub fn tick(&self) {
         let serving = self.is_serving();
         self.metrics.set_leader(serving);
+        self.purge_memory_dead();
         if !serving {
             // Expiring leases now would only punish workers that cannot reach a leader.
             return;
@@ -625,6 +746,30 @@ async fn purge_keys<S: Store>(store: S) {
     }
 }
 
+/// Deletes dead letters (and replay lineage) older than `retention`, a batch at a time.
+async fn purge_dead_letters<S: Store>(store: S, retention: Duration) {
+    let mut interval = tokio::time::interval(PURGE_EVERY);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        interval.tick().await;
+        let before = unix_ms().saturating_sub(duration_ms(retention));
+        loop {
+            match store.purge_dead_letters(before, PURGE_BATCH).await {
+                Ok(n) if n >= u64::from(PURGE_BATCH) => tokio::task::yield_now().await,
+                Ok(_) => break,
+                Err(err) => {
+                    tracing::warn!(%err, "cannot delete old dead letters");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn duration_ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
 fn unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -689,5 +834,17 @@ async fn writer<S: Store>(
         for ack in acks.into_iter().flatten() {
             let _ = ack.send(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dead_letter_retention_comes_from_the_environment() {
+        assert_eq!(retention_of(Some("60")), Duration::from_secs(60));
+        assert_eq!(retention_of(Some("a week")), DEAD_LETTER_RETENTION);
+        assert_eq!(retention_of(None), DEAD_LETTER_RETENTION);
     }
 }

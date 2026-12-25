@@ -21,9 +21,9 @@ use uuid::Uuid;
 
 use crate::error::Error;
 use crate::model::{
-    BlockView, Change, Checkpoint, FailedBlock, Failure, GraphRecord, KeyRecord, LeasedTask,
-    MAX_IDEMPOTENCY_TTL_MS, Outcome, PageRequest, PagedCount, QueueConfig, QueueStats, SleepAck,
-    Stored, SubmitRequest, TaskId, TaskRecord, TaskState, TaskView, Timeouts,
+    BlockView, Change, Checkpoint, DeadLetter, FailedBlock, Failure, GraphRecord, KeyRecord,
+    LeasedTask, MAX_IDEMPOTENCY_TTL_MS, Outcome, PageRequest, PagedCount, QueueConfig, QueueStats,
+    SleepAck, Stored, SubmitRequest, TaskId, TaskRecord, TaskState, TaskView, Timeouts,
 };
 use crate::packed::Packed;
 use crate::plan::{Actions, BlockState, Graph, NodeStatus, Step};
@@ -479,6 +479,8 @@ pub struct Scheduler {
     max_finished: Option<usize>,
     /// New tasks written only to the store, to hand over with the next changes.
     paged_out: Vec<Change>,
+    /// Tasks that failed for good since the last `drain_changes`.
+    dead_letters: Vec<Change>,
     /// Idempotency keys of tasks written only to the store, until the store has them:
     /// (queue, key, has a plan) to (submit number, the task as submitted).
     pending_paged: HashMap<ArchivedKey, (u64, Box<TaskView>)>,
@@ -809,6 +811,7 @@ impl Scheduler {
             max_unfinished: None,
             max_finished: None,
             paged_out: Vec::new(),
+            dead_letters: Vec::new(),
             pending_paged: HashMap::new(),
         }
     }
@@ -1680,6 +1683,34 @@ impl Scheduler {
         g.wake_at = None;
         g.state = state;
         g.finished_at = Some(now);
+        if state == TaskState::Failed {
+            let r = g.record(self.clock);
+            let letter = DeadLetter {
+                id,
+                queue: r.queue.clone(),
+                graph: true,
+                error: r.error.clone(),
+                attempts: 0,
+                created_at_ms: r.created_at_ms,
+                failed_at_ms: self.clock.ms_of(now),
+                request: SubmitRequest {
+                    queue: r.queue,
+                    payload: r.payload,
+                    concurrency_key: r.concurrency_key,
+                    idempotency_key: r.idempotency_key,
+                    idempotency_ttl_ms: r.idempotency_ttl_ms,
+                    priority: r.priority,
+                    max_attempts: r.max_attempts,
+                    timeout_ms: r.timeout_ms,
+                    max_duration_ms: r.max_duration_ms,
+                    trace_context: r.trace_context,
+                    plan: Some(r.plan),
+                    on_failure: r.on_failure,
+                    ..SubmitRequest::default()
+                },
+            };
+            self.dead_letters.push(Change::DeadLetter(Box::new(letter)));
+        }
         if let Some(q) = self.queues.get_mut(&g.queue)
             && q.resident.remove(&id)
             && g.concurrency_key.is_some()
@@ -2312,6 +2343,31 @@ impl Scheduler {
         if error.is_some() {
             task.error = error;
         }
+        if state == TaskState::Failed && task.parent.is_none() {
+            let letter = DeadLetter {
+                id,
+                queue: task.queue.clone(),
+                graph: false,
+                error: task.error.clone(),
+                attempts: task.attempt,
+                created_at_ms: task.created_at_ms,
+                failed_at_ms: self.clock.ms_of(now),
+                request: SubmitRequest {
+                    queue: task.queue.clone(),
+                    payload: task.payload.get(),
+                    concurrency_key: task.concurrency_key.clone(),
+                    idempotency_key: task.idempotency_key.clone(),
+                    idempotency_ttl_ms: task.idempotency_ttl_ms,
+                    priority: task.priority,
+                    max_attempts: Some(task.max_attempts),
+                    timeout_ms: task.limits.as_ref().and_then(|l| l.timeout_ms),
+                    max_duration_ms: task.limits.as_ref().and_then(|l| l.max_duration_ms),
+                    trace_context: task.trace_context.clone(),
+                    ..SubmitRequest::default()
+                },
+            };
+            self.dead_letters.push(Change::DeadLetter(Box::new(letter)));
+        }
         let run = task.run_ref();
         let error = task.error.clone();
         let run_time = task.started_at.map(|s| now.saturating_duration_since(s));
@@ -2678,6 +2734,7 @@ impl Scheduler {
                 .map(|r| Change::ArchiveKey(Box::new(r))),
         );
         out.append(&mut self.paged_out);
+        out.append(&mut self.dead_letters);
         let clock = self.clock;
         for id in std::mem::take(&mut self.dirty_graphs) {
             if let Some(g) = self.graphs.get_mut(&id)

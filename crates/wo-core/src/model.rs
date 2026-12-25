@@ -91,7 +91,7 @@ impl Default for QueueConfig {
 }
 
 /// A request to run a task.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SubmitRequest {
     pub queue: String,
     #[serde(default)]
@@ -497,6 +497,8 @@ pub enum Change {
     PageOutTask(Box<TaskRecord>),
     /// A new multi-block task that is not held in memory.
     PageOutGraph(Box<GraphRecord>),
+    /// A task (or multi-block task) failed for good: kept to be looked at and replayed.
+    DeadLetter(Box<DeadLetter>),
 }
 
 /// A task or multi-block task as the store holds it.
@@ -515,6 +517,23 @@ pub struct PageRequest {
     pub queue: String,
     pub limit: usize,
     pub max_per_key: u32,
+}
+
+/// A top-level task, or multi-block task, that failed for good: what it was submitted with,
+/// to replay it, and how it ended.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeadLetter {
+    pub id: TaskId,
+    pub queue: String,
+    /// True for a multi-block task.
+    pub graph: bool,
+    pub error: Option<String>,
+    /// Attempts made (of the task; 0 for a multi-block task).
+    pub attempts: u32,
+    pub created_at_ms: u64,
+    pub failed_at_ms: u64,
+    /// The submit, as it was made.
+    pub request: SubmitRequest,
 }
 
 /// Number of tasks of a queue and priority that wait in the store, not in memory.
