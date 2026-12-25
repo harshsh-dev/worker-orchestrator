@@ -10,14 +10,57 @@ mod postgres;
 use std::future::Future;
 
 use wo_core::{
-    Change, GraphRecord, KeyRecord, PageRequest, PagedCount, QueueConfig, Stored, TaskId,
-    TaskRecord,
+    Change, DeadLetter, GraphRecord, KeyRecord, PageRequest, PagedCount, QueueConfig, Stored,
+    TaskId, TaskRecord,
 };
 
 pub use election::{Leader, Standby};
 pub use postgres::PgStore;
 
 /// Everything needed to rebuild the scheduler.
+/// Which dead letters of a queue to list, oldest failure first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeadLetterQuery {
+    pub queue: String,
+    /// Failed at or after (unix ms).
+    pub since_ms: Option<u64>,
+    /// Failed before (unix ms).
+    pub until_ms: Option<u64>,
+    /// The error contains this text (case ignored).
+    pub error: Option<String>,
+    /// Only those replayed (`true`) or never replayed (`false`).
+    pub replayed: Option<bool>,
+    /// Continue after this one: (failed at, id) of the last one of the previous page.
+    pub after: Option<(u64, TaskId)>,
+    pub limit: usize,
+}
+
+impl DeadLetterQuery {
+    /// True if `entry` is one this query lists (`after` and `limit` aside).
+    pub fn matches(&self, entry: &DeadLetterEntry) -> bool {
+        let d = &entry.letter;
+        d.queue == self.queue
+            && self.since_ms.is_none_or(|s| d.failed_at_ms >= s)
+            && self.until_ms.is_none_or(|u| d.failed_at_ms < u)
+            && self.error.as_ref().is_none_or(|e| {
+                d.error
+                    .as_ref()
+                    .is_some_and(|de| de.to_lowercase().contains(&e.to_lowercase()))
+            })
+            && self.replayed.is_none_or(|r| r == !entry.replays.is_empty())
+    }
+}
+
+/// A dead letter with its lineage.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeadLetterEntry {
+    pub letter: DeadLetter,
+    /// Replays made of it, oldest first.
+    pub replays: Vec<TaskId>,
+    /// The task it was replayed from, if it is itself a replay.
+    pub replay_of: Option<TaskId>,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Snapshot {
     pub queues: Vec<(String, QueueConfig)>,
@@ -110,6 +153,55 @@ pub trait Store: Send + Sync + 'static {
         async { Ok(0) }
     }
 
+    /// Dead letters of a queue, oldest failure first.
+    fn dead_letters(
+        &self,
+        query: DeadLetterQuery,
+    ) -> impl Future<Output = Result<Vec<DeadLetterEntry>, StoreError>> + Send {
+        let _ = query;
+        async { Ok(Vec::new()) }
+    }
+
+    /// One dead letter.
+    fn dead_letter(
+        &self,
+        id: TaskId,
+    ) -> impl Future<Output = Result<Option<DeadLetterEntry>, StoreError>> + Send {
+        let _ = id;
+        async { Ok(None) }
+    }
+
+    /// Records that task `replay` is a replay of dead letter `original` (once).
+    fn record_replay(
+        &self,
+        original: TaskId,
+        replay: TaskId,
+        now_ms: u64,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        let _ = (original, replay, now_ms);
+        async { Ok(()) }
+    }
+
+    /// The task `id` was replayed from, if it is a replay.
+    fn replay_of(
+        &self,
+        id: TaskId,
+    ) -> impl Future<Output = Result<Option<TaskId>, StoreError>> + Send {
+        let _ = id;
+        async { Ok(None) }
+    }
+
+    /// Deletes up to `limit` dead letters that failed before `before_ms`, and lineage
+    /// recorded before it; returns how many.
+    fn purge_dead_letters(
+        &self,
+        before_ms: u64,
+        limit: u32,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send {
+        let _ = (before_ms, limit);
+        async { Ok(0) }
+    }
+
     /// Deletes up to `limit` archived keys that expired by `now_ms`; returns how many.
     fn purge_keys(
         &self,
@@ -165,7 +257,9 @@ pub fn coalesce(changes: Vec<Change>) -> Vec<Change> {
                 keys.insert((r.queue.clone(), r.key.clone(), r.graph), r);
             }
             // New and never in memory: nothing else in the batch refers to them.
-            c @ (Change::PageOutTask(_) | Change::PageOutGraph(_)) => paged.push(c),
+            c @ (Change::PageOutTask(_) | Change::PageOutGraph(_) | Change::DeadLetter(_)) => {
+                paged.push(c);
+            }
         }
     }
     let mut out: Vec<Change> = queues

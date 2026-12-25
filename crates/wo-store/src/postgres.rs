@@ -1,11 +1,11 @@
 use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 use sqlx::{Row, types::Json};
 use wo_core::{
-    Change, GraphRecord, KeyRecord, PageRequest, PagedCount, QueueConfig, Stored, TaskId,
-    TaskRecord, TaskState,
+    Change, DeadLetter, GraphRecord, KeyRecord, PageRequest, PagedCount, QueueConfig, Stored,
+    TaskId, TaskRecord, TaskState,
 };
 
-use crate::{Snapshot, Store, StoreError};
+use crate::{DeadLetterEntry, DeadLetterQuery, Snapshot, Store, StoreError};
 
 /// PostgreSQL store. Batches are written in one transaction with array-based upserts,
 /// so a batch of thousands of changes costs a handful of round trips.
@@ -433,6 +433,33 @@ WHERE w.id = picked.id AND NOT w.resident
 RETURNING w.record
 ";
 
+const INSERT_DEAD_LETTER: &str = r"
+INSERT INTO wo_dead_letters (id, queue, graph, error, attempts, created_at_ms, failed_at_ms, request)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+ON CONFLICT (id) DO NOTHING
+";
+
+const SELECT_DEAD_LETTERS: &str = r"
+SELECT d.*, r.replay_of FROM wo_dead_letters d LEFT JOIN wo_replays r ON r.task_id = d.id
+";
+
+fn dead_letter_of(row: &PgRow) -> Result<DeadLetterEntry, StoreError> {
+    Ok(DeadLetterEntry {
+        letter: DeadLetter {
+            id: row.try_get("id")?,
+            queue: row.try_get("queue")?,
+            graph: row.try_get("graph")?,
+            error: row.try_get("error")?,
+            attempts: u32::try_from(row.try_get::<i32, _>("attempts")?).unwrap_or(0),
+            created_at_ms: u64_of(row.try_get("created_at_ms")?),
+            failed_at_ms: u64_of(row.try_get("failed_at_ms")?),
+            request: row.try_get::<Json<wo_core::SubmitRequest>, _>("request")?.0,
+        },
+        replays: row.try_get("replays")?,
+        replay_of: row.try_get("replay_of")?,
+    })
+}
+
 impl PgStore {
     /// A transaction that fails with `NotOwner` if another orchestrator has taken over.
     async fn fenced(&self) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, StoreError> {
@@ -501,6 +528,7 @@ impl Store for PgStore {
         let mut cols = Columns::default();
         let mut graphs = GraphColumns::default();
         let mut keys = KeyColumns::default();
+        let mut dead = Vec::new();
         let mut tx = self.pool.begin().await?;
         // The row lock is held until the transaction ends, so a takeover waits for it. If
         // this host vanishes mid-way, the timeout ends the transaction and frees the lock.
@@ -532,6 +560,7 @@ impl Store for PgStore {
                 Change::ArchiveKey(r) => keys.push(r),
                 Change::PageOutTask(r) => cols.push_with(r, false),
                 Change::PageOutGraph(r) => graphs.push_with(r, false)?,
+                Change::DeadLetter(d) => dead.push(d),
             }
         }
         if !graph_deletes.is_empty() {
@@ -591,6 +620,19 @@ impl Store for PgStore {
                 .bind(&cols.timeouts)
                 .bind(&cols.wake_at_ms)
                 .bind(&cols.resident)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for d in dead {
+            sqlx::query(INSERT_DEAD_LETTER)
+                .bind(d.id)
+                .bind(&d.queue)
+                .bind(d.graph)
+                .bind(&d.error)
+                .bind(i32::try_from(d.attempts).unwrap_or(i32::MAX))
+                .bind(i64_of(d.created_at_ms))
+                .bind(i64_of(d.failed_at_ms))
+                .bind(Json(&d.request))
                 .execute(&mut *tx)
                 .await?;
         }
@@ -826,6 +868,106 @@ impl Store for PgStore {
         .rows_affected();
         tx.commit().await?;
         Ok(tasks + graphs)
+    }
+
+    async fn dead_letters(&self, q: DeadLetterQuery) -> Result<Vec<DeadLetterEntry>, StoreError> {
+        let (after_ms, after_id) = q
+            .after
+            .map_or((None, None), |(ms, id)| (Some(i64_of(ms)), Some(id)));
+        sqlx::query(&format!(
+            "{SELECT_DEAD_LETTERS}
+             WHERE d.queue = $1
+               AND ($2::bigint IS NULL OR d.failed_at_ms >= $2)
+               AND ($3::bigint IS NULL OR d.failed_at_ms < $3)
+               AND ($4::text IS NULL OR strpos(lower(coalesce(d.error, '')), lower($4)) > 0)
+               AND ($5::bool IS NULL OR (cardinality(d.replays) > 0) = $5)
+               AND ($6::bigint IS NULL OR (d.failed_at_ms, d.id) > ($6, $7::uuid))
+             ORDER BY d.failed_at_ms, d.id
+             LIMIT $8"
+        ))
+        .bind(&q.queue)
+        .bind(q.since_ms.map(i64_of))
+        .bind(q.until_ms.map(i64_of))
+        .bind(&q.error)
+        .bind(q.replayed)
+        .bind(after_ms)
+        .bind(after_id)
+        .bind(i64::try_from(q.limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?
+        .iter()
+        .map(dead_letter_of)
+        .collect()
+    }
+
+    async fn dead_letter(&self, id: TaskId) -> Result<Option<DeadLetterEntry>, StoreError> {
+        sqlx::query(&format!("{SELECT_DEAD_LETTERS} WHERE d.id = $1"))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .as_ref()
+            .map(dead_letter_of)
+            .transpose()
+    }
+
+    async fn record_replay(
+        &self,
+        original: TaskId,
+        replay: TaskId,
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.fenced().await?;
+        let new: bool = sqlx::query_scalar(
+            "WITH ins AS (
+                INSERT INTO wo_replays (task_id, replay_of, created_at_ms) VALUES ($2, $1, $3)
+                ON CONFLICT (task_id) DO NOTHING RETURNING 1)
+             SELECT EXISTS (SELECT 1 FROM ins)",
+        )
+        .bind(original)
+        .bind(replay)
+        .bind(i64_of(now_ms))
+        .fetch_one(&mut *tx)
+        .await?;
+        if new {
+            sqlx::query(
+                "UPDATE wo_dead_letters SET replays = array_append(replays, $2) WHERE id = $1",
+            )
+            .bind(original)
+            .bind(replay)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn replay_of(&self, id: TaskId) -> Result<Option<TaskId>, StoreError> {
+        Ok(
+            sqlx::query_scalar("SELECT replay_of FROM wo_replays WHERE task_id = $1")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    async fn purge_dead_letters(&self, before_ms: u64, limit: u32) -> Result<u64, StoreError> {
+        let letters = sqlx::query(
+            "DELETE FROM wo_dead_letters WHERE id IN (
+                SELECT id FROM wo_dead_letters WHERE failed_at_ms < $1 LIMIT $2)",
+        )
+        .bind(i64_of(before_ms))
+        .bind(i64::from(limit))
+        .execute(&self.pool)
+        .await?;
+        let lineage = sqlx::query(
+            "DELETE FROM wo_replays WHERE task_id IN (
+                SELECT task_id FROM wo_replays WHERE created_at_ms < $1 LIMIT $2)",
+        )
+        .bind(i64_of(before_ms))
+        .bind(i64::from(limit))
+        .execute(&self.pool)
+        .await?;
+        Ok(letters.rows_affected() + lineage.rows_affected())
     }
 
     async fn find_keys(

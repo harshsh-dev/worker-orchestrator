@@ -1453,8 +1453,10 @@ mod timers {
         db.apply(s.drain_changes());
         let mut s = db.restore(t0);
         assert_eq!(s.queue_stats()[0].sleeping, 1, "restored asleep");
-        s.tick(at(t0, 499));
-        assert!(s.poll("q", 10, at(t0, 499)).is_empty());
+        // The wake-up is stored in wall-clock milliseconds and restored onto `t0`, an instant
+        // from before the wall clock moved on: it may come up to a few milliseconds early.
+        s.tick(at(t0, 490));
+        assert!(s.poll("q", 10, at(t0, 490)).is_empty());
         s.tick(at(t0, 500));
         assert_eq!(s.queue_stats()[0].sleeping, 0);
         let a = s.poll("q", 10, at(t0, 500));

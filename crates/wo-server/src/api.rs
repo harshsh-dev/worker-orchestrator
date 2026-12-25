@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -11,11 +11,13 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
+use tokio::sync::oneshot;
 use tracing::{Instrument, field};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use wo_core::{
-    Error, LeasedTask, Outcome, QueueConfig, QueueStats, SubmitRequest, TaskId, TaskView,
+    Error, LeasedTask, Outcome, QueueConfig, QueueStats, SubmitRequest, TaskId, TaskState, TaskView,
 };
+use wo_store::{DeadLetterEntry, DeadLetterQuery};
 
 use crate::history;
 use crate::state::{AppState, NotDurable};
@@ -45,6 +47,10 @@ pub fn router_with_token(state: Arc<AppState>, token: Option<String>) -> Router 
         .route("/v1/tasks/{id}/complete", post(complete))
         .route("/v1/tasks/{id}/checkpoint", post(checkpoint))
         .route("/v1/tasks/{id}/sleep", post(sleep))
+        .route("/v1/tasks/{id}/replay", post(replay))
+        .route("/v1/tasks/{id}/lineage", get(lineage))
+        .route("/v1/queues/{name}/failed", get(list_failed))
+        .route("/v1/queues/{name}/failed:replay", post(replay_failed))
         .route("/v1/workers/poll", post(poll))
         .route_layer(middleware::from_fn(trace_requests))
         .route_layer(middleware::from_fn(move |req, next| {
@@ -148,6 +154,10 @@ async fn trace_requests(req: Request, next: Next) -> Response {
 /// Maps domain and infrastructure errors to HTTP responses.
 pub enum ApiError {
     Domain(Error),
+    /// Only a task that failed for good can be replayed.
+    NotFailed(TaskId, TaskState),
+    /// The task failed, but its dead letter is gone or was never kept.
+    NoDeadLetter(TaskId),
     /// Applied in memory but not yet committed to the store; safe to retry with the
     /// same idempotency key.
     NotDurable,
@@ -175,20 +185,40 @@ fn status_of(e: &Error) -> (StatusCode, &'static str) {
     }
 }
 
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        let (status, code, message) = match &self {
+impl ApiError {
+    /// HTTP status, error code and message.
+    fn parts(&self) -> (StatusCode, &'static str, String) {
+        match self {
             Self::Domain(e) => {
                 let (status, code) = status_of(e);
                 (status, code, e.to_string())
             }
+            Self::NotFailed(id, state) => (
+                StatusCode::CONFLICT,
+                "not_failed",
+                format!("task {id} is {state:?}; only failed tasks can be replayed"),
+            ),
+            Self::NoDeadLetter(id) => (
+                StatusCode::CONFLICT,
+                "no_dead_letter",
+                format!(
+                    "task {id} failed, but its dead letter was purged or never kept (it failed \
+                     before this version); submit it again instead"
+                ),
+            ),
             Self::NotDurable => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "store_unavailable",
                 "the change was not confirmed by the store in time; retry with the same idempotency key"
                     .to_owned(),
             ),
-        };
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, code, message) = self.parts();
         let body = serde_json::json!({ "error": { "code": code, "message": message } });
         (status, Json(body)).into_response()
     }
@@ -361,43 +391,7 @@ async fn submit(
     let wait = body
         .wait_ms
         .map(|ms| Duration::from_millis(ms).min(MAX_WAIT));
-    // A key whose task was already removed returns that task's outcome instead of running it again.
-    // With a TTL of 0 the key only protects retries, so only tasks still kept count.
-    if let Some(key) = &request.idempotency_key
-        && let Some(task) = st
-            .stored_key(
-                &request.queue,
-                key,
-                request.plan.is_some(),
-                request.idempotency_ttl_ms != Some(0),
-            )
-            .await?
-    {
-        tracing::Span::current().record("workflow.id", field::display(task.id));
-        return Ok((
-            StatusCode::OK,
-            Json(SubmitResponse {
-                task,
-                created: false,
-            }),
-        ));
-    }
-    let ((task, created), rx) = st
-        .run_durable(|inner, now| -> Result<_, Error> {
-            let label = request.idempotency_key.clone();
-            let (task, created) = inner.sched.submit(request, now)?;
-            if created {
-                history::submitted(&task, label.as_deref());
-            }
-            let rx = match wait {
-                Some(_) if !task.state.is_terminal() => Some(inner.watch(task.id)),
-                _ => None,
-            };
-            Ok(((task, created), rx))
-        })
-        .await??;
-    // Lets the trace be found by workflow id.
-    tracing::Span::current().record("workflow.id", field::display(task.id));
+    let (task, created, rx) = submit_request(&st, request, wait.is_some()).await?;
 
     let task = match (rx, wait) {
         (Some(rx), Some(wait)) => match tokio::time::timeout(wait, rx).await {
@@ -423,6 +417,366 @@ async fn submit(
         StatusCode::ACCEPTED
     };
     Ok((status, Json(SubmitResponse { task, created })))
+}
+
+/// Submits one task and waits until it is committed. With `watch`, also returns a receiver
+/// for its end, registered before anything can finish it.
+async fn submit_request(
+    st: &AppState,
+    request: SubmitRequest,
+    watch: bool,
+) -> ApiResult<(TaskView, bool, Option<oneshot::Receiver<TaskView>>)> {
+    // A key whose task was already removed returns that task's outcome instead of running it again.
+    // With a TTL of 0 the key only protects retries, so only tasks still kept count.
+    if let Some(key) = &request.idempotency_key
+        && let Some(task) = st
+            .stored_key(
+                &request.queue,
+                key,
+                request.plan.is_some(),
+                request.idempotency_ttl_ms != Some(0),
+            )
+            .await?
+    {
+        tracing::Span::current().record("workflow.id", field::display(task.id));
+        return Ok((task, false, None));
+    }
+    let (task, created, rx) = st
+        .run_durable(|inner, now| -> Result<_, Error> {
+            let label = request.idempotency_key.clone();
+            let (task, created) = inner.sched.submit(request, now)?;
+            if created {
+                history::submitted(&task, label.as_deref());
+            }
+            let rx = (watch && !task.state.is_terminal()).then(|| inner.watch(task.id));
+            Ok((task, created, rx))
+        })
+        .await??;
+    // Lets the trace be found by workflow id.
+    tracing::Span::current().record("workflow.id", field::display(task.id));
+    Ok((task, created, rx))
+}
+
+/// Most dead letters listed, or replayed in bulk, per request.
+const MAX_DEAD_PAGE: usize = 1_000;
+const DEFAULT_DEAD_PAGE: usize = 100;
+
+/// A dead letter as the API shows it: how the task failed, what it was submitted with, and
+/// its replays.
+#[derive(Serialize)]
+struct DeadLetterView {
+    #[serde(flatten)]
+    letter: wo_core::DeadLetter,
+    /// Tasks replayed from it, oldest first.
+    replays: Vec<TaskId>,
+    /// The task it was replayed from, if it is a replay.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replay_of: Option<TaskId>,
+}
+
+impl From<DeadLetterEntry> for DeadLetterView {
+    fn from(e: DeadLetterEntry) -> Self {
+        Self {
+            letter: e.letter,
+            replays: e.replays,
+            replay_of: e.replay_of,
+        }
+    }
+}
+
+/// Which dead letters of a queue: failed in `[since_ms, until_ms)`, with an error containing
+/// `error` (case ignored), replayed or not.
+#[derive(Deserialize, Default)]
+struct DeadFilter {
+    since_ms: Option<u64>,
+    until_ms: Option<u64>,
+    error: Option<String>,
+    replayed: Option<bool>,
+}
+
+impl DeadFilter {
+    fn query(
+        self,
+        queue: String,
+        after: Option<(u64, TaskId)>,
+        limit: Option<usize>,
+    ) -> ApiResult<DeadLetterQuery> {
+        let limit = limit.unwrap_or(DEFAULT_DEAD_PAGE);
+        if limit == 0 || limit > MAX_DEAD_PAGE {
+            return Err(invalid(format!("limit must be 1 to {MAX_DEAD_PAGE}")));
+        }
+        Ok(DeadLetterQuery {
+            queue,
+            since_ms: self.since_ms,
+            until_ms: self.until_ms,
+            error: self.error,
+            replayed: self.replayed,
+            after,
+            limit,
+        })
+    }
+}
+
+fn invalid(message: String) -> ApiError {
+    ApiError::Domain(Error::Invalid(message))
+}
+
+/// Query of `list_failed`. Not flattened from `DeadFilter`: query strings lose their
+/// types through `serde(flatten)`.
+#[derive(Deserialize)]
+struct ListFailed {
+    since_ms: Option<u64>,
+    until_ms: Option<u64>,
+    error: Option<String>,
+    replayed: Option<bool>,
+    /// `next` of the previous page.
+    after: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct FailedPage {
+    tasks: Vec<DeadLetterView>,
+    /// Pass as `after` for the next page; absent on the last one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<String>,
+}
+
+fn cursor_of(e: &DeadLetterEntry) -> String {
+    format!("{}.{}", e.letter.failed_at_ms, e.letter.id)
+}
+
+fn parse_cursor(s: &str) -> ApiResult<(u64, TaskId)> {
+    s.split_once('.')
+        .and_then(|(ms, id)| Some((ms.parse().ok()?, id.parse().ok()?)))
+        .ok_or_else(|| invalid(format!("after {s:?} is not a cursor this API returned")))
+}
+
+/// Tasks of a queue that failed for good, oldest failure first (in the same millisecond, by id).
+async fn list_failed(
+    State(st): State<Arc<AppState>>,
+    Path(queue): Path<String>,
+    Query(q): Query<ListFailed>,
+) -> ApiResult<Json<FailedPage>> {
+    let after = q.after.as_deref().map(parse_cursor).transpose()?;
+    let filter = DeadFilter {
+        since_ms: q.since_ms,
+        until_ms: q.until_ms,
+        error: q.error,
+        replayed: q.replayed,
+    };
+    let query = filter.query(queue, after, q.limit)?;
+    let limit = query.limit;
+    let entries = st.dead_letters(query).await?;
+    let next = (entries.len() == limit)
+        .then(|| entries.last().map(cursor_of))
+        .flatten();
+    Ok(Json(FailedPage {
+        tasks: entries.into_iter().map(Into::into).collect(),
+        next,
+    }))
+}
+
+/// The dead letter of a task, or why there is none.
+async fn dead_letter_of(st: &AppState, id: TaskId) -> ApiResult<DeadLetterEntry> {
+    if let Some(e) = st.dead_letter(id).await? {
+        return Ok(e);
+    }
+    let view = match st.run(|inner, _| inner.sched.get(id)) {
+        Some(v) => Some(v),
+        None => st.stored_view(id).await?,
+    };
+    Err(match view {
+        Some(v) if v.state == TaskState::Failed => ApiError::NoDeadLetter(id),
+        Some(v) => ApiError::NotFailed(id, v.state),
+        None => ApiError::Domain(Error::NotFound(id)),
+    })
+}
+
+/// The idempotency key of the next replay of `e`: numbered after the replays already made,
+/// so a retried replay finds the task it made instead of making another.
+fn replay_key(e: &DeadLetterEntry) -> String {
+    let base = e
+        .letter
+        .request
+        .idempotency_key
+        .clone()
+        .unwrap_or_else(|| e.letter.id.to_string());
+    format!("{base}:replay:{}", e.replays.len() + 1)
+}
+
+/// Submits a dead letter again and records the lineage.
+async fn replay_entry(st: &AppState, e: &DeadLetterEntry) -> ApiResult<(TaskView, bool)> {
+    let mut request = e.letter.request.clone();
+    request.idempotency_key = Some(replay_key(e));
+    if request.idempotency_ttl_ms == Some(0) {
+        // The key must outlive a retry of the replay.
+        request.idempotency_ttl_ms = None;
+    }
+    // The replay belongs to the trace of this request, if there is one.
+    request.trace_context = wo_telemetry::current_traceparent().or(request.trace_context);
+    let (task, created, _) = submit_request(st, request, false).await?;
+    st.record_replay(e.letter.id, task.id).await?;
+    Ok((task, created))
+}
+
+#[derive(Serialize)]
+struct ReplayResponse {
+    #[serde(flatten)]
+    task: TaskView,
+    created: bool,
+    replay_of: TaskId,
+}
+
+/// Runs a failed task again as a new task, from the same payload and plan.
+async fn replay(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<TaskId>,
+) -> ApiResult<(StatusCode, Json<ReplayResponse>)> {
+    let entry = dead_letter_of(&st, id).await?;
+    let (task, created) = replay_entry(&st, &entry).await?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Json(ReplayResponse {
+            task,
+            created,
+            replay_of: id,
+        }),
+    ))
+}
+
+#[derive(Serialize)]
+struct Lineage {
+    id: TaskId,
+    /// The failed task this one was replayed from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replay_of: Option<TaskId>,
+    /// Tasks replayed from this one (if it failed), oldest first.
+    replays: Vec<TaskId>,
+}
+
+/// Where a task comes from and what was replayed from it.
+async fn lineage(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<TaskId>,
+) -> ApiResult<Json<Lineage>> {
+    let (replay_of, replays) = match dead_letter_of(&st, id).await {
+        Ok(e) => (e.replay_of, e.replays),
+        Err(ApiError::NotFailed(..) | ApiError::NoDeadLetter(_)) => {
+            (st.replay_of(id).await?, Vec::new())
+        }
+        Err(err) => return Err(err),
+    };
+    Ok(Json(Lineage {
+        id,
+        replay_of,
+        replays,
+    }))
+}
+
+#[derive(Deserialize)]
+struct BulkReplay {
+    #[serde(flatten)]
+    filter: DeadFilter,
+    limit: Option<usize>,
+    /// Only list what would be replayed.
+    #[serde(default)]
+    dry_run: bool,
+}
+
+#[derive(Serialize)]
+struct BulkReplayItem {
+    original: TaskId,
+    /// Idempotency key of the replay.
+    key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task: Option<TaskView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<ErrorBody>,
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    code: &'static str,
+    message: String,
+}
+
+#[derive(Serialize)]
+struct BulkReplayResponse {
+    dry_run: bool,
+    results: Vec<BulkReplayItem>,
+}
+
+/// Replays the failed tasks of a queue that match a filter, oldest first. Unless the filter
+/// says `"replayed": true` (or `null`), only those never replayed, so a repeated call goes
+/// on where the last one stopped.
+async fn replay_failed(
+    State(st): State<Arc<AppState>>,
+    Path(queue): Path<String>,
+    Json(body): Json<serde_json::Value>,
+) -> ApiResult<Json<BulkReplayResponse>> {
+    let replayed_given = body.get("replayed").is_some();
+    let BulkReplay {
+        mut filter,
+        limit,
+        dry_run,
+    } = serde_json::from_value(body).map_err(|e| invalid(e.to_string()))?;
+    if !replayed_given {
+        filter.replayed = Some(false);
+    }
+    let entries = st.dead_letters(filter.query(queue, None, limit)?).await?;
+    if dry_run {
+        let results = entries
+            .iter()
+            .map(|e| BulkReplayItem {
+                original: e.letter.id,
+                key: replay_key(e),
+                status: None,
+                task: None,
+                error: None,
+            })
+            .collect();
+        return Ok(Json(BulkReplayResponse { dry_run, results }));
+    }
+    // Concurrent, so their commits are grouped.
+    let mut runs = tokio::task::JoinSet::new();
+    for (i, e) in entries.into_iter().enumerate() {
+        let st = Arc::clone(&st);
+        runs.spawn(async move {
+            let key = replay_key(&e);
+            let item = match replay_entry(&st, &e).await {
+                Ok((task, created)) => BulkReplayItem {
+                    original: e.letter.id,
+                    key,
+                    status: Some(if created { 201 } else { 200 }),
+                    task: Some(task),
+                    error: None,
+                },
+                Err(err) => {
+                    let (status, code, message) = err.parts();
+                    BulkReplayItem {
+                        original: e.letter.id,
+                        key,
+                        status: Some(status.as_u16()),
+                        task: None,
+                        error: Some(ErrorBody { code, message }),
+                    }
+                }
+            };
+            (i, item)
+        });
+    }
+    let mut results: Vec<(usize, BulkReplayItem)> = runs.join_all().await;
+    results.sort_by_key(|(i, _)| *i);
+    let results = results.into_iter().map(|(_, item)| item).collect();
+    Ok(Json(BulkReplayResponse { dry_run, results }))
 }
 
 async fn get_task(

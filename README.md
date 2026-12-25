@@ -175,6 +175,7 @@ its state from PostgreSQL.
 | Idempotency key | Resubmitting with the same key returns the original task, for `idempotency_ttl_ms` (default 7 days) after it finished, even once the task itself was removed. See [below](#idempotency-keys) |
 | Start deadline | A task not started within `start_deadline_ms` expires instead of running late |
 | Timeouts | `timeout_ms`: longest one attempt may run, even while its worker heartbeats; then it fails and is retried. `max_duration_ms`: longest all attempts together may take, from the first start; then it fails for good. Per task, or per block in a plan |
+| Dead letters | A task that fails for good can be listed by queue, error and time, and replayed alone or in bulk; replays are linked to their original. See [`docs/DEAD_LETTERS.md`](docs/DEAD_LETTERS.md) |
 | Batch, outbox | `POST /v1/tasks:batch` submits up to 1,000 tasks at once. `wo-relay` submits an outbox table that a service writes in its own transactions; `wo-kafka-bridge` submits Kafka messages. See [`docs/OUTBOX.md`](docs/OUTBOX.md) |
 | Sync submit | `wait_ms` on submit: the call waits for the result (up to 30 s), else returns 202 with the current state |
 | Plan, block | A task can carry a `plan`: blocks in `sequence` or `parallel` (join `all`/`any`/`at_least`, `fail_fast`/`wait_all`). Each block is its own leased execution. See [`docs/BLOCKS.md`](docs/BLOCKS.md) |
@@ -218,6 +219,10 @@ HTTP and JSON, version 1.
 | `POST /v1/tasks:batch` | Submit up to 1,000 tasks (`{"tasks": [...]}`), with a result per task. See [batch, outbox and Kafka](docs/OUTBOX.md) |
 | `GET /v1/tasks/{id}` | Task status and result |
 | `POST /v1/tasks/{id}/cancel` | Cancel |
+| `GET /v1/queues/{name}/failed` | Tasks that failed for good, with what they were submitted with (`since_ms`, `until_ms`, `error`, `replayed`, `limit`, `after`). See [dead letters](docs/DEAD_LETTERS.md) |
+| `POST /v1/tasks/{id}/replay` | Run a failed task again as a new task |
+| `POST /v1/queues/{name}/failed:replay` | Replay the failed tasks matching a filter; `"dry_run": true` only lists them |
+| `GET /v1/tasks/{id}/lineage` | The task it was replayed from, and its replays |
 | `POST /v1/workers/poll` | Long-poll for up to `max_tasks` (credits) tasks |
 | `POST /v1/tasks/{id}/heartbeat` | Extend a lease; returns `cancel_requested` |
 | `POST /v1/tasks/{id}/checkpoint` | Save a completed sub-block (`lease_token`, `name`, `output`); answers after commit |
@@ -238,6 +243,7 @@ A `traceparent` header is continued, so one trace covers submit, queue, executio
 | `HOT_TASKS_PER_QUEUE` | 10000 | Waiting tasks held in memory per queue; the rest wait in PostgreSQL. See [large backlogs](docs/PAGING.md) |
 | `MAX_TASKS_IN_MEMORY` | 1000000 | Unfinished tasks held in memory at most. Beyond it new work waits in PostgreSQL, or gets `429` without it |
 | `MAX_FINISHED_IN_MEMORY` | 100000 | Finished tasks kept in memory at most, besides `RETENTION_SECS` |
+| `DEAD_LETTER_RETENTION_SECS` | 604800 (7 days) | How long failed tasks stay listable and replayable |
 | `DEFAULT_MAX_RUNNING` | 100 | Limit of queues that were not configured |
 | `DATABASE_POOL_SIZE` | 8 | Database connections |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | Where to send traces and logs |
