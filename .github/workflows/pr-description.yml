@@ -1,0 +1,34 @@
+name: PR description
+
+# Fails while a pull request's description leaves the template unanswered. See
+# scripts/check_pr_description.py and CONTRIBUTING.md.
+#
+# pull_request_target runs this workflow and the script as they are on main, never as the
+# pull request changes them, so a pull request cannot loosen its own check. It reads only the
+# description; the pull request's code is not checked out.
+
+on:
+  pull_request_target:
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: PR description
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: scripts/check_pr_description.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - run: python3 scripts/check_pr_description.py
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_AUTHOR_ASSOCIATION: ${{ github.event.pull_request.author_association }}
+          PR_AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
+          # Associations not checked: the maintainer's own pull requests.
+          PR_EXEMPT: OWNER
