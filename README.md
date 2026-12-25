@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/harshsh-dev/worker-orchestrator/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/harshsh-dev/worker-orchestrator/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/harshsh-dev/worker-orchestrator)](https://github.com/harshsh-dev/worker-orchestrator/releases)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 
 Queues, limits, retries and multi-step workflows for your services, in one Rust server on PostgreSQL.
 
@@ -318,4 +318,7 @@ More: [blocks and sub-blocks](docs/BLOCKS.md), [workflow pages](docs/WORKFLOW_UI
 
 ## License
 
-[Apache-2.0](LICENSE)
+Licensed under either of [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+
+Unless you say otherwise, any contribution you submit for inclusion is licensed the same way,
+without any additional terms. See [CONTRIBUTING.md](CONTRIBUTING.md).
