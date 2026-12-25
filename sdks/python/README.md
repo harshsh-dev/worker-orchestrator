@@ -3,7 +3,7 @@
 Python 3.9 or newer, no dependencies.
 
 ```sh
-pip install "git+https://github.com/harshsh-dev/worker-orchestrator@v0.2.0#subdirectory=sdks/python"
+pip install "git+https://github.com/harshsh-dev/worker-orchestrator@v0.3.0#subdirectory=sdks/python"
 ```
 
 ```python
