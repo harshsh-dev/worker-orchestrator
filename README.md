@@ -175,6 +175,7 @@ its state from PostgreSQL.
 | Idempotency key | Resubmitting with the same key returns the original task, for `idempotency_ttl_ms` (default 7 days) after it finished, even once the task itself was removed. See [below](#idempotency-keys) |
 | Start deadline | A task not started within `start_deadline_ms` expires instead of running late |
 | Timeouts | `timeout_ms`: longest one attempt may run, even while its worker heartbeats; then it fails and is retried. `max_duration_ms`: longest all attempts together may take, from the first start; then it fails for good. Per task, or per block in a plan |
+| Batch, outbox | `POST /v1/tasks:batch` submits up to 1,000 tasks at once. `wo-relay` submits an outbox table that a service writes in its own transactions; `wo-kafka-bridge` submits Kafka messages. See [`docs/OUTBOX.md`](docs/OUTBOX.md) |
 | Sync submit | `wait_ms` on submit: the call waits for the result (up to 30 s), else returns 202 with the current state |
 | Plan, block | A task can carry a `plan`: blocks in `sequence` or `parallel` (join `all`/`any`/`at_least`, `fail_fast`/`wait_all`). Each block is its own leased execution. See [`docs/BLOCKS.md`](docs/BLOCKS.md) |
 | Sub-block | A checkpointed step inside one execution (`ctx.sub_block`). A retry resumes after the last saved one |
@@ -214,6 +215,7 @@ HTTP and JSON, version 1.
 | `PUT /v1/queues/{name}` | Create or update a queue's limits |
 | `GET /v1/queues` | Queue stats |
 | `POST /v1/tasks` | Submit (`queue`, `payload`, optional `concurrency_key`, `idempotency_key`, `idempotency_ttl_ms`, `priority`, `max_attempts`, `start_deadline_ms`, `delay_ms`, `timeout_ms`, `max_duration_ms`, `wait_ms`, `plan`, `on_failure`) |
+| `POST /v1/tasks:batch` | Submit up to 1,000 tasks (`{"tasks": [...]}`), with a result per task. See [batch, outbox and Kafka](docs/OUTBOX.md) |
 | `GET /v1/tasks/{id}` | Task status and result |
 | `POST /v1/tasks/{id}/cancel` | Cancel |
 | `POST /v1/workers/poll` | Long-poll for up to `max_tasks` (credits) tasks |

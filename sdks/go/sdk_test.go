@@ -323,6 +323,65 @@ func TestOneKeyRunsInOrder(t *testing.T) {
 	}
 }
 
+func TestBatchSubmit(t *testing.T) {
+	ctx, client, w := setup(t)
+	var mu sync.Mutex
+	var seen []int
+	w.On(w.queue, func(_ context.Context, e *Execution) (any, error) {
+		var n int
+		err := e.Payload(&n)
+		mu.Lock()
+		seen = append(seen, n)
+		mu.Unlock()
+		return nil, err
+	})
+	var rs []Request
+	for i := range 1200 {
+		rs = append(rs, Request{Queue: w.queue, Payload: i, ConcurrencyKey: "k"})
+	}
+	rs[600].OnFailure = Block("undo") // invalid: no plan
+	rs = append(rs, Request{Queue: w.queue, Payload: -1, IdempotencyKey: w.queue + "-once"},
+		Request{Queue: w.queue, Payload: -1, IdempotencyKey: w.queue + "-once"})
+	results, err := client.SubmitBatch(ctx, rs)
+	check(t, err)
+	if len(results) != 1202 {
+		t.Fatal(len(results))
+	}
+	var apiErr *APIError
+	if !errors.As(results[600].Err, &apiErr) || apiErr.Status != 400 {
+		t.Fatalf("task 600: %v", results[600].Err)
+	}
+	if results[1200].Task.ID != results[1201].Task.ID || results[1201].Task.Created || !results[1200].Task.Created {
+		t.Fatal("a second task was made")
+	}
+	start(t, w)
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		mu.Lock()
+		n := len(seen)
+		mu.Unlock()
+		if n == 1200 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("only %d ran", n)
+		}
+	}
+	// One key: they ran in submit order.
+	want := 0
+	for _, n := range seen {
+		if n == -1 {
+			continue
+		}
+		if want == 600 {
+			want++
+		}
+		if n != want {
+			t.Fatalf("ran %d, expected %d", n, want)
+		}
+		want++
+	}
+}
+
 func TestRunFinishesRunningWorkAtTheEnd(t *testing.T) {
 	ctx, client, w := setup(t)
 	started := make(chan struct{})

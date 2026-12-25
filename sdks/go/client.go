@@ -223,17 +223,8 @@ func (c *Client) ConfigureQueue(ctx context.Context, name string, config QueueCo
 // Connection problems are retried. That cannot create a second task: without an
 // IdempotencyKey a random one is used, kept only as long as the task.
 func (c *Client) Submit(ctx context.Context, r Request) (*Task, error) {
-	if r.IdempotencyKey == "" {
-		var id [16]byte
-		if _, err := rand.Read(id[:]); err != nil {
-			return nil, err
-		}
-		r.IdempotencyKey = fmt.Sprintf("%x", id)
-		if r.IdempotencyTTLMs == nil {
-			// A random key only makes retries safe; nobody submits it again later.
-			zero := int64(0)
-			r.IdempotencyTTLMs = &zero
-		}
+	if err := retrySafe(&r); err != nil {
+		return nil, err
 	}
 	// Long enough to ride out a failover to a standby.
 	backoff, giveUp := 100*time.Millisecond, time.Now().Add(submitRetry)
@@ -250,6 +241,123 @@ func (c *Client) Submit(ctx context.Context, r Request) (*Task, error) {
 		}
 		if !sleep(ctx, backoff) {
 			return nil, err
+		}
+		backoff = min(backoff*2, time.Second)
+	}
+}
+
+// retrySafe gives a request without an idempotency key a random one, so that sending it
+// again creates nothing twice.
+func retrySafe(r *Request) error {
+	if r.IdempotencyKey != "" {
+		return nil
+	}
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return err
+	}
+	r.IdempotencyKey = fmt.Sprintf("%x", id)
+	if r.IdempotencyTTLMs == nil {
+		// A random key only makes retries safe; nobody submits it again later.
+		zero := int64(0)
+		r.IdempotencyTTLMs = &zero
+	}
+	return nil
+}
+
+// batchMax is the most tasks per batch request, as the orchestrator accepts.
+const batchMax = 1000
+
+// BatchResult is what became of one task of SubmitBatch: the task, or why it was refused.
+type BatchResult struct {
+	Task *Task
+	Err  error
+}
+
+// SubmitBatch submits many tasks with few requests (1,000 per request) and returns one
+// result per request, in order. Like Submit, it retries what failed for a transient reason
+// (also 429 of single tasks) for a while, and sends requests without an idempotency key
+// with a random one, so a retry creates nothing twice. It errs only if a whole request was
+// refused or never got through.
+func (c *Client) SubmitBatch(ctx context.Context, rs []Request) ([]BatchResult, error) {
+	out := make([]BatchResult, 0, len(rs))
+	for start := 0; start < len(rs); start += batchMax {
+		chunk := make([]Request, len(rs[start:min(start+batchMax, len(rs))]))
+		copy(chunk, rs[start:min(start+batchMax, len(rs))])
+		for i := range chunk {
+			if err := retrySafe(&chunk[i]); err != nil {
+				return nil, err
+			}
+		}
+		results, err := c.submitChunk(ctx, chunk)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, results...)
+	}
+	return out, nil
+}
+
+type batchItem struct {
+	Status  int   `json:"status"`
+	Task    *Task `json:"task"`
+	Created bool  `json:"created"`
+	Error   *struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func (c *Client) submitChunk(ctx context.Context, chunk []Request) ([]BatchResult, error) {
+	results := make([]BatchResult, len(chunk))
+	pending := make([]int, len(chunk))
+	for i := range pending {
+		pending[i] = i
+	}
+	backoff, giveUp := 100*time.Millisecond, time.Now().Add(submitRetry)
+	for {
+		late := time.Now().Add(backoff).After(giveUp)
+		body := struct {
+			Tasks []Request `json:"tasks"`
+		}{}
+		for _, i := range pending {
+			body.Tasks = append(body.Tasks, chunk[i])
+		}
+		var answer struct {
+			Results []batchItem `json:"results"`
+		}
+		err := c.call(ctx, http.MethodPost, "/v1/tasks:batch", "", body, &answer)
+		if err == nil {
+			var again []int
+			for k, item := range answer.Results {
+				i := pending[k]
+				switch {
+				case item.Status >= 200 && item.Status < 300 && item.Task != nil:
+					item.Task.Created = item.Created
+					results[i] = BatchResult{Task: item.Task}
+				case item.Status == http.StatusTooManyRequests && !late:
+					again = append(again, i)
+				default:
+					e := &APIError{Status: item.Status, Code: "unknown"}
+					if item.Error != nil {
+						e.Code, e.Message = item.Error.Code, item.Error.Message
+					}
+					results[i] = BatchResult{Err: e}
+				}
+			}
+			if len(again) == 0 {
+				return results, nil
+			}
+			pending = again
+		} else {
+			var bad *json.UnsupportedValueError
+			var badType *json.UnsupportedTypeError
+			if late || rejected(err) || errors.As(err, &bad) || errors.As(err, &badType) {
+				return nil, err
+			}
+		}
+		if !sleep(ctx, backoff) {
+			return nil, ctx.Err()
 		}
 		backoff = min(backoff*2, time.Second)
 	}

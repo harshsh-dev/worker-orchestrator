@@ -38,6 +38,36 @@ class SdkTest {
     }
 
     @Test
+    void batchSubmit() throws Exception {
+        List<Integer> seen = new CopyOnWriteArrayList<>();
+        CountDownLatch all = new CountDownLatch(1200);
+        worker.on(queue, ctx -> {
+            seen.add(ctx.payload(Integer.class));
+            all.countDown();
+            return null;
+        }).start();
+        List<NewTask> tasks = new java.util.ArrayList<>();
+        for (int i = 0; i < 1201; i++) {
+            tasks.add(NewTask.of(queue, i, new TaskOptions().concurrencyKey("k")));
+        }
+        tasks.set(600, NewTask.of(queue, 600, new TaskOptions().onFailure("undo"))); // no plan
+        tasks.add(NewTask.of(queue, -1, new TaskOptions().idempotencyKey(queue + "-once")));
+        tasks.add(NewTask.of(queue, -1, new TaskOptions().idempotencyKey(queue + "-once")));
+        List<BatchResult> results = client.submitBatch(tasks);
+        assertEquals(1203, results.size());
+        assertFalse(results.get(600).ok());
+        assertEquals(400, results.get(600).error().status());
+        assertEquals(results.get(1201).task().id(), results.get(1202).task().id());
+        assertTrue(results.get(1201).task().created());
+        assertFalse(results.get(1202).task().created());
+        assertTrue(all.await(20, TimeUnit.SECONDS), "ran " + seen.size());
+        List<Integer> keyed = seen.stream().filter(n -> n >= 0).toList();
+        for (int k = 1; k < keyed.size(); k++) {
+            assertTrue(keyed.get(k - 1) < keyed.get(k), "key order: " + keyed);
+        }
+    }
+
+    @Test
     void planPassesInputPayloadAndResults() {
         worker.on("a", ctx -> new Item(ctx.input(Item.class).n() + 1))
                 .on("b", ctx -> ctx.result("a", Item.class).n() * ctx.payload(Integer.class))
