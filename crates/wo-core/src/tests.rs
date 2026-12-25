@@ -322,7 +322,7 @@ pub(crate) mod persistence {
             self.restore_with(now, Duration::from_secs(60))
         }
 
-        fn restore_with(&self, now: Instant, retention: Duration) -> Scheduler {
+        pub(crate) fn restore_with(&self, now: Instant, retention: Duration) -> Scheduler {
             Scheduler::restore(
                 QueueConfig::default(),
                 retention,
@@ -675,4 +675,178 @@ fn poll_can_pass_over_recent_submits() {
     assert!(poll(0).is_empty());
     assert_eq!(poll(up_to), [high, low], "later submits do not block these");
     assert_eq!(poll(last), [late_top, late_high, late_low]);
+}
+
+mod timeouts {
+    use super::persistence::Fake;
+    use super::*;
+    use crate::{TaskId, TaskView};
+
+    fn limited(
+        timeout_ms: Option<u64>,
+        max_duration_ms: Option<u64>,
+        attempts: u32,
+    ) -> SubmitRequest {
+        SubmitRequest {
+            timeout_ms,
+            max_duration_ms,
+            max_attempts: Some(attempts),
+            ..req()
+        }
+    }
+
+    fn timed_out(s: &mut Scheduler) -> Vec<bool> {
+        s.drain_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::TimedOut { total, .. } => Some(total),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn view(s: &Scheduler, id: TaskId) -> TaskView {
+        s.get(id).unwrap()
+    }
+
+    #[test]
+    fn heartbeats_do_not_keep_an_attempt_past_its_timeout() {
+        let (mut s, t0) = sched(10);
+        let id = s.submit(limited(Some(500), None, 2), t0).unwrap().0.id;
+        let lease = s.poll("q", 1, t0).pop().unwrap();
+        let ms = |n| t0 + Duration::from_millis(n);
+        s.heartbeat(id, lease.lease_token, ms(300)).unwrap();
+        s.heartbeat(id, lease.lease_token, ms(450)).unwrap();
+        s.drain_events();
+        s.tick(ms(499));
+        assert_eq!(view(&s, id).state, TaskState::Running);
+        s.tick(ms(500));
+        assert_eq!(timed_out(&mut s), [false]);
+        let v = view(&s, id);
+        assert_eq!(
+            v.state,
+            TaskState::RetryWait,
+            "a timed-out attempt is retried"
+        );
+        assert!(v.error.unwrap().contains("timeout_ms (500 ms)"));
+        assert!(matches!(
+            s.heartbeat(id, lease.lease_token, ms(501)),
+            Err(Error::LeaseLost(_))
+        ));
+
+        s.tick(ms(700));
+        let second = s.poll("q", 1, ms(700)).pop().unwrap();
+        assert_eq!(second.attempt, 2);
+        s.heartbeat(id, second.lease_token, ms(1100)).unwrap();
+        s.tick(ms(1200));
+        let v = view(&s, id);
+        assert_eq!(v.state, TaskState::Failed, "no attempts left");
+        assert!(v.error.unwrap().contains("timeout_ms"));
+    }
+
+    #[test]
+    fn a_timed_out_attempt_frees_its_key_once_it_fails() {
+        let (mut s, t0) = sched(10);
+        let hung = SubmitRequest {
+            concurrency_key: Some("acct".into()),
+            ..limited(Some(200), None, 1)
+        };
+        let id = s.submit(hung, t0).unwrap().0.id;
+        let next = s.submit(keyed("acct"), t0).unwrap().0.id;
+        let lease = s.poll("q", 10, t0);
+        assert_eq!(lease.len(), 1, "the second task waits for the key");
+        s.heartbeat(id, lease[0].lease_token, t0 + Duration::from_millis(150))
+            .unwrap();
+        s.tick(t0 + Duration::from_millis(200));
+        assert_eq!(view(&s, id).state, TaskState::Failed);
+        let leased = s.poll("q", 10, t0 + Duration::from_millis(201));
+        assert_eq!(leased.iter().map(|t| t.id).collect::<Vec<_>>(), [next]);
+    }
+
+    #[test]
+    fn max_duration_counts_every_attempt_and_is_not_retried() {
+        let (mut s, t0) = sched(10);
+        let ms = |n| t0 + Duration::from_millis(n);
+        let id = s.submit(limited(None, Some(1_000), 10), t0).unwrap().0.id;
+        let first = s.poll("q", 1, t0).pop().unwrap();
+        let failure = Outcome::Failure {
+            error: "busy".into(),
+            retryable: true,
+        };
+        s.complete(id, first.lease_token, failure, ms(200)).unwrap();
+        s.tick(ms(400));
+        let second = s.poll("q", 1, ms(400)).pop().unwrap();
+        s.heartbeat(id, second.lease_token, ms(900)).unwrap();
+        s.drain_events();
+        s.tick(ms(1_000));
+        assert_eq!(timed_out(&mut s), [true]);
+        let v = view(&s, id);
+        assert_eq!(v.state, TaskState::Failed);
+        assert!(v.error.unwrap().contains("max_duration_ms (1000 ms)"));
+    }
+
+    #[test]
+    fn no_retry_is_scheduled_that_could_not_start_in_time() {
+        let (mut s, t0) = sched(10);
+        let id = s.submit(limited(None, Some(150), 10), t0).unwrap().0.id;
+        let lease = s.poll("q", 1, t0).pop().unwrap();
+        let failure = Outcome::Failure {
+            error: "busy".into(),
+            retryable: true,
+        };
+        // The next attempt would start at 200 ms (100 ms backoff), after the 150 ms limit.
+        let v = s
+            .complete(
+                id,
+                lease.lease_token,
+                failure,
+                t0 + Duration::from_millis(100),
+            )
+            .unwrap();
+        assert_eq!(v.state, TaskState::Failed);
+        assert!(v.error.unwrap().starts_with("busy; timed out"));
+    }
+
+    #[test]
+    fn a_cancelled_attempt_ends_as_cancelled_even_when_out_of_time() {
+        let (mut s, t0) = sched(10);
+        let id = s.submit(limited(Some(100), None, 3), t0).unwrap().0.id;
+        s.poll("q", 1, t0);
+        s.cancel(id, t0).unwrap();
+        s.tick(t0 + Duration::from_millis(100));
+        assert_eq!(view(&s, id).state, TaskState::Cancelled);
+    }
+
+    #[test]
+    fn deadlines_survive_a_restart() {
+        let (mut s, t0) = sched(10);
+        let id = s
+            .submit(limited(Some(500), Some(10_000), 1), t0)
+            .unwrap()
+            .0
+            .id;
+        let lease = s.poll("q", 1, t0).pop().unwrap();
+        s.heartbeat(id, lease.lease_token, t0 + Duration::from_millis(400))
+            .unwrap();
+        let mut db = Fake::default();
+        db.apply(s.drain_changes());
+        let mut restored = db.restore_with(t0, Duration::from_secs(60));
+        restored
+            .heartbeat(id, lease.lease_token, t0 + Duration::from_millis(450))
+            .unwrap();
+        restored.tick(t0 + Duration::from_millis(500));
+        assert_eq!(view(&restored, id).state, TaskState::Failed);
+        assert!(view(&restored, id).error.unwrap().contains("timeout_ms"));
+    }
+
+    #[test]
+    fn limits_must_be_sensible() {
+        let (mut s, t0) = sched(10);
+        for bad in [
+            limited(Some(0), None, 1),
+            limited(None, Some(crate::MAX_TIMEOUT_MS + 1), 1),
+        ] {
+            assert!(matches!(s.submit(bad, t0), Err(Error::Invalid(_))));
+        }
+    }
 }

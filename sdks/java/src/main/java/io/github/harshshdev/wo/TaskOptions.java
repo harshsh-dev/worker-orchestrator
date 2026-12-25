@@ -11,6 +11,8 @@ public final class TaskOptions {
     private Integer priority;
     private Integer maxAttempts;
     private Long startDeadlineMs;
+    private Long timeoutMs;
+    private Long maxDurationMs;
     private Step onFailure;
     String traceparent;
 
@@ -49,6 +51,24 @@ public final class TaskOptions {
     /** The task expires if it has not started by then. */
     public TaskOptions startDeadlineMs(long value) {
         startDeadlineMs = value;
+        return this;
+    }
+
+    /**
+     * Longest one attempt may run, even while its worker heartbeats. Then it fails and is retried.
+     * With a plan: the default of its blocks.
+     */
+    public TaskOptions timeoutMs(long value) {
+        timeoutMs = value;
+        return this;
+    }
+
+    /**
+     * Longest all attempts together may take, from the first start. Then the task fails. With a
+     * plan: the default of its blocks.
+     */
+    public TaskOptions maxDurationMs(long value) {
+        maxDurationMs = value;
         return this;
     }
 
@@ -96,6 +116,12 @@ public final class TaskOptions {
         }
         if (startDeadlineMs != null) {
             body.put("start_deadline_ms", startDeadlineMs);
+        }
+        if (timeoutMs != null) {
+            body.put("timeout_ms", timeoutMs);
+        }
+        if (maxDurationMs != null) {
+            body.put("max_duration_ms", maxDurationMs);
         }
     }
 }

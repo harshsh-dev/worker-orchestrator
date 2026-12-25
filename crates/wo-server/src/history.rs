@@ -59,6 +59,14 @@ pub fn log(event: &Event) {
                 "activity will be retried"
             );
         }
+        Event::TimedOut { run, queue, total } => activity!(
+            warn,
+            run,
+            queue,
+            "timed_out",
+            total = *total,
+            "the activity ran out of time"
+        ),
         Event::LeaseExpired { run, queue } => activity!(
             warn,
             run,

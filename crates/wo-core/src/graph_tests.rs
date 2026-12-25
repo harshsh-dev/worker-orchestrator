@@ -1367,3 +1367,39 @@ fn idempotency_key_of_a_task_with_a_plan_outlives_it() {
     );
     assert!(s.poll("q", 10, later).is_empty());
 }
+
+#[test]
+fn a_block_timeout_overrides_the_task_default() {
+    let mut s = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
+    let t0 = Instant::now();
+    let quick = Step::Block(BlockSpec {
+        name: "quick".into(),
+        timeout_ms: Some(300),
+        ..BlockSpec::default()
+    });
+    let r = SubmitRequest {
+        queue: "q".into(),
+        plan: Some(Step::Parallel(ParallelSpec {
+            steps: vec![quick, block("slow")],
+            join: Join::All,
+            on_failure: OnFailure::WaitAll,
+        })),
+        timeout_ms: Some(1_000),
+        max_attempts: Some(1),
+        ..SubmitRequest::default()
+    };
+    let id = s.submit(r, t0).unwrap().0.id;
+    let leased = s.poll("q", 10, t0);
+    assert_eq!(leased.len(), 2);
+    s.tick(t0 + Duration::from_millis(300));
+    let blocks = s.get(id).unwrap().blocks.unwrap();
+    assert_eq!(
+        blocks.iter().map(|b| b.state).collect::<Vec<_>>(),
+        [BlockState::Failed, BlockState::Active],
+        "only the block with 300 ms is out of time"
+    );
+    s.tick(t0 + Duration::from_millis(1_000));
+    let v = s.get(id).unwrap();
+    assert_eq!(v.state, TaskState::Failed);
+    assert!(v.error.unwrap().contains("timeout_ms (300 ms)"));
+}

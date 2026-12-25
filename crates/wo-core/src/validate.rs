@@ -6,7 +6,7 @@
 use serde_json::Value;
 
 use crate::error::Error;
-use crate::model::{Outcome, SubmitRequest};
+use crate::model::{MAX_TIMEOUT_MS, Outcome, SubmitRequest};
 use crate::plan::Step;
 
 /// Longest idempotency key. The key is in a unique index together with the queue name,
@@ -35,8 +35,20 @@ pub(crate) fn json(what: &str, v: &Value) -> Result<(), Error> {
     }
 }
 
+/// A time limit must be between 1 ms and [`MAX_TIMEOUT_MS`].
+fn limit(what: &str, ms: Option<u64>) -> Result<(), Error> {
+    match ms {
+        Some(ms) if ms == 0 || ms > MAX_TIMEOUT_MS => Err(Error::Invalid(format!(
+            "{what} must be between 1 and {MAX_TIMEOUT_MS} (30 days)"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn submit(req: &SubmitRequest) -> Result<(), Error> {
     json("payload", &req.payload)?;
+    limit("timeout_ms", req.timeout_ms)?;
+    limit("max_duration_ms", req.max_duration_ms)?;
     if let Some(key) = &req.concurrency_key {
         text("concurrency_key", key)?;
     }
@@ -69,6 +81,8 @@ pub(crate) fn plan(step: &Step) -> Result<(), Error> {
     match step {
         Step::Block(b) => {
             json("block payload", &b.payload)?;
+            limit("block timeout_ms", b.timeout_ms)?;
+            limit("block max_duration_ms", b.max_duration_ms)?;
             if let Some(key) = &b.concurrency_key {
                 text("block concurrency_key", key)?;
             }

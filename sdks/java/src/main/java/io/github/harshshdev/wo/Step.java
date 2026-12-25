@@ -90,6 +90,19 @@ public sealed class Step {
             return with("max_attempts", attempts);
         }
 
+        /**
+         * Longest one attempt may run, even while the worker heartbeats. Then the attempt fails and
+         * is retried.
+         */
+        public Block timeoutMs(long ms) {
+            return with("timeout_ms", ms);
+        }
+
+        /** Longest all attempts together may take, from the first start. */
+        public Block maxDurationMs(long ms) {
+            return with("max_duration_ms", ms);
+        }
+
         /** From 0 to 255; higher runs first. */
         public Block priority(int priority) {
             return with("priority", priority);

@@ -23,7 +23,7 @@ use crate::error::Error;
 use crate::model::{
     BlockView, Change, Checkpoint, FailedBlock, Failure, GraphRecord, KeyRecord, LeasedTask,
     MAX_IDEMPOTENCY_TTL_MS, Outcome, QueueConfig, QueueStats, SubmitRequest, TaskId, TaskRecord,
-    TaskState, TaskView,
+    TaskState, TaskView, Timeouts,
 };
 use crate::packed::Packed;
 use crate::plan::{Actions, BlockState, Graph, NodeStatus, Step};
@@ -66,6 +66,13 @@ pub enum Event {
     LeaseExpired {
         run: RunRef,
         queue: String,
+    },
+    /// An execution ran out of time: one attempt (`timeout_ms`) or all of them
+    /// (`max_duration_ms`, then `total` is true).
+    TimedOut {
+        run: RunRef,
+        queue: String,
+        total: bool,
     },
     Finished {
         run: RunRef,
@@ -123,11 +130,83 @@ struct Task {
     parent: Option<(TaskId, usize)>,
     block: Option<String>,
     checkpoints: Vec<Checkpoint>,
+    /// Time limits; boxed because most tasks have none.
+    limits: Option<Box<Limits>>,
     /// See `Task::compact`.
     compacted: bool,
 }
 
+/// Time limits of an execution and their deadlines.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    timeout_ms: Option<u64>,
+    max_duration_ms: Option<u64>,
+    /// End of the current attempt.
+    attempt_deadline: Option<Instant>,
+    /// End of all attempts; set when the first one starts.
+    total_deadline: Option<Instant>,
+}
+
+impl Limits {
+    fn new(timeout_ms: Option<u64>, max_duration_ms: Option<u64>) -> Option<Box<Self>> {
+        (timeout_ms.is_some() || max_duration_ms.is_some()).then(|| {
+            Box::new(Self {
+                timeout_ms,
+                max_duration_ms,
+                attempt_deadline: None,
+                total_deadline: None,
+            })
+        })
+    }
+
+    fn record(&self, clock: Clock) -> Timeouts {
+        Timeouts {
+            timeout_ms: self.timeout_ms,
+            max_duration_ms: self.max_duration_ms,
+            attempt_deadline_ms: self.attempt_deadline.map(|t| clock.ms_of(t)),
+            total_deadline_ms: self.total_deadline.map(|t| clock.ms_of(t)),
+        }
+    }
+
+    fn from_record(t: Timeouts, clock: Clock) -> Box<Self> {
+        Box::new(Self {
+            timeout_ms: t.timeout_ms,
+            max_duration_ms: t.max_duration_ms,
+            attempt_deadline: t.attempt_deadline_ms.map(|ms| clock.instant_of(ms)),
+            total_deadline: t.total_deadline_ms.map(|ms| clock.instant_of(ms)),
+        })
+    }
+
+    /// The earliest deadline, which a lease may not outlast.
+    fn earliest(&self) -> Option<Instant> {
+        match (self.attempt_deadline, self.total_deadline) {
+            (Some(a), Some(t)) => Some(a.min(t)),
+            (a, t) => a.or(t),
+        }
+    }
+
+    fn total_passed(&self, now: Instant) -> bool {
+        self.total_deadline.is_some_and(|d| d <= now)
+    }
+
+    fn total_error(&self) -> String {
+        format!(
+            "timed out: all attempts together took longer than max_duration_ms ({} ms)",
+            self.max_duration_ms.unwrap_or(0)
+        )
+    }
+}
+
 impl Task {
+    /// End of a lease taken or renewed at `now`: never past a time limit.
+    fn lease_end(&self, now: Instant, lease_ms: u64) -> Instant {
+        let end = now + Duration::from_millis(lease_ms);
+        self.limits
+            .as_ref()
+            .and_then(|l| l.earliest())
+            .map_or(end, |d| end.min(d))
+    }
+
     fn run_ref(&self) -> RunRef {
         RunRef {
             workflow_id: self.parent.map_or(self.id, |(p, _)| p),
@@ -184,6 +263,7 @@ impl Task {
             parent_id: self.parent.map(|(p, _)| p),
             block: self.block.clone(),
             checkpoints: self.checkpoints.clone(),
+            timeouts: self.limits.as_ref().map(|l| l.record(clock)),
         }
     }
 
@@ -219,6 +299,7 @@ impl Task {
             parent: None,
             block: r.block,
             checkpoints: r.checkpoints,
+            limits: r.timeouts.map(|t| Limits::from_record(t, clock)),
             compacted: false,
         }
     }
@@ -352,6 +433,9 @@ struct GraphTask {
     graph: Graph,
     idempotency_key: Option<String>,
     idempotency_ttl_ms: Option<u64>,
+    /// Defaults of the blocks.
+    timeout_ms: Option<u64>,
+    max_duration_ms: Option<u64>,
     /// Tasks sharing a key run one at a time per the queue's `max_per_key`: the key is
     /// held from the first block to the end of the last, not per block.
     concurrency_key: Option<String>,
@@ -497,6 +581,8 @@ impl GraphTask {
             start_deadline_ms: self.start_deadline.map(|t| clock.ms_of(t)),
             priority: self.priority,
             max_attempts: self.max_attempts,
+            timeout_ms: self.timeout_ms,
+            max_duration_ms: self.max_duration_ms,
             trace_context: self.trace_context.clone(),
             created_at_ms: self.created_at_ms,
             finished_at_ms: self.finished_at.map(|t| clock.ms_of(t)),
@@ -537,6 +623,8 @@ impl GraphTask {
             seq: r.seq,
             priority: r.priority,
             max_attempts: r.max_attempts,
+            timeout_ms: r.timeout_ms,
+            max_duration_ms: r.max_duration_ms,
             trace_context: r.trace_context,
             start_deadline: r.start_deadline_ms.map(|ms| clock.instant_of(ms)),
             state: r.state,
@@ -763,6 +851,8 @@ impl Scheduler {
                 start_deadline: req
                     .start_deadline_ms
                     .map(|ms| now + Duration::from_millis(ms)),
+                timeout_ms: req.timeout_ms,
+                max_duration_ms: req.max_duration_ms,
                 trace_context: req.trace_context,
                 parent: None,
                 block: None,
@@ -837,6 +927,7 @@ impl Scheduler {
             parent: new.parent,
             block: new.block,
             checkpoints: Vec::new(),
+            limits: Limits::new(new.timeout_ms, new.max_duration_ms),
             compacted: false,
         };
         if let Some(deadline) = task.start_deadline {
@@ -914,6 +1005,8 @@ impl Scheduler {
             seq: self.next_seq,
             priority: req.priority,
             max_attempts: req.max_attempts,
+            timeout_ms: req.timeout_ms,
+            max_duration_ms: req.max_duration_ms,
             trace_context: req.trace_context,
             start_deadline: req
                 .start_deadline_ms
@@ -1074,6 +1167,8 @@ impl Scheduler {
                 max_attempts: spec.max_attempts.or(g.max_attempts),
                 // The task's start deadline applies to the blocks it starts with.
                 start_deadline: g.start_deadline,
+                timeout_ms: spec.timeout_ms.or(g.timeout_ms),
+                max_duration_ms: spec.max_duration_ms.or(g.max_duration_ms),
                 trace_context: g.trace_context.clone(),
                 parent: Some((id, b)),
                 block: Some(spec.name.clone()),
@@ -1264,9 +1359,26 @@ impl Scheduler {
                 );
                 continue;
             }
+            if task.limits.as_ref().is_some_and(|l| l.total_passed(now)) {
+                // Out of time while it waited, after a lost lease.
+                let error = task.limits.as_ref().map(|l| l.total_error());
+                self.events.push(Event::TimedOut {
+                    run: task.run_ref(),
+                    queue: task.queue.clone(),
+                    total: true,
+                });
+                self.finish(id, TaskState::Failed, error, now);
+                continue;
+            }
+            if let Some(l) = task.limits.as_mut() {
+                l.attempt_deadline = l.timeout_ms.map(|ms| now + Duration::from_millis(ms));
+                if l.total_deadline.is_none() {
+                    l.total_deadline = l.max_duration_ms.map(|ms| now + Duration::from_millis(ms));
+                }
+            }
             self.next_token += 1;
             let token = self.next_token;
-            let expires = now + Duration::from_millis(lease_ms);
+            let expires = task.lease_end(now, lease_ms);
             task.state = TaskState::Running;
             task.attempt += 1;
             task.started_at = Some(now);
@@ -1333,7 +1445,7 @@ impl Scheduler {
                 .map_or(self.default_config.lease_ms, |q| q.config.lease_ms)
         };
         let task = self.running_task_mut(id, token)?;
-        let expires = now + Duration::from_millis(lease_ms);
+        let expires = task.lease_end(now, lease_ms);
         task.lease_expires = Some(expires);
         let ack = HeartbeatAck {
             cancel_requested: task.cancel_requested,
@@ -1430,7 +1542,7 @@ impl Scheduler {
                 at_ms: unix_ms(),
             });
         }
-        let expires = now + Duration::from_millis(lease_ms);
+        let expires = task.lease_end(now, lease_ms);
         task.lease_expires = Some(expires);
         let ack = CheckpointAck {
             recorded,
@@ -1458,6 +1570,17 @@ impl Scheduler {
         let factor = 2u64.saturating_pow(task.attempt.saturating_sub(1));
         let backoff = Duration::from_millis(base.saturating_mul(factor)).min(MAX_BACKOFF);
         let at = now + backoff;
+        if let Some(l) = task.limits.as_ref().filter(|l| l.total_passed(at)) {
+            // The next attempt could not start in time.
+            let error = format!("{error}; {}", l.total_error());
+            self.events.push(Event::TimedOut {
+                run: task.run_ref(),
+                queue: task.queue.clone(),
+                total: true,
+            });
+            self.finish(id, TaskState::Failed, Some(error), now);
+            return;
+        }
         task.state = TaskState::RetryWait;
         task.retry_at = Some(at);
         task.error = Some(error);
@@ -1639,8 +1762,35 @@ impl Scheduler {
             let queue_name = task.queue.clone();
             let run = task.run_ref();
             let can_retry = task.attempt < task.max_attempts && !task.cancel_requested;
+            // Which time limit, if any, ended the lease: (all attempts, error). A cancelled
+            // execution ends as cancelled instead.
+            let timed_out = match task.limits.as_ref() {
+                _ if task.cancel_requested => None,
+                Some(l) if l.total_passed(now) => Some((true, l.total_error())),
+                Some(l) if l.attempt_deadline.is_some_and(|d| d <= now) => Some((
+                    false,
+                    format!(
+                        "timed out: the attempt took longer than timeout_ms ({} ms)",
+                        l.timeout_ms.unwrap_or(0)
+                    ),
+                )),
+                _ => None,
+            };
             if let Some(queue) = self.queues.get_mut(&queue_name) {
                 queue.running = queue.running.saturating_sub(1);
+            }
+            if let Some((total, error)) = timed_out {
+                self.events.push(Event::TimedOut {
+                    run,
+                    queue: queue_name,
+                    total,
+                });
+                if can_retry && !total {
+                    self.schedule_retry(id, error, now);
+                } else {
+                    self.finish(id, TaskState::Failed, Some(error), now);
+                }
+                continue;
             }
             self.events.push(Event::LeaseExpired {
                 run: run.clone(),
@@ -2124,6 +2274,8 @@ struct NewTask {
     priority: u8,
     max_attempts: Option<u32>,
     start_deadline: Option<Instant>,
+    timeout_ms: Option<u64>,
+    max_duration_ms: Option<u64>,
     trace_context: Option<String>,
     parent: Option<(TaskId, usize)>,
     block: Option<String>,

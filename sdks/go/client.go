@@ -174,6 +174,11 @@ type Request struct {
 	Priority         uint8  `json:"priority,omitempty"`
 	MaxAttempts      int    `json:"max_attempts,omitempty"`
 	StartDeadlineMs  int64  `json:"start_deadline_ms,omitempty"`
+	// TimeoutMs is the longest one attempt may run, even while its worker heartbeats; then
+	// it fails and is retried. MaxDurationMs is the longest all attempts together may take,
+	// from the first start. With a plan, both are defaults of its blocks.
+	TimeoutMs     int64 `json:"timeout_ms,omitempty"`
+	MaxDurationMs int64 `json:"max_duration_ms,omitempty"`
 	// Traceparent continues a W3C trace.
 	Traceparent string `json:"-"`
 	WaitMs      *int64 `json:"wait_ms,omitempty"`

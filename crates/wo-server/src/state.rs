@@ -271,7 +271,10 @@ impl AppState {
                 Event::Submitted { .. } | Event::Requeued { .. } | Event::LeaseExpired { .. } => {
                     wake_pollers = true;
                 }
-                Event::Started { .. } | Event::Retrying { .. } | Event::Checkpointed { .. } => {}
+                Event::Started { .. }
+                | Event::Retrying { .. }
+                | Event::Checkpointed { .. }
+                | Event::TimedOut { .. } => {}
             }
         }
         drop(inner);

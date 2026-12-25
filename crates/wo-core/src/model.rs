@@ -112,6 +112,14 @@ pub struct SubmitRequest {
     /// If the task has not started within this many milliseconds, it expires instead of running late.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_deadline_ms: Option<u64>,
+    /// Longest one attempt may run, even while its worker heartbeats. Then the attempt fails
+    /// and is retried like any error. For a task with a plan: the default of its blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Longest all attempts together may take, counted from the first start. Then the
+    /// execution fails without another retry. For a task with a plan: the default of its blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duration_ms: Option<u64>,
     /// W3C traceparent of the submitter. Usually filled in by the server from request headers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace_context: Option<String>,
@@ -372,7 +380,29 @@ pub struct TaskRecord {
     pub parent_id: Option<TaskId>,
     pub block: Option<String>,
     pub checkpoints: Vec<Checkpoint>,
+    /// Time limits, if the execution has any.
+    #[serde(default)]
+    pub timeouts: Option<Timeouts>,
 }
+
+/// Time limits of an execution and their current deadlines. Durations in milliseconds,
+/// deadlines in milliseconds since the Unix epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Timeouts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duration_ms: Option<u64>,
+    /// End of the current attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_deadline_ms: Option<u64>,
+    /// End of all attempts; set when the first one starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_deadline_ms: Option<u64>,
+}
+
+/// Longest `timeout_ms` or `max_duration_ms`: 30 days.
+pub const MAX_TIMEOUT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 /// Durable snapshot of a multi-block task: its plan and the progress of every block.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -398,6 +428,11 @@ pub struct GraphRecord {
     pub start_deadline_ms: Option<u64>,
     pub priority: u8,
     pub max_attempts: Option<u32>,
+    /// Defaults of the blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duration_ms: Option<u64>,
     pub trace_context: Option<String>,
     pub created_at_ms: u64,
     pub finished_at_ms: Option<u64>,

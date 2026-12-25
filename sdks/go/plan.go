@@ -20,6 +20,15 @@ func ConcurrencyKey(key string) BlockOption {
 // MaxAttempts is how often the block is tried, including the first time.
 func MaxAttempts(n int) BlockOption { return func(b map[string]any) { b["max_attempts"] = n } }
 
+// TimeoutMs is the longest one attempt may run, even while the worker heartbeats. Then
+// the attempt fails and is retried.
+func TimeoutMs(ms int64) BlockOption { return func(b map[string]any) { b["timeout_ms"] = ms } }
+
+// MaxDurationMs is the longest all attempts together may take, from the first start.
+func MaxDurationMs(ms int64) BlockOption {
+	return func(b map[string]any) { b["max_duration_ms"] = ms }
+}
+
 // Priority from 0 to 255; higher runs first.
 func Priority(p uint8) BlockOption { return func(b map[string]any) { b["priority"] = p } }
 

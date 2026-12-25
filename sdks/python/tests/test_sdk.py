@@ -116,6 +116,13 @@ class SdkTest(unittest.TestCase):
         self.worker.start()
         self.assertEqual(self.client.run(self.queue).result, 1)
 
+    def test_a_hung_attempt_times_out_although_it_heartbeats(self):
+        self.worker.on(self.queue, lambda ctx: time.sleep(3) or "late")
+        self.worker.start()
+        with self.assertRaises(TaskFailed) as err:
+            self.client.run(self.queue, timeout_ms=1500, max_attempts=1, timeout=10)
+        self.assertIn("timeout_ms (1500 ms)", err.exception.task.error)
+
     def test_cancel_reaches_the_handler(self):
         started, stopped = threading.Event(), threading.Event()
 

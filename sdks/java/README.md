@@ -40,6 +40,8 @@ Activities can stay as they are; the workflow class becomes a plan.
 | Task queue | Queue, which also has limits (`configureQueue`) |
 | Workflow id | `new TaskOptions().idempotencyKey(id)` |
 | `RetryOptions.maximumAttempts` | `block("charge").maxAttempts(5)` |
+| `setStartToCloseTimeout` | `block("charge").timeoutMs(10_000)` |
+| `setScheduleToCloseTimeout` | `block("charge").maxDurationMs(60_000)`, counted from the first start |
 | `ApplicationFailure.newNonRetryableFailure` | `throw new FatalException("...")` |
 | `Saga` compensation | `new TaskOptions().onFailure("refund", "release")`; [how it works](../../docs/BLOCKS.md#when-a-task-fails-on_failure) |
 | Heartbeat | Automatic |
