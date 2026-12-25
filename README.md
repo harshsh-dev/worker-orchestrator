@@ -168,11 +168,11 @@ its state from PostgreSQL.
 
 | Concept | Meaning |
 | --- | --- |
-| Queue | Named stream of tasks with limits: `max_running`, `max_per_key`, `lease_ms`, `max_attempts`, `retry_backoff_ms` |
+| Queue | Named stream of tasks with limits: `max_running`, `max_per_key`, `lease_ms`, `max_attempts`, `retry_backoff_ms`, `idempotency_ttl_ms` |
 | Concurrency limit | At most `max_running` executions of a queue hold a permit at once; the rest wait in priority, then arrival order |
 | Concurrency key | Tasks with the same key run at most `max_per_key` at a time (1 = serial, in order); different keys run in parallel |
 | Lease | A worker holds a task for `lease_ms`, extended by heartbeats. An expired lease releases the permit and the task is retried (at-least-once) |
-| Idempotency key | Resubmitting with the same key returns the original task |
+| Idempotency key | Resubmitting with the same key returns the original task, for `idempotency_ttl_ms` (default 7 days) after it finished, even once the task itself was removed. See [below](#idempotency-keys) |
 | Start deadline | A task not started within `start_deadline_ms` expires instead of running late |
 | Sync submit | `wait_ms` on submit: the call waits for the result (up to 30 s), else returns 202 with the current state |
 | Plan, block | A task can carry a `plan`: blocks in `sequence` or `parallel` (join `all`/`any`/`at_least`, `fail_fast`/`wait_all`). Each block is its own leased execution. See [`docs/BLOCKS.md`](docs/BLOCKS.md) |
@@ -185,6 +185,8 @@ its state from PostgreSQL.
   PostgreSQL cannot be reached, you get `503` after 10 s; send it again with the same idempotency key.
 - **Tasks run at least once.** If a worker dies after its side effect but before reporting it, the task runs again. Give
   the systems you call an idempotency key; each sub-block gets a stable one.
+- **A key runs its task once.** Within its TTL, an idempotency key returns its task instead of starting another one,
+  also after the task was removed and after restarts.
 - **A late worker cannot overwrite a newer one.** Every lease has a higher token, and old tokens are refused.
 - **One orchestrator owns the database.** Starting a second one takes over; the first can no longer write, stops
   handing out work, and answers `503` on `/healthz`.
@@ -208,7 +210,7 @@ HTTP and JSON, version 1.
 | --- | --- |
 | `PUT /v1/queues/{name}` | Create or update a queue's limits |
 | `GET /v1/queues` | Queue stats |
-| `POST /v1/tasks` | Submit (`queue`, `payload`, optional `concurrency_key`, `idempotency_key`, `priority`, `max_attempts`, `start_deadline_ms`, `wait_ms`, `plan`) |
+| `POST /v1/tasks` | Submit (`queue`, `payload`, optional `concurrency_key`, `idempotency_key`, `idempotency_ttl_ms`, `priority`, `max_attempts`, `start_deadline_ms`, `wait_ms`, `plan`, `on_failure`) |
 | `GET /v1/tasks/{id}` | Task status and result |
 | `POST /v1/tasks/{id}/cancel` | Cancel |
 | `POST /v1/workers/poll` | Long-poll for up to `max_tasks` (credits) tasks |
@@ -226,12 +228,29 @@ A `traceparent` header is continued, so one trace covers submit, queue, executio
 | `DATABASE_URL` | unset | PostgreSQL 14 or later. Without it everything is in memory and lost on restart |
 | `API_TOKEN` | unset (open) | If set, every `/v1` request must send `Authorization: Bearer <token>` |
 | `BIND_ADDR` | `0.0.0.0:8080` | Address to listen on |
-| `RETENTION_SECS` | 300 | How long finished tasks and their idempotency keys are kept |
+| `RETENTION_SECS` | 300 | How long finished tasks are kept in full. Their idempotency keys last longer: see below |
 | `DEFAULT_MAX_RUNNING` | 100 | Limit of queues that were not configured |
 | `DATABASE_POOL_SIZE` | 8 | Database connections |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | Where to send traces and logs |
 
 Migrations run on start.
+
+### Idempotency keys
+
+A finished task is kept in full for `RETENTION_SECS`. After that only a small record of its idempotency key stays:
+its id, final state, attempts and times. Submitting the key again returns that record with `"archived": true`
+and `"created": false`; nothing runs again. The result, error and blocks are gone, so store what you need from them
+yourself.
+
+- **How long:** the queue's `idempotency_ttl_ms` (default 7 days, at most 400), counted from when the task finished.
+  A submit can set its own `idempotency_ttl_ms`. With `0` the key only lasts as long as the task.
+- **SDK keys:** without a key of yours, the SDKs send a random one so that retried submits are safe, with
+  `idempotency_ttl_ms: 0`. Those cost nothing extra.
+- **Speed:** a key the orchestrator no longer holds in memory is looked up in PostgreSQL before the task is created.
+  Lookups of concurrent submits share one query. With 8 clients this adds about 0.3 ms to a submit (1.6 ms instead of
+  1.3 ms at the median).
+- **Expiry:** expired records are deleted every minute. Past its TTL a key starts a new task.
+- **Use one TTL per key.** A key submitted with different TTLs may return an older task.
 
 ## Security
 

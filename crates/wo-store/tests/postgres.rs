@@ -406,3 +406,72 @@ async fn a_replaced_owner_cannot_write() {
     new.apply(&changes).await.unwrap();
     assert_eq!(new.load().await.unwrap().tasks.len(), 2);
 }
+
+#[tokio::test]
+async fn archived_keys_are_found_until_they_expire_and_then_purged() {
+    let Some(store) = fresh_store().await else {
+        eprintln!("DATABASE_URL not set; skipping");
+        return;
+    };
+    let rec = |key: &str, graph: bool, expires_at_ms: u64| wo_core::KeyRecord {
+        queue: "q".into(),
+        key: key.into(),
+        graph,
+        task_id: uuid::Uuid::new_v4(),
+        state: TaskState::Failed,
+        attempt: 3,
+        max_attempts: 3,
+        priority: 7,
+        created_at_ms: 1_000,
+        finished_at_ms: 2_000,
+        expires_at_ms,
+    };
+    let live = rec("a", false, 10_000);
+    let changes = vec![
+        wo_core::Change::ArchiveKey(Box::new(rec("a", false, 9_000))),
+        wo_core::Change::ArchiveKey(Box::new(live.clone())),
+        wo_core::Change::ArchiveKey(Box::new(rec("a", true, 5_000))),
+        wo_core::Change::ArchiveKey(Box::new(rec("b", false, 5_000))),
+    ];
+    let batch = coalesce(changes);
+    assert_eq!(batch.len(), 3, "the last record of a key wins");
+    store.apply(&batch).await.unwrap();
+    // Writing the same batch again is harmless.
+    store.apply(&batch).await.unwrap();
+
+    let one = |key: &str, graph: bool| vec![("q".to_owned(), key.to_owned(), graph)];
+    let found = store.find_keys(one("a", false), 9_999).await.unwrap();
+    assert_eq!(found, vec![live]);
+    assert_eq!(
+        store.find_keys(one("a", true), 4_000).await.unwrap().len(),
+        1
+    );
+    assert!(
+        store
+            .find_keys(one("a", true), 5_000)
+            .await
+            .unwrap()
+            .is_empty(),
+        "expired"
+    );
+    let many = vec![
+        ("q".to_owned(), "a".to_owned(), false),
+        ("q".to_owned(), "b".to_owned(), false),
+        ("q".to_owned(), "none".to_owned(), false),
+        ("other".to_owned(), "a".to_owned(), false),
+    ];
+    assert_eq!(
+        store.find_keys(many, 0).await.unwrap().len(),
+        2,
+        "one query, many keys"
+    );
+
+    assert_eq!(
+        store.purge_keys(6_000, 1).await.unwrap(),
+        1,
+        "limited batch"
+    );
+    assert_eq!(store.purge_keys(6_000, 100).await.unwrap(), 1);
+    assert_eq!(store.purge_keys(6_000, 100).await.unwrap(), 0);
+    assert_eq!(store.find_keys(one("a", false), 0).await.unwrap().len(), 1);
+}

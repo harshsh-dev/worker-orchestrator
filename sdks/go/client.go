@@ -123,6 +123,9 @@ type Task struct {
 	// Created is false if the idempotency key matched an earlier task, which is returned
 	// instead. Only set by Submit and Run.
 	Created bool `json:"created"`
+	// Archived is true if that earlier task was already removed: its state is final, but
+	// its result, error and blocks are no longer kept.
+	Archived bool `json:"archived"`
 }
 
 // BlockState is the state of one block of a task: pending, active, succeeded, failed,
@@ -164,10 +167,13 @@ type Request struct {
 	// ConcurrencyKey: tasks with the same key run one at a time in arrival order.
 	ConcurrencyKey string `json:"concurrency_key,omitempty"`
 	// IdempotencyKey: submitting again with the same key returns the first task.
-	IdempotencyKey  string `json:"idempotency_key,omitempty"`
-	Priority        uint8  `json:"priority,omitempty"`
-	MaxAttempts     int    `json:"max_attempts,omitempty"`
-	StartDeadlineMs int64  `json:"start_deadline_ms,omitempty"`
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
+	// IdempotencyTTLMs: how long after the task finished its key still returns it, instead
+	// of the queue's setting (7 days by default). Nil keeps the queue's setting.
+	IdempotencyTTLMs *int64 `json:"idempotency_ttl_ms,omitempty"`
+	Priority         uint8  `json:"priority,omitempty"`
+	MaxAttempts      int    `json:"max_attempts,omitempty"`
+	StartDeadlineMs  int64  `json:"start_deadline_ms,omitempty"`
 	// Traceparent continues a W3C trace.
 	Traceparent string `json:"-"`
 	WaitMs      *int64 `json:"wait_ms,omitempty"`
@@ -180,6 +186,8 @@ type QueueConfig struct {
 	LeaseMs        int64 `json:"lease_ms,omitempty"`
 	MaxAttempts    int   `json:"max_attempts,omitempty"`
 	RetryBackoffMs int64 `json:"retry_backoff_ms,omitempty"`
+	// IdempotencyTTLMs: how long after a task finished its idempotency key still returns it.
+	IdempotencyTTLMs *int64 `json:"idempotency_ttl_ms,omitempty"`
 }
 
 // ConfigureQueue creates a queue or replaces its settings.
@@ -190,7 +198,7 @@ func (c *Client) ConfigureQueue(ctx context.Context, name string, config QueueCo
 // Submit stores a task and returns at once.
 //
 // Connection problems are retried. That cannot create a second task: without an
-// IdempotencyKey a random one is used.
+// IdempotencyKey a random one is used, kept only as long as the task.
 func (c *Client) Submit(ctx context.Context, r Request) (*Task, error) {
 	if r.IdempotencyKey == "" {
 		var id [16]byte
@@ -198,6 +206,11 @@ func (c *Client) Submit(ctx context.Context, r Request) (*Task, error) {
 			return nil, err
 		}
 		r.IdempotencyKey = fmt.Sprintf("%x", id)
+		if r.IdempotencyTTLMs == nil {
+			// A random key only makes retries safe; nobody submits it again later.
+			zero := int64(0)
+			r.IdempotencyTTLMs = &zero
+		}
 	}
 	backoff := 100 * time.Millisecond
 	for try := 1; ; try++ {

@@ -1,6 +1,6 @@
 use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 use sqlx::{Row, types::Json};
-use wo_core::{Change, GraphRecord, QueueConfig, TaskRecord, TaskState};
+use wo_core::{Change, GraphRecord, KeyRecord, QueueConfig, TaskRecord, TaskState};
 
 use crate::{Snapshot, Store, StoreError};
 
@@ -25,7 +25,10 @@ impl PgStore {
             .max_connections(max_connections)
             .connect(url)
             .await?;
-        sqlx::migrate!("./migrations").run(&pool).await?;
+        // A newer version may have added migrations; going back to this one must still start.
+        let mut migrator = sqlx::migrate!("./migrations");
+        migrator.set_ignore_missing(true);
+        migrator.run(&pool).await?;
         let epoch = sqlx::query_scalar(
             "UPDATE wo_owner SET epoch = epoch + 1, since = now() RETURNING epoch",
         )
@@ -77,6 +80,9 @@ fn record_from_row(row: &PgRow) -> Result<TaskRecord, StoreError> {
         payload: row.try_get::<Json<serde_json::Value>, _>("payload")?.0,
         concurrency_key: row.try_get("concurrency_key")?,
         idempotency_key: row.try_get("idempotency_key")?,
+        idempotency_ttl_ms: row
+            .try_get::<Option<i64>, _>("idempotency_ttl_ms")?
+            .map(u64_of),
         priority: u8::try_from(priority).map_err(|e| corrupt(e.to_string()))?,
         attempt: u32::try_from(attempt).map_err(|e| corrupt(e.to_string()))?,
         max_attempts: u32::try_from(max_attempts).map_err(|e| corrupt(e.to_string()))?,
@@ -131,6 +137,7 @@ struct Columns {
     parent_id: Vec<Option<uuid::Uuid>>,
     block: Vec<Option<String>>,
     checkpoints: Vec<String>,
+    idempotency_ttl_ms: Vec<Option<i64>>,
 }
 
 impl Columns {
@@ -161,6 +168,8 @@ impl Columns {
         self.block.push(r.block.clone());
         self.checkpoints
             .push(serde_json::to_string(&r.checkpoints).unwrap_or_else(|_| "[]".into()));
+        self.idempotency_ttl_ms
+            .push(r.idempotency_ttl_ms.map(i64_of));
     }
 }
 
@@ -169,20 +178,20 @@ INSERT INTO wo_tasks (
     id, queue, state, payload, concurrency_key, idempotency_key, priority, attempt, max_attempts,
     seq, created_at_ms, start_deadline_ms, retry_at_ms, lease_token, lease_expires_ms,
     cancel_requested, result, error, trace_context, finished_at_ms, parent_id, block, checkpoints,
-    updated_at)
+    idempotency_ttl_ms, updated_at)
 SELECT id, queue, state, payload::jsonb, concurrency_key, idempotency_key, priority, attempt,
     max_attempts, seq, created_at_ms, start_deadline_ms, retry_at_ms, lease_token, lease_expires_ms,
     cancel_requested, result::jsonb, error, trace_context, finished_at_ms, parent_id, block,
-    checkpoints::jsonb, now()
+    checkpoints::jsonb, idempotency_ttl_ms, now()
 FROM UNNEST(
     $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::smallint[],
     $8::int[], $9::int[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[],
     $14::bigint[], $15::bigint[], $16::bool[], $17::text[], $18::text[], $19::text[], $20::bigint[],
-    $21::uuid[], $22::text[], $23::text[]
+    $21::uuid[], $22::text[], $23::text[], $24::bigint[]
 ) AS u(id, queue, state, payload, concurrency_key, idempotency_key, priority, attempt,
     max_attempts, seq, created_at_ms, start_deadline_ms, retry_at_ms, lease_token,
     lease_expires_ms, cancel_requested, result, error, trace_context, finished_at_ms,
-    parent_id, block, checkpoints)
+    parent_id, block, checkpoints, idempotency_ttl_ms)
 ON CONFLICT (id) DO UPDATE SET
     state = EXCLUDED.state,
     attempt = EXCLUDED.attempt,
@@ -209,6 +218,81 @@ ON CONFLICT (id) DO UPDATE SET
     record = EXCLUDED.record,
     updated_at = now()
 ";
+
+const UPSERT_KEYS: &str = r"
+INSERT INTO wo_idempotency (queue, idempotency_key, graph, task_id, state, attempt, max_attempts,
+    priority, created_at_ms, finished_at_ms, expires_at_ms)
+SELECT * FROM UNNEST($1::text[], $2::text[], $3::bool[], $4::uuid[], $5::text[], $6::int[],
+    $7::int[], $8::smallint[], $9::bigint[], $10::bigint[], $11::bigint[])
+ON CONFLICT (queue, idempotency_key, graph) DO UPDATE SET
+    task_id = EXCLUDED.task_id,
+    state = EXCLUDED.state,
+    attempt = EXCLUDED.attempt,
+    max_attempts = EXCLUDED.max_attempts,
+    priority = EXCLUDED.priority,
+    created_at_ms = EXCLUDED.created_at_ms,
+    finished_at_ms = EXCLUDED.finished_at_ms,
+    expires_at_ms = EXCLUDED.expires_at_ms
+";
+
+/// Column-oriented batch of archived idempotency keys.
+#[derive(Default)]
+struct KeyColumns {
+    queue: Vec<String>,
+    key: Vec<String>,
+    graph: Vec<bool>,
+    task_id: Vec<uuid::Uuid>,
+    state: Vec<String>,
+    attempt: Vec<i32>,
+    max_attempts: Vec<i32>,
+    priority: Vec<i16>,
+    created_at_ms: Vec<i64>,
+    finished_at_ms: Vec<i64>,
+    expires_at_ms: Vec<i64>,
+}
+
+impl KeyColumns {
+    fn push(&mut self, r: &KeyRecord) {
+        self.queue.push(r.queue.clone());
+        self.key.push(r.key.clone());
+        self.graph.push(r.graph);
+        self.task_id.push(r.task_id);
+        self.state.push(r.state.as_str().to_owned());
+        self.attempt
+            .push(i32::try_from(r.attempt).unwrap_or(i32::MAX));
+        self.max_attempts
+            .push(i32::try_from(r.max_attempts).unwrap_or(i32::MAX));
+        self.priority.push(i16::from(r.priority));
+        self.created_at_ms.push(i64_of(r.created_at_ms));
+        self.finished_at_ms.push(i64_of(r.finished_at_ms));
+        self.expires_at_ms.push(i64_of(r.expires_at_ms));
+    }
+}
+
+fn key_from_row(row: &PgRow) -> Result<KeyRecord, StoreError> {
+    let task_id: uuid::Uuid = row.try_get("task_id")?;
+    let corrupt = |reason: String| StoreError::Corrupt {
+        id: task_id.to_string(),
+        reason,
+    };
+    let state: String = row.try_get("state")?;
+    let attempt: i32 = row.try_get("attempt")?;
+    let max_attempts: i32 = row.try_get("max_attempts")?;
+    let priority: i16 = row.try_get("priority")?;
+    Ok(KeyRecord {
+        queue: row.try_get("queue")?,
+        key: row.try_get("idempotency_key")?,
+        graph: row.try_get("graph")?,
+        task_id,
+        state: parse_state(&state).ok_or_else(|| corrupt(format!("unknown state {state}")))?,
+        attempt: u32::try_from(attempt).map_err(|e| corrupt(e.to_string()))?,
+        max_attempts: u32::try_from(max_attempts).map_err(|e| corrupt(e.to_string()))?,
+        priority: u8::try_from(priority).map_err(|e| corrupt(e.to_string()))?,
+        created_at_ms: u64_of(row.try_get("created_at_ms")?),
+        finished_at_ms: u64_of(row.try_get("finished_at_ms")?),
+        expires_at_ms: u64_of(row.try_get("expires_at_ms")?),
+    })
+}
 
 /// Column-oriented batch of graph snapshots.
 #[derive(Default)]
@@ -280,6 +364,7 @@ impl Store for PgStore {
         let mut graph_deletes = Vec::new();
         let mut cols = Columns::default();
         let mut graphs = GraphColumns::default();
+        let mut keys = KeyColumns::default();
         let mut tx = self.pool.begin().await?;
         // The row lock is held until the transaction ends, so a takeover waits for it. If
         // this host vanishes mid-way, the timeout ends the transaction and frees the lock.
@@ -308,6 +393,7 @@ impl Store for PgStore {
                 Change::UpsertTask(r) => cols.push(r),
                 Change::DeleteGraph(id) => graph_deletes.push(*id),
                 Change::UpsertGraph(r) => graphs.push(r)?,
+                Change::ArchiveKey(r) => keys.push(r),
             }
         }
         if !graph_deletes.is_empty() {
@@ -359,10 +445,69 @@ impl Store for PgStore {
                 .bind(&cols.parent_id)
                 .bind(&cols.block)
                 .bind(&cols.checkpoints)
+                .bind(&cols.idempotency_ttl_ms)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if !keys.queue.is_empty() {
+            sqlx::query(UPSERT_KEYS)
+                .bind(&keys.queue)
+                .bind(&keys.key)
+                .bind(&keys.graph)
+                .bind(&keys.task_id)
+                .bind(&keys.state)
+                .bind(&keys.attempt)
+                .bind(&keys.max_attempts)
+                .bind(&keys.priority)
+                .bind(&keys.created_at_ms)
+                .bind(&keys.finished_at_ms)
+                .bind(&keys.expires_at_ms)
                 .execute(&mut *tx)
                 .await?;
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn find_keys(
+        &self,
+        keys: Vec<(String, String, bool)>,
+        now_ms: u64,
+    ) -> Result<Vec<KeyRecord>, StoreError> {
+        let mut queues = Vec::with_capacity(keys.len());
+        let mut names = Vec::with_capacity(keys.len());
+        let mut graphs = Vec::with_capacity(keys.len());
+        for (queue, key, graph) in keys {
+            queues.push(queue);
+            names.push(key);
+            graphs.push(graph);
+        }
+        sqlx::query(
+            "SELECT w.* FROM wo_idempotency w
+             JOIN UNNEST($1::text[], $2::text[], $3::bool[]) AS u(queue, idempotency_key, graph)
+               USING (queue, idempotency_key, graph)
+             WHERE w.expires_at_ms > $4",
+        )
+        .bind(&queues)
+        .bind(&names)
+        .bind(&graphs)
+        .bind(i64_of(now_ms))
+        .fetch_all(&self.pool)
+        .await?
+        .iter()
+        .map(key_from_row)
+        .collect()
+    }
+
+    async fn purge_keys(&self, now_ms: u64, limit: u32) -> Result<u64, StoreError> {
+        let done = sqlx::query(
+            "DELETE FROM wo_idempotency WHERE ctid = ANY(ARRAY(
+                SELECT ctid FROM wo_idempotency WHERE expires_at_ms <= $1 LIMIT $2))",
+        )
+        .bind(i64_of(now_ms))
+        .bind(i64::from(limit))
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected())
     }
 }

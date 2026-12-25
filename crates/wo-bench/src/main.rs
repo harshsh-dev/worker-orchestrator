@@ -53,6 +53,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let worker_concurrency: usize = env_or("WORKER_CONCURRENCY", 500);
     let max_running: u32 = env_or("MAX_RUNNING", 2000);
     let keys: u64 = env_or("KEYS", 0);
+    // Send an idempotency key with every task, as a caller that needs exactly-once submits does.
+    let idempotent: bool = env_or("IDEMPOTENT", false);
+    let run = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
 
     let client = Client::from_env(url)?;
     let config = QueueConfig {
@@ -83,13 +88,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     payload: json!({ "c": c, "i": i }),
                     concurrency_key: (keys > 0)
                         .then(|| format!("k{}", (c as u64 * 7919 + i) % keys)),
-                    idempotency_key: None,
-                    priority: 0,
-                    max_attempts: None,
-                    start_deadline_ms: None,
-                    trace_context: None,
-                    plan: None,
-                    on_failure: None,
+                    idempotency_key: idempotent.then(|| format!("bench-{run}-{c}-{i}")),
+                    ..SubmitRequest::default()
                 };
                 let t = Instant::now();
                 match client.submit(&request).await {

@@ -1326,3 +1326,44 @@ fn invalid_failure_steps_are_rejected() {
         ..with_cleanup()
     });
 }
+
+#[test]
+fn idempotency_key_of_a_task_with_a_plan_outlives_it() {
+    let mut s = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
+    let now = Instant::now();
+    let r = SubmitRequest {
+        queue: "q".into(),
+        plan: Some(Step::Sequence(vec![block("a")])),
+        idempotency_key: Some("order-7".into()),
+        ..SubmitRequest::default()
+    };
+    let id = s.submit(r.clone(), now).unwrap().0.id;
+    let t = s.poll("q", 1, now).pop().unwrap();
+    s.complete(
+        t.id,
+        t.lease_token,
+        Outcome::Success { result: json!(1) },
+        now,
+    )
+    .unwrap();
+    assert_eq!(s.get(id).unwrap().state, TaskState::Succeeded);
+    let mut db = Fake::default();
+    db.apply(s.drain_changes());
+
+    let later = now + Duration::from_secs(61);
+    s.tick(later);
+    db.apply(s.drain_changes());
+    assert!(db.graphs.is_empty());
+    assert!(
+        db.keys
+            .contains_key(&("q".to_owned(), "order-7".to_owned(), true))
+    );
+
+    let (again, created) = s.submit(r, later).unwrap();
+    assert!(!created);
+    assert_eq!(
+        (again.id, again.state, again.archived),
+        (id, TaskState::Succeeded, true)
+    );
+    assert!(s.poll("q", 10, later).is_empty());
+}

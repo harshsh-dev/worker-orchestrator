@@ -280,7 +280,7 @@ pub(crate) mod persistence {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::{Change, GraphRecord, TaskId, TaskRecord};
+    use crate::{Change, GraphRecord, KeyRecord, TaskId, TaskRecord};
 
     /// A fake store: applies changes the way a database would.
     #[derive(Default)]
@@ -288,6 +288,7 @@ pub(crate) mod persistence {
         queues: HashMap<String, QueueConfig>,
         tasks: HashMap<TaskId, TaskRecord>,
         pub(crate) graphs: HashMap<TaskId, GraphRecord>,
+        pub(crate) keys: HashMap<(String, String, bool), KeyRecord>,
     }
 
     impl Fake {
@@ -308,6 +309,10 @@ pub(crate) mod persistence {
                     }
                     Change::DeleteGraph(id) => {
                         self.graphs.remove(&id);
+                    }
+                    Change::ArchiveKey(r) => {
+                        self.keys
+                            .insert((r.queue.clone(), r.key.clone(), r.graph), *r);
                     }
                 }
             }
@@ -411,6 +416,150 @@ pub(crate) mod persistence {
         restored.tick(now + Duration::from_secs(2));
         db.apply(restored.drain_changes());
         assert!(db.tasks.is_empty(), "retention deletes the row");
+    }
+
+    fn with_key(key: &str) -> SubmitRequest {
+        SubmitRequest {
+            idempotency_key: Some(key.into()),
+            ..req()
+        }
+    }
+
+    fn run_once(s: &mut Scheduler, r: SubmitRequest, now: Instant) -> crate::TaskId {
+        let (task, created) = s.submit(r, now).unwrap();
+        assert!(created);
+        let t = s.poll("q", 1, now).pop().unwrap();
+        s.complete(task.id, t.lease_token, ok(), now).unwrap();
+        task.id
+    }
+
+    #[test]
+    fn idempotency_key_outlives_the_task() {
+        let (mut s, now) = sched(10);
+        let id = run_once(&mut s, with_key("pay-1"), now);
+        let mut db = Fake::default();
+        db.apply(s.drain_changes());
+
+        let later = now + Duration::from_secs(61);
+        s.tick(later);
+        assert!(s.get(id).is_none(), "the task itself is gone");
+        let changes = s.drain_changes();
+        assert!(
+            changes
+                .iter()
+                .any(|c| matches!(c, Change::DeleteTask(d) if *d == id))
+                && changes
+                    .iter()
+                    .any(|c| matches!(c, Change::ArchiveKey(r) if r.task_id == id)),
+            "deletion and archived key go to the store in the same batch"
+        );
+        db.apply(changes);
+        assert!(db.tasks.is_empty());
+        let rec = &db.keys[&("q".to_owned(), "pay-1".to_owned(), false)];
+        assert_eq!((rec.task_id, rec.state), (id, TaskState::Succeeded));
+        assert_eq!(
+            rec.expires_at_ms - rec.finished_at_ms,
+            crate::DEFAULT_IDEMPOTENCY_TTL_MS
+        );
+
+        let (again, created) = s.submit(with_key("pay-1"), later).unwrap();
+        assert!(!created, "no second run");
+        assert_eq!((again.id, again.state), (id, TaskState::Succeeded));
+        assert!(again.archived && again.finished_at_ms.is_some());
+        assert!(s.poll("q", 10, later).is_empty(), "nothing to run");
+        assert!(s.knows_key("q", "pay-1", false, later));
+        assert!(
+            !s.knows_key("q", "pay-1", true, later),
+            "plan keys are separate"
+        );
+    }
+
+    #[test]
+    fn expired_idempotency_key_starts_a_new_task() {
+        let (mut s, now) = sched(10);
+        s.configure_queue(
+            "q",
+            QueueConfig {
+                idempotency_ttl_ms: 120_000,
+                ..QueueConfig::default()
+            },
+        )
+        .unwrap();
+        let id = run_once(&mut s, with_key("k"), now);
+        s.tick(now + Duration::from_secs(61));
+        let (same, created) = s
+            .submit(with_key("k"), now + Duration::from_secs(100))
+            .unwrap();
+        assert!(!created);
+        assert_eq!(same.id, id);
+
+        let after = now + Duration::from_secs(121);
+        s.tick(after);
+        assert!(!s.knows_key("q", "k", false, after), "dropped from memory");
+        let (fresh, created) = s.submit(with_key("k"), after).unwrap();
+        assert!(created, "past the TTL the key runs again");
+        assert_ne!(fresh.id, id);
+    }
+
+    #[test]
+    fn zero_ttl_keeps_the_key_only_with_the_task() {
+        let (mut s, now) = sched(10);
+        s.configure_queue(
+            "q",
+            QueueConfig {
+                idempotency_ttl_ms: 0,
+                ..QueueConfig::default()
+            },
+        )
+        .unwrap();
+        run_once(&mut s, with_key("k"), now);
+        s.drain_changes();
+        s.tick(now + Duration::from_secs(61));
+        assert!(
+            !s.drain_changes()
+                .iter()
+                .any(|c| matches!(c, Change::ArchiveKey(_)))
+        );
+        assert!(
+            s.submit(with_key("k"), now + Duration::from_secs(61))
+                .unwrap()
+                .1
+        );
+    }
+
+    #[test]
+    fn with_a_store_archived_keys_leave_memory_after_the_hold() {
+        let (mut s, now) = sched(10);
+        s.hold_archived_keys_for(Duration::from_secs(5));
+        let id = run_once(&mut s, with_key("k"), now);
+        let gc = now + Duration::from_secs(61);
+        s.tick(gc);
+        assert!(s.knows_key("q", "k", false, gc));
+        let later = gc + Duration::from_secs(6);
+        s.tick(later);
+        assert!(
+            !s.knows_key("q", "k", false, later),
+            "the store answers from now on"
+        );
+        let mut db = Fake::default();
+        db.apply(s.drain_changes());
+        assert_eq!(
+            db.keys[&("q".to_owned(), "k".to_owned(), false)].task_id,
+            id
+        );
+    }
+
+    #[test]
+    fn idempotency_ttl_is_bounded() {
+        let (mut s, _) = sched(1);
+        let config = QueueConfig {
+            idempotency_ttl_ms: crate::MAX_IDEMPOTENCY_TTL_MS + 1,
+            ..QueueConfig::default()
+        };
+        assert!(matches!(
+            s.configure_queue("q", config),
+            Err(Error::Invalid(_))
+        ));
     }
 }
 

@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 public final class TaskOptions {
     private String concurrencyKey;
     private String idempotencyKey;
+    private Long idempotencyTtlMs;
     private Integer priority;
     private Integer maxAttempts;
     private Long startDeadlineMs;
@@ -22,6 +23,15 @@ public final class TaskOptions {
     /** Submitting again with the same key returns the first task. */
     public TaskOptions idempotencyKey(String key) {
         idempotencyKey = key;
+        return this;
+    }
+
+    /**
+     * How long after the task finished its idempotency key still returns it, instead of the
+     * queue's setting (7 days by default).
+     */
+    public TaskOptions idempotencyTtlMs(long value) {
+        idempotencyTtlMs = value;
         return this;
     }
 
@@ -69,6 +79,12 @@ public final class TaskOptions {
         }
         body.put("idempotency_key",
                 idempotencyKey != null ? idempotencyKey : java.util.UUID.randomUUID().toString());
+        if (idempotencyTtlMs != null) {
+            body.put("idempotency_ttl_ms", idempotencyTtlMs);
+        } else if (idempotencyKey == null) {
+            // A random key only makes retries safe; nobody submits it again later.
+            body.put("idempotency_ttl_ms", 0L);
+        }
         if (concurrencyKey != null) {
             body.put("concurrency_key", concurrencyKey);
         }
