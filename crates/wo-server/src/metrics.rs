@@ -20,6 +20,7 @@ pub struct Metrics {
     finished: IntCounterVec,
     retried: IntCounterVec,
     lease_expired: IntCounterVec,
+    timeouts: IntCounterVec,
     polls: IntCounterVec,
     queue_wait: HistogramVec,
     run_time: HistogramVec,
@@ -110,6 +111,12 @@ impl Metrics {
                 "lease_expired_total",
                 "Leases that expired without completion",
                 &["queue"],
+            ),
+            timeouts: counter(
+                &r,
+                "task_timeouts_total",
+                "Executions out of time: kind=attempt (timeout_ms) or total (max_duration_ms)",
+                &["queue", "kind"],
             ),
             polls: counter(
                 &r,
@@ -209,6 +216,10 @@ impl Metrics {
             Event::LeaseExpired { queue, .. } => {
                 self.lease_expired.with_label_values(&[queue]).inc()
             }
+            Event::TimedOut { queue, total, .. } => self
+                .timeouts
+                .with_label_values(&[queue.as_str(), if *total { "total" } else { "attempt" }])
+                .inc(),
             Event::Finished {
                 queue,
                 state,

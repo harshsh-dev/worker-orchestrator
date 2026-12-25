@@ -146,6 +146,8 @@ class Client:
         priority: int = 0,
         max_attempts: Optional[int] = None,
         start_deadline_ms: Optional[int] = None,
+        timeout_ms: Optional[int] = None,
+        max_duration_ms: Optional[int] = None,
         traceparent: Optional[str] = None,
         _wait: Optional[float] = None,
     ) -> Task:
@@ -160,6 +162,10 @@ class Client:
 
         ``idempotency_ttl_ms``: how long after the task finished its key still returns it,
         instead of the queue's setting (7 days by default).
+
+        ``timeout_ms``: longest one attempt may run, even while its worker heartbeats; then
+        it fails and is retried. ``max_duration_ms``: longest all attempts together may take,
+        from the first start; then the task fails. With a plan, both are defaults of its blocks.
         """
         if not idempotency_key and idempotency_ttl_ms is None:
             idempotency_ttl_ms = 0  # a random key only makes retries safe
@@ -174,6 +180,8 @@ class Client:
             "priority": priority,
             "max_attempts": max_attempts,
             "start_deadline_ms": start_deadline_ms,
+            "timeout_ms": timeout_ms,
+            "max_duration_ms": max_duration_ms,
             "wait_ms": None if _wait is None else int(_wait * 1000),
         }
         body = {k: v for k, v in body.items() if v is not None}

@@ -15,8 +15,14 @@ def block(
     concurrency_key: Optional[str] = None,
     max_attempts: Optional[int] = None,
     priority: Optional[int] = None,
+    timeout_ms: Optional[int] = None,
+    max_duration_ms: Optional[int] = None,
 ) -> Step:
-    """One unit of work. What is left out is taken from the task."""
+    """One unit of work. What is left out is taken from the task.
+
+    ``timeout_ms``: longest one attempt may run, even while the worker heartbeats; then it
+    fails and is retried. ``max_duration_ms``: longest all attempts together may take.
+    """
     spec = {
         "name": name,
         "queue": queue,
@@ -24,6 +30,8 @@ def block(
         "concurrency_key": concurrency_key,
         "max_attempts": max_attempts,
         "priority": priority,
+        "timeout_ms": timeout_ms,
+        "max_duration_ms": max_duration_ms,
     }
     return {"block": {k: v for k, v in spec.items() if v is not None}}
 

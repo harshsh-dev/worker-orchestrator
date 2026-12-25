@@ -23,7 +23,8 @@ sub-block model".
 
 ## Submitting a task with a plan
 
-`POST /v1/tasks` with a `plan`. `queue`, `priority` and `max_attempts` are defaults for the blocks;
+`POST /v1/tasks` with a `plan`. `queue`, `priority`, `max_attempts`, `timeout_ms` and `max_duration_ms` are
+defaults for the blocks;
 `payload` is the task input that every block receives.
 
 ```json
@@ -50,7 +51,7 @@ sub-block model".
 
 | Step | Fields |
 | --- | --- |
-| `{"block": {...}}` | `name` (unique in the task, `[A-Za-z0-9-_.]`), optional `queue`, `payload`, `concurrency_key`, `max_attempts`, `priority` |
+| `{"block": {...}}` | `name` (unique in the task, `[A-Za-z0-9-_.]`), optional `queue`, `payload`, `concurrency_key`, `max_attempts`, `priority`, `timeout_ms`, `max_duration_ms` |
 | `{"sequence": [steps]}` | Children run one after another; the first failure fails the sequence and the rest are skipped |
 | `{"parallel": {...}}` | `steps`; `join`: `"all"` (default), `"any"`, `{"at_least": n}`; `on_failure`: `"fail_fast"` (default) or `"wait_all"` |
 
@@ -129,6 +130,25 @@ payment. Do not take "failed" for "did not happen". Ask the other system, using 
 - **Block key**: `concurrency_key` on a block limits only that block on its queue, for example one call at
   a time to a fragile downstream.
 
+## Timeouts
+
+A heartbeat keeps a lease alive, so a worker stuck on a call that never answers would hold its block, and
+its concurrency key, forever. Time limits end that:
+
+- **`timeout_ms`**: the longest one attempt may run, heartbeats or not. Then the attempt fails with
+  `timed out: the attempt took longer than timeout_ms (… ms)` and is retried like any error, after the
+  queue's backoff, until `max_attempts` is used up.
+- **`max_duration_ms`**: the longest all attempts together may take, counted from the first start. Then the
+  execution fails for good. A retry that could only start after this time is not scheduled.
+
+The worker learns it on its next heartbeat (`409 lease_lost`). The SDKs then tell the handler to stop,
+as for a cancel (Go cancels its context; Python and Java set the context's cancel signal), and drop its
+result. A handler that ignores the signal keeps running, so its work should be safe to repeat, as for any
+retry. A result that arrives before the reaper notices the
+timeout (within 100 ms) is still accepted. Deadlines are stored with the execution and survive restarts;
+`wo_task_timeouts_total{queue,kind}` counts them (`kind` is `attempt` or `total`). Time spent waiting to
+start is limited by `start_deadline_ms` instead.
+
 ## Sub-blocks: checkpoints, resume, fencing and idempotency
 
 ```rust
@@ -205,7 +225,7 @@ the submit call (`execute <queue> <block>` spans), with a `sub-block <name>` spa
 
 ## Not built yet
 
-- Per-block timeouts and dynamic fan-out (one block per item of a list).
+- Dynamic fan-out (one block per item of a list).
 - Append-only checkpoint storage: today a checkpoint rewrites the execution's row, which is fine up to
   hundreds of checkpoints per execution.
 - Passing large results by reference; today every block receives all earlier results inline.

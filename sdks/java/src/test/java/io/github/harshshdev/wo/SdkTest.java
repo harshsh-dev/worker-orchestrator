@@ -76,6 +76,17 @@ class SdkTest {
     }
 
     @Test
+    void aHungAttemptTimesOutAlthoughItHeartbeats() {
+        worker.on(queue, ctx -> {
+            Thread.sleep(3000);
+            return "late";
+        }).start();
+        var e = assertThrows(TaskFailedException.class, () -> client.run(
+                queue, null, null, new TaskOptions().timeoutMs(1500).maxAttempts(1)));
+        assertTrue(e.task().error().contains("timeout_ms (1500 ms)"), e.task().error());
+    }
+
+    @Test
     void onFailureSteps() {
         worker.on("charge", ctx -> {
             assertNull(ctx.failure());

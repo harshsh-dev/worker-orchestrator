@@ -182,6 +182,24 @@ func TestHeartbeatsKeepALongTask(t *testing.T) {
 	}
 }
 
+func TestAHungAttemptTimesOutAlthoughItHeartbeats(t *testing.T) {
+	ctx, client, w := setup(t)
+	w.On(w.queue, func(ctx context.Context, _ *Execution) (any, error) {
+		select {
+		case <-ctx.Done(): // the lease is gone
+			return nil, ctx.Err()
+		case <-time.After(3 * time.Second):
+			return "late", nil
+		}
+	})
+	start(t, w)
+	task, err := client.Run(ctx, Request{Queue: w.queue, TimeoutMs: 1500, MaxAttempts: 1})
+	var failed *TaskFailedError
+	if !errors.As(err, &failed) || !strings.Contains(task.Error, "timeout_ms (1500 ms)") {
+		t.Fatal(err, task)
+	}
+}
+
 func TestCancelReachesTheHandler(t *testing.T) {
 	ctx, client, w := setup(t)
 	started, stopped := make(chan struct{}), make(chan struct{})
