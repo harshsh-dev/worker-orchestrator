@@ -63,7 +63,7 @@ class TaskTimeout(OrchestratorError):
 class Task:
     id: str
     queue: str
-    #: queued, running, retry_wait, succeeded, failed, cancelled or expired
+    #: queued, running, retry_wait, sleeping, succeeded, failed, cancelled or expired
     state: str
     attempt: int
     #: Of a task with a plan: the results of its blocks by name.
@@ -146,6 +146,7 @@ class Client:
         priority: int = 0,
         max_attempts: Optional[int] = None,
         start_deadline_ms: Optional[int] = None,
+        delay_ms: Optional[int] = None,
         timeout_ms: Optional[int] = None,
         max_duration_ms: Optional[int] = None,
         traceparent: Optional[str] = None,
@@ -166,6 +167,9 @@ class Client:
         ``timeout_ms``: longest one attempt may run, even while its worker heartbeats; then
         it fails and is retried. ``max_duration_ms``: longest all attempts together may take,
         from the first start; then the task fails. With a plan, both are defaults of its blocks.
+
+        ``delay_ms``: start the task this long after the submit; until then it is
+        ``sleeping`` and holds nothing.
         """
         if not idempotency_key and idempotency_ttl_ms is None:
             idempotency_ttl_ms = 0  # a random key only makes retries safe
@@ -180,6 +184,7 @@ class Client:
             "priority": priority,
             "max_attempts": max_attempts,
             "start_deadline_ms": start_deadline_ms,
+            "delay_ms": delay_ms,
             "timeout_ms": timeout_ms,
             "max_duration_ms": max_duration_ms,
             "wait_ms": None if _wait is None else int(_wait * 1000),

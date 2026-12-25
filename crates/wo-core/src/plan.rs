@@ -95,6 +95,9 @@ pub struct BlockSpec {
     /// Longest all attempts together may take, from the first start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_duration_ms: Option<u64>,
+    /// Waits this long before the block starts, counted from when it would have started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<u64>,
 }
 
 /// How many children of a parallel group must succeed.

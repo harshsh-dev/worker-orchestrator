@@ -31,6 +31,10 @@ func Fatal(err error) error { return &fatalError{err} }
 // ErrLeaseLost means that another worker may run the execution now. Return it.
 var ErrLeaseLost = errors.New("lease lost")
 
+// ErrSleeping comes from Execution.Sleep once the execution sleeps. Return it: the worker
+// then drops this attempt without reporting, and the handler runs again when the sleep is over.
+var ErrSleeping = errors.New("sleeping")
+
 type checkpoint struct {
 	Name   string          `json:"name"`
 	Output json.RawMessage `json:"output"`
@@ -179,6 +183,43 @@ func SubBlock[T any](ctx context.Context, e *Execution, name string, run func(ke
 	}
 }
 
+// Sleep sleeps durably, holding no worker: the orchestrator ends this attempt and runs the
+// handler again from the start once d has passed, also across restarts of the orchestrator
+// or the worker. It returns ErrSleeping; return that from the handler.
+//
+//	if err := e.Sleep(ctx, "cool-down", 10*time.Minute); err != nil {
+//		return nil, err
+//	}
+//
+// When the handler runs again this sleep is recorded under name and Sleep returns nil at
+// once, so put work that must not repeat before it into sub-blocks. Names are shared with
+// sub-blocks. A sleep does not use up an attempt, and the execution keeps its concurrency
+// key while it sleeps.
+func (e *Execution) Sleep(ctx context.Context, name string, d time.Duration) error {
+	for _, c := range e.Checkpoints {
+		if c.Name == name {
+			return nil
+		}
+	}
+	body := map[string]any{"lease_token": e.FencingToken, "name": name, "duration_ms": max(d.Milliseconds(), 1)}
+	backoff := 100 * time.Millisecond
+	for try := 1; ; try++ {
+		err := e.post(ctx, "sleep", body, nil)
+		// A lost lease may also be a lost answer to an earlier try that did put it to sleep.
+		if err == nil || leaseLost(err) {
+			e.cancel(ErrSleeping)
+			return ErrSleeping
+		}
+		if rejected(err) {
+			return fatal(err, "sleep "+name)
+		}
+		if try == 5 || !sleep(ctx, backoff) {
+			return fmt.Errorf("could not start sleep %s: %w", name, err)
+		}
+		backoff *= 2
+	}
+}
+
 func (e *Execution) post(ctx context.Context, action string, body, out any) error {
 	return e.client.call(ctx, http.MethodPost, "/v1/tasks/"+e.ID+"/"+action, e.Traceparent, body, out)
 }
@@ -299,6 +340,10 @@ func (w *Worker) execute(base context.Context, log *slog.Logger, e *Execution) {
 	go e.heartbeats(beats, log)
 
 	result, err := call(ctx, w.handlers[name], name, e)
+	if errors.Is(err, ErrSleeping) || errors.Is(context.Cause(ctx), ErrSleeping) {
+		log.Info("sleeps; the worker is free")
+		return
+	}
 	if errors.Is(err, ErrLeaseLost) || errors.Is(context.Cause(ctx), ErrLeaseLost) {
 		log.Warn("lease lost; giving up this attempt")
 		return

@@ -103,6 +103,11 @@ public sealed class Step {
             return with("max_duration_ms", ms);
         }
 
+        /** Waits this long before the block starts, holding nothing. */
+        public Block delayMs(long ms) {
+            return with("delay_ms", ms);
+        }
+
         /** From 0 to 255; higher runs first. */
         public Block priority(int priority) {
             return with("priority", priority);

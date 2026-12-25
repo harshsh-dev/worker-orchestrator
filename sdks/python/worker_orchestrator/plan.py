@@ -17,11 +17,13 @@ def block(
     priority: Optional[int] = None,
     timeout_ms: Optional[int] = None,
     max_duration_ms: Optional[int] = None,
+    delay_ms: Optional[int] = None,
 ) -> Step:
     """One unit of work. What is left out is taken from the task.
 
     ``timeout_ms``: longest one attempt may run, even while the worker heartbeats; then it
     fails and is retried. ``max_duration_ms``: longest all attempts together may take.
+    ``delay_ms``: wait this long before the block starts, holding nothing.
     """
     spec = {
         "name": name,
@@ -32,6 +34,7 @@ def block(
         "priority": priority,
         "timeout_ms": timeout_ms,
         "max_duration_ms": max_duration_ms,
+        "delay_ms": delay_ms,
     }
     return {"block": {k: v for k, v in spec.items() if v is not None}}
 

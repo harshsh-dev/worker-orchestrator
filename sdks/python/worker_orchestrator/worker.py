@@ -13,7 +13,8 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from datetime import timedelta
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from .client import ApiError, Client, OrchestratorError
 
@@ -29,6 +30,12 @@ class FatalError(Exception):
 
 class LeaseLost(Exception):
     """Another worker may run this execution now. Let it pass through the handler."""
+
+
+class Sleeping(LeaseLost):
+    """Raised by :meth:`Context.sleep` once the execution sleeps. Let it pass through the
+    handler: the worker then drops this attempt without reporting, and the handler runs
+    again when the sleep is over."""
 
 
 @dataclass(frozen=True)
@@ -162,6 +169,39 @@ class Context:
         # As a later attempt would see it: tuples become lists, keys strings.
         self._saved[name] = json.loads(json.dumps(output))
         return self._saved[name]
+
+    def sleep(self, name: str, seconds: Union[float, timedelta]) -> None:
+        """Sleeps durably, holding no worker: the orchestrator ends this attempt and runs the
+        handler again from the start once the time is up, also across restarts of the
+        orchestrator or the worker. Raises :class:`Sleeping`; let it pass.
+
+        When the handler runs again this sleep is recorded under ``name`` and returns at
+        once, so put work that must not repeat before it into sub-blocks. Names are shared
+        with sub-blocks. A sleep does not use up an attempt, and the execution keeps its
+        concurrency key while it sleeps.
+        """
+        if name in self._saved:
+            return
+        if isinstance(seconds, timedelta):
+            seconds = seconds.total_seconds()
+        ms = max(1, round(seconds * 1000))
+        backoff = 0.1
+        for last in (False, False, False, False, True):
+            try:
+                self._post("sleep", name=name, duration_ms=ms)
+                break
+            except OrchestratorError as err:
+                # Also a lost answer to an earlier try that did put it to sleep.
+                if isinstance(err, ApiError) and err.lease_lost:
+                    break
+                if isinstance(err, ApiError) and err.rejected:
+                    raise FatalError(f"sleep {name} was refused: {err}") from err
+                if last:
+                    raise
+            time.sleep(backoff)
+            backoff *= 2
+        self._lose()
+        raise Sleeping()
 
     def _lose(self) -> None:
         self._lost = True
@@ -334,6 +374,9 @@ class Worker:
             except (TypeError, ValueError) as err:
                 raise FatalError(f"{name} returned something that is not JSON: {err}") from err
             return {"status": "success", "result": result}
+        except Sleeping:
+            log.info("%s sleeps; the worker is free", name, extra=where)
+            return None
         except LeaseLost:
             return None
         except Exception as err:

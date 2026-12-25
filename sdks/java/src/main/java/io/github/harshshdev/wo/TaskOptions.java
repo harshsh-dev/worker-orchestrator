@@ -13,6 +13,7 @@ public final class TaskOptions {
     private Long startDeadlineMs;
     private Long timeoutMs;
     private Long maxDurationMs;
+    private Long delayMs;
     private Step onFailure;
     String traceparent;
 
@@ -72,6 +73,12 @@ public final class TaskOptions {
         return this;
     }
 
+    /** Starts the task this long after the submit; until then it is sleeping and holds nothing. */
+    public TaskOptions delayMs(long value) {
+        delayMs = value;
+        return this;
+    }
+
     /**
      * Steps to run if the plan fails, or is cancelled after it began. They start when all blocks of
      * the plan have stopped, and find the reason in {@link Context#failure}. The task still ends as
@@ -122,6 +129,9 @@ public final class TaskOptions {
         }
         if (maxDurationMs != null) {
             body.put("max_duration_ms", maxDurationMs);
+        }
+        if (delayMs != null) {
+            body.put("delay_ms", delayMs);
         }
     }
 }

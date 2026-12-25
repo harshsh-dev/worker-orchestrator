@@ -9,6 +9,7 @@ The [Java](java), [Python](python) and [Go](go) SDKs work the same way. The Rust
 | Result of an earlier block | `ctx.result("load", Order.class)` | `ctx.results["load"]` | `e.Result("load", &order)` |
 | The block's own payload | `ctx.payload(X.class)` | `ctx.payload` | `e.Payload(&x)` |
 | A step that is saved | `ctx.subBlock("pay", String.class, key -> ...)` | `ctx.sub_block("pay", lambda key: ...)` | `wo.SubBlock(ctx, e, "pay", func(key string) ...)` |
+| Sleep without holding a worker | `ctx.sleep("wait", Duration.ofHours(1))` | `ctx.sleep("wait", 3600)` | `return nil, e.Sleep(ctx, "wait", time.Hour)` (when it is not nil) |
 | Fail without another try | `throw new FatalException("...")` | `raise FatalError("...")` | `return nil, wo.Fatal(err)` |
 | In an `on_failure` step: what went wrong | `ctx.failure()` | `ctx.failure` | `e.Failure` |
 | Was the task cancelled? | `ctx.cancelled()` | `ctx.cancelled` | `ctx.Done()` |

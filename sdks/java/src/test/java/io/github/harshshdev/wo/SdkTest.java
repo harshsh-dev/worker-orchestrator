@@ -87,6 +87,49 @@ class SdkTest {
     }
 
     @Test
+    void aSleepFreesTheWorkerAndResumesAfterIt() throws Exception {
+        AtomicInteger runs = new AtomicInteger();
+        AtomicInteger charges = new AtomicInteger();
+        worker.on(queue, ctx -> {
+            runs.incrementAndGet();
+            ctx.subBlock("charge", String.class, key -> {
+                charges.incrementAndGet();
+                return "ok";
+            });
+            ctx.sleep("cool-down", Duration.ofMillis(1500));
+            return ctx.attempt();
+        }).start();
+        long started = System.nanoTime();
+        Task task = waitDone(client.submit(queue, null).id());
+        assertEquals("succeeded", task.state());
+        assertTrue(System.nanoTime() - started >= 1_500_000_000L);
+        assertEquals(Integer.valueOf(1), task.result(Integer.class), "a sleep is not a retry");
+        assertEquals(2, runs.get());
+        assertEquals(1, charges.get());
+    }
+
+    @Test
+    void aDelayedTaskWaitsAsSleeping() throws Exception {
+        worker.on(queue, ctx -> "ran").start();
+        long started = System.nanoTime();
+        Task task = client.submit(queue, null, null, new TaskOptions().delayMs(1000));
+        assertEquals("sleeping", task.state());
+        task = waitDone(task.id());
+        assertEquals("ran", task.result(String.class));
+        assertTrue(System.nanoTime() - started >= 1_000_000_000L);
+    }
+
+    private Task waitDone(String id) throws InterruptedException {
+        long until = System.nanoTime() + 10_000_000_000L;
+        Task task = client.get(id);
+        while (!task.done() && System.nanoTime() < until) {
+            Thread.sleep(50);
+            task = client.get(id);
+        }
+        return task;
+    }
+
+    @Test
     void onFailureSteps() {
         worker.on("charge", ctx -> {
             assertNull(ctx.failure());

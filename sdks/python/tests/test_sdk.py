@@ -123,6 +123,46 @@ class SdkTest(unittest.TestCase):
             self.client.run(self.queue, timeout_ms=1500, max_attempts=1, timeout=10)
         self.assertIn("timeout_ms (1500 ms)", err.exception.task.error)
 
+    def test_a_sleep_frees_the_worker_and_resumes_after_it(self):
+        runs, charges = [], []
+
+        def nap(ctx):
+            runs.append(ctx.attempt)
+            ctx.sub_block("charge", lambda key: charges.append(key) or "ok")
+            ctx.sleep("cool-down", 1.5)
+            return ctx.attempt
+
+        self.worker.on(self.queue, nap)
+        self.worker.start()
+        started = time.monotonic()
+        task = self.client.submit(self.queue)
+        while self.client.get(task.id).state != "sleeping":
+            self.assertLess(time.monotonic() - started, 5)
+            time.sleep(0.05)
+        done = self._wait(task.id)
+        self.assertEqual(done.state, "succeeded")
+        self.assertGreaterEqual(time.monotonic() - started, 1.5)
+        self.assertEqual(done.result, 1, "a sleep is not a retry")
+        self.assertEqual((runs, len(charges)), ([1, 1], 1))
+
+    def test_a_delayed_task_waits_as_sleeping(self):
+        self.worker.on(self.queue, lambda ctx: "ran")
+        self.worker.start()
+        started = time.monotonic()
+        task = self.client.submit(self.queue, delay_ms=1000)
+        self.assertEqual(task.state, "sleeping")
+        done = self._wait(task.id)
+        self.assertEqual(done.result, "ran")
+        self.assertGreaterEqual(time.monotonic() - started, 1.0)
+
+    def _wait(self, task_id):
+        until = time.monotonic() + 10
+        while True:
+            task = self.client.get(task_id)
+            if task.done or time.monotonic() > until:
+                return task
+            time.sleep(0.05)
+
     def test_cancel_reaches_the_handler(self):
         started, stopped = threading.Event(), threading.Event()
 

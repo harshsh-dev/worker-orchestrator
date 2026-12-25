@@ -19,6 +19,9 @@ pub enum TaskState {
     Running,
     /// Failed with a retryable error; waiting for its backoff to elapse.
     RetryWait,
+    /// Waiting for a timer: a delayed start (`delay_ms`) or a durable sleep of its handler.
+    /// Holds no worker, lease or permit.
+    Sleeping,
     Succeeded,
     /// Failed permanently (non-retryable error, or attempts exhausted). Dead-lettered.
     Failed,
@@ -40,6 +43,7 @@ impl TaskState {
             TaskState::Queued => "queued",
             TaskState::Running => "running",
             TaskState::RetryWait => "retry_wait",
+            TaskState::Sleeping => "sleeping",
             TaskState::Succeeded => "succeeded",
             TaskState::Failed => "failed",
             TaskState::Cancelled => "cancelled",
@@ -112,6 +116,11 @@ pub struct SubmitRequest {
     /// If the task has not started within this many milliseconds, it expires instead of running late.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_deadline_ms: Option<u64>,
+    /// Starts the task this many milliseconds after the submit, not at once. It waits as
+    /// `sleeping`, holding nothing. With a plan, the whole task waits. Must be shorter than
+    /// `start_deadline_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<u64>,
     /// Longest one attempt may run, even while its worker heartbeats. Then the attempt fails
     /// and is retried like any error. For a task with a plan: the default of its blocks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -347,6 +356,9 @@ pub struct QueueStats {
     pub key_blocked: usize,
     /// Waiting for a retry backoff.
     pub retry_wait: usize,
+    /// Waiting for a timer: a delayed start or a durable sleep.
+    #[serde(default)]
+    pub sleeping: usize,
 }
 
 /// Durable snapshot of a task: everything needed to rebuild the scheduler after a restart.
@@ -383,6 +395,9 @@ pub struct TaskRecord {
     /// Time limits, if the execution has any.
     #[serde(default)]
     pub timeouts: Option<Timeouts>,
+    /// When a sleeping execution wakes up.
+    #[serde(default)]
+    pub wake_at_ms: Option<u64>,
 }
 
 /// Time limits of an execution and their current deadlines. Durations in milliseconds,
@@ -403,6 +418,17 @@ pub struct Timeouts {
 
 /// Longest `timeout_ms` or `max_duration_ms`: 30 days.
 pub const MAX_TIMEOUT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+/// Longest `delay_ms` or sleep: 365 days.
+pub const MAX_DELAY_MS: u64 = 365 * 24 * 60 * 60 * 1000;
+
+/// Answer to a durable sleep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SleepAck {
+    /// When the execution wakes up and its handler runs again. `None` when it ended instead:
+    /// it was cancelled, or the sleep would end after its `max_duration_ms`.
+    pub wake_at_ms: Option<u64>,
+}
 
 /// Durable snapshot of a multi-block task: its plan and the progress of every block.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -433,6 +459,9 @@ pub struct GraphRecord {
     pub timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_duration_ms: Option<u64>,
+    /// While the task waits for its `delay_ms`: when it starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_at_ms: Option<u64>,
     pub trace_context: Option<String>,
     pub created_at_ms: u64,
     pub finished_at_ms: Option<u64>,

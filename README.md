@@ -178,6 +178,7 @@ its state from PostgreSQL.
 | Sync submit | `wait_ms` on submit: the call waits for the result (up to 30 s), else returns 202 with the current state |
 | Plan, block | A task can carry a `plan`: blocks in `sequence` or `parallel` (join `all`/`any`/`at_least`, `fail_fast`/`wait_all`). Each block is its own leased execution. See [`docs/BLOCKS.md`](docs/BLOCKS.md) |
 | Sub-block | A checkpointed step inside one execution (`ctx.sub_block`). A retry resumes after the last saved one |
+| Timers | `delay_ms` starts a task (or a block) later. `ctx.sleep(name, duration)` in a handler sleeps durably: the worker is freed, and the handler runs again when the time is up, also after restarts. Both wait as `sleeping`, holding no worker or permit |
 | Fencing token | The lease token: strictly increasing, never reused. Writes with a stale token get `409 lease_lost` |
 
 ### Guarantees
@@ -211,12 +212,13 @@ HTTP and JSON, version 1.
 | --- | --- |
 | `PUT /v1/queues/{name}` | Create or update a queue's limits |
 | `GET /v1/queues` | Queue stats |
-| `POST /v1/tasks` | Submit (`queue`, `payload`, optional `concurrency_key`, `idempotency_key`, `idempotency_ttl_ms`, `priority`, `max_attempts`, `start_deadline_ms`, `timeout_ms`, `max_duration_ms`, `wait_ms`, `plan`, `on_failure`) |
+| `POST /v1/tasks` | Submit (`queue`, `payload`, optional `concurrency_key`, `idempotency_key`, `idempotency_ttl_ms`, `priority`, `max_attempts`, `start_deadline_ms`, `delay_ms`, `timeout_ms`, `max_duration_ms`, `wait_ms`, `plan`, `on_failure`) |
 | `GET /v1/tasks/{id}` | Task status and result |
 | `POST /v1/tasks/{id}/cancel` | Cancel |
 | `POST /v1/workers/poll` | Long-poll for up to `max_tasks` (credits) tasks |
 | `POST /v1/tasks/{id}/heartbeat` | Extend a lease; returns `cancel_requested` |
 | `POST /v1/tasks/{id}/checkpoint` | Save a completed sub-block (`lease_token`, `name`, `output`); answers after commit |
+| `POST /v1/tasks/{id}/sleep` | Sleep durably (`lease_token`, `name`, `duration_ms`); ends the lease, answers after commit |
 | `POST /v1/tasks/{id}/complete` | Report `{"status":"success","result":...}` or `{"status":"failure","error":...,"retryable":bool}` |
 | `GET /metrics`, `GET /healthz` | Prometheus metrics, liveness |
 

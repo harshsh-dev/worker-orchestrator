@@ -113,6 +113,57 @@ impl TaskContext {
         Ok(out)
     }
 
+    /// Sleeps durably: the orchestrator ends this attempt's lease, frees the worker and runs
+    /// the handler again from the start once `duration` has passed, also across restarts of
+    /// the orchestrator or the worker. Return the error at once, with `?`:
+    ///
+    /// ```ignore
+    /// ctx.sleep("cool-down", Duration::from_secs(600)).await?;
+    /// ```
+    ///
+    /// When the handler runs again, this sleep is recorded under `name`, so the call returns
+    /// `Ok(())` at once; put work that must not repeat before it into sub-blocks. Names are
+    /// shared with sub-blocks and must be unique within the execution. A sleep does not use
+    /// up an attempt, and the execution keeps its concurrency key while it sleeps.
+    pub async fn sleep(&mut self, name: &str, duration: Duration) -> Result<(), HandlerError> {
+        if self.checkpoints.contains_key(name) {
+            return Ok(());
+        }
+        let ms = u64::try_from(duration.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let mut backoff = Duration::from_millis(100);
+        let mut tries = 0;
+        loop {
+            match self
+                .client
+                .sleep(self.id, self.fencing_token, name, ms)
+                .await
+            {
+                // Asleep, or ended; either way this attempt is over.
+                Ok(_) => return Err(HandlerError::sleeping()),
+                // A lost answer to an earlier try that put it to sleep also ends up here.
+                Err(err) if err.is_lease_lost() => return Err(HandlerError::lease_lost()),
+                Err(err) if err.is_rejected() => {
+                    return Err(HandlerError::fatal(format!(
+                        "sleep {name} was rejected: {err}"
+                    )));
+                }
+                Err(err) => {
+                    tries += 1;
+                    if tries >= 5 {
+                        return Err(HandlerError::retryable(format!(
+                            "could not start sleep {name}: {err}"
+                        )));
+                    }
+                    tracing::warn!(%err, sleep = name, "sleep failed; retrying");
+                    tokio::time::sleep(backoff).await;
+                    backoff *= 2;
+                }
+            }
+        }
+    }
+
     /// Output of a sub-block completed by this or an earlier attempt.
     pub fn checkpoint(&self, name: &str) -> Option<&Value> {
         self.checkpoints.get(name)
@@ -142,14 +193,22 @@ pub struct HandlerError {
     /// The lease was lost: another worker may own the execution now, so this one must
     /// stop without reporting.
     lease_lost: bool,
+    /// The execution went to sleep: stop without reporting.
+    sleeping: bool,
 }
 
 impl HandlerError {
     fn lease_lost() -> Self {
         Self {
-            message: "lease lost".into(),
-            retryable: true,
             lease_lost: true,
+            ..Self::retryable("lease lost")
+        }
+    }
+
+    fn sleeping() -> Self {
+        Self {
+            sleeping: true,
+            ..Self::retryable("sleeping")
         }
     }
 
@@ -158,14 +217,14 @@ impl HandlerError {
             message: message.into(),
             retryable: true,
             lease_lost: false,
+            sleeping: false,
         }
     }
 
     pub fn fatal(message: impl Into<String>) -> Self {
         Self {
-            message: message.into(),
             retryable: false,
-            lease_lost: false,
+            ..Self::retryable(message)
         }
     }
 }
@@ -372,6 +431,17 @@ async fn execute<H: Handler>(
         let Some(result) = result else { return };
 
         let span = tracing::Span::current();
+        if let Err(e) = &result
+            && e.sleeping
+        {
+            tracing::info!(
+                target: HISTORY,
+                status = "sleeping",
+                worker = &*worker_id,
+                "activity sleeps; the worker is free"
+            );
+            return;
+        }
         if let Err(e) = &result
             && e.lease_lost
         {

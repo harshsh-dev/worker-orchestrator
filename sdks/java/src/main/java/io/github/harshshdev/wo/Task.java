@@ -17,7 +17,7 @@ public final class Task {
         return json.path("id").asText();
     }
 
-    /** queued, running, retry_wait, succeeded, failed, cancelled or expired. */
+    /** queued, running, retry_wait, sleeping, succeeded, failed, cancelled or expired. */
     public String state() {
         return json.path("state").asText();
     }

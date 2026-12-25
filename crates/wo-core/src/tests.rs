@@ -850,3 +850,372 @@ mod timeouts {
         }
     }
 }
+
+mod timers {
+    use super::persistence::Fake;
+    use super::*;
+    use crate::{MAX_DELAY_MS, TaskId};
+
+    fn at(t0: Instant, ms: u64) -> Instant {
+        t0 + Duration::from_millis(ms)
+    }
+
+    fn delayed(ms: u64) -> SubmitRequest {
+        SubmitRequest {
+            delay_ms: Some(ms),
+            ..req()
+        }
+    }
+
+    fn state(s: &Scheduler, id: TaskId) -> TaskState {
+        s.get(id).unwrap().state
+    }
+
+    fn sleeping(s: &Scheduler) -> usize {
+        s.queue_stats()
+            .iter()
+            .find(|q| q.name == "q")
+            .unwrap()
+            .sleeping
+    }
+
+    fn lags(s: &mut Scheduler) -> Vec<Duration> {
+        s.drain_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::Woke { lag, .. } => Some(lag),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_delayed_task_waits_without_a_permit_and_reports_its_lag() {
+        let (mut s, t0) = sched(1);
+        let late = s.submit(delayed(500), t0).unwrap().0;
+        assert_eq!(late.state, TaskState::Sleeping);
+        let now = s.submit(req(), t0).unwrap().0.id;
+        let leased = s.poll("q", 10, t0);
+        assert_eq!(leased.len(), 1, "the delayed task takes no permit");
+        assert_eq!(leased[0].id, now);
+        s.complete(now, leased[0].lease_token, ok(), at(t0, 10))
+            .unwrap();
+        assert_eq!(sleeping(&s), 1);
+
+        s.tick(at(t0, 499));
+        assert!(
+            s.poll("q", 1, at(t0, 499)).is_empty(),
+            "not before its time"
+        );
+        s.drain_events();
+        s.tick(at(t0, 520));
+        assert_eq!(lags(&mut s), [Duration::from_millis(20)]);
+        assert_eq!(sleeping(&s), 0);
+        let run = s.poll("q", 1, at(t0, 520)).pop().unwrap();
+        assert_eq!((run.id, run.attempt), (late.id, 1));
+    }
+
+    #[test]
+    fn a_delayed_task_does_not_hold_its_key_while_it_waits() {
+        let (mut s, t0) = sched(10);
+        let late = s
+            .submit(
+                SubmitRequest {
+                    delay_ms: Some(500),
+                    ..keyed("acct")
+                },
+                t0,
+            )
+            .unwrap()
+            .0
+            .id;
+        let now = s.submit(keyed("acct"), t0).unwrap().0.id;
+        let first = s.poll("q", 10, t0);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, now);
+        s.tick(at(t0, 500));
+        assert!(
+            s.poll("q", 10, at(t0, 500)).is_empty(),
+            "woken, it queues behind the key like any new task"
+        );
+        s.complete(now, first[0].lease_token, ok(), at(t0, 600))
+            .unwrap();
+        assert_eq!(s.poll("q", 10, at(t0, 600))[0].id, late);
+    }
+
+    #[test]
+    fn a_sleep_frees_the_worker_and_resumes_without_using_an_attempt() {
+        let (mut s, t0) = sched(1);
+        let id = s
+            .submit(
+                SubmitRequest {
+                    max_attempts: Some(1),
+                    ..req()
+                },
+                t0,
+            )
+            .unwrap()
+            .0
+            .id;
+        let other = s.submit(req(), t0).unwrap().0.id;
+        let lease = s.poll("q", 1, t0).pop().unwrap();
+        s.checkpoint(id, lease.lease_token, "fetch", json!(1), t0)
+            .unwrap();
+        let ack = s
+            .sleep(id, lease.lease_token, "cool-down", 1_000, at(t0, 5))
+            .unwrap();
+        assert!(ack.wake_at_ms.is_some());
+        assert_eq!(state(&s, id), TaskState::Sleeping);
+        assert!(matches!(
+            s.heartbeat(id, lease.lease_token, at(t0, 6)),
+            Err(Error::LeaseLost(_))
+        ));
+        assert!(matches!(
+            s.complete(id, lease.lease_token, ok(), at(t0, 6)),
+            Err(Error::LeaseLost(_))
+        ));
+
+        // The permit went to the other task.
+        let next = s.poll("q", 1, at(t0, 10)).pop().unwrap();
+        assert_eq!(next.id, other);
+        s.complete(other, next.lease_token, ok(), at(t0, 20))
+            .unwrap();
+
+        s.tick(at(t0, 1_005));
+        let again = s.poll("q", 1, at(t0, 1_005)).pop().unwrap();
+        assert_eq!(again.id, id);
+        assert_eq!(again.attempt, 1, "a sleep is not a retry");
+        let names: Vec<_> = again.checkpoints.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["fetch", "cool-down"]);
+        assert!(again.checkpoints[1].output["wake_at_ms"].is_u64());
+        s.complete(id, again.lease_token, ok(), at(t0, 1_010))
+            .unwrap();
+        assert_eq!(state(&s, id), TaskState::Succeeded);
+    }
+
+    #[test]
+    fn a_sleeping_task_keeps_its_key_and_its_place() {
+        let (mut s, t0) = sched(10);
+        let a = s.submit(keyed("acct"), t0).unwrap().0.id;
+        let lease = s.poll("q", 1, t0).pop().unwrap();
+        let b = s.submit(keyed("acct"), t0).unwrap().0.id;
+        s.sleep(a, lease.lease_token, "wait", 500, t0).unwrap();
+        assert!(
+            s.poll("q", 10, at(t0, 100)).is_empty(),
+            "b waits for the key"
+        );
+        s.tick(at(t0, 500));
+        let woken = s.poll("q", 10, at(t0, 500));
+        assert_eq!(woken.len(), 1);
+        assert_eq!(woken[0].id, a);
+        s.complete(a, woken[0].lease_token, ok(), at(t0, 600))
+            .unwrap();
+        assert_eq!(s.poll("q", 10, at(t0, 600))[0].id, b);
+    }
+
+    #[test]
+    fn sleeps_are_checked() {
+        let (mut s, t0) = sched(10);
+        let id = s.submit(req(), t0).unwrap().0.id;
+        let lease = s.poll("q", 1, t0).pop().unwrap();
+        let token = lease.lease_token;
+        s.checkpoint(id, token, "step", json!(1), t0).unwrap();
+        for (name, ms) in [("", 10), ("a\0b", 10), ("x", 0), ("x", MAX_DELAY_MS + 1)] {
+            assert!(
+                matches!(s.sleep(id, token, name, ms, t0), Err(Error::Invalid(_))),
+                "{name:?} {ms}"
+            );
+        }
+        assert!(
+            matches!(s.sleep(id, token, "step", 10, t0), Err(Error::Invalid(_))),
+            "a name a sub-block already has"
+        );
+        assert!(matches!(
+            s.sleep(id, token + 1, "x", 10, t0),
+            Err(Error::LeaseLost(_))
+        ));
+        assert_eq!(
+            state(&s, id),
+            TaskState::Running,
+            "refused sleeps change nothing"
+        );
+        for bad in [
+            delayed(0),
+            delayed(MAX_DELAY_MS + 1),
+            SubmitRequest {
+                start_deadline_ms: Some(500),
+                ..delayed(500)
+            },
+        ] {
+            assert!(matches!(s.submit(bad, t0), Err(Error::Invalid(_))));
+        }
+    }
+
+    #[test]
+    fn cancelling_a_sleeper_ends_it_at_once_and_frees_its_key() {
+        let (mut s, t0) = sched(10);
+        let a = s.submit(keyed("acct"), t0).unwrap().0.id;
+        let lease = s.poll("q", 1, t0).pop().unwrap();
+        let b = s.submit(keyed("acct"), t0).unwrap().0.id;
+        s.sleep(a, lease.lease_token, "wait", 60_000, t0).unwrap();
+        s.cancel(a, at(t0, 10)).unwrap();
+        assert_eq!(state(&s, a), TaskState::Cancelled);
+        assert_eq!(sleeping(&s), 0);
+        assert_eq!(s.poll("q", 10, at(t0, 10))[0].id, b);
+        s.tick(at(t0, 60_000));
+        assert_eq!(
+            state(&s, a),
+            TaskState::Cancelled,
+            "the old timer does nothing"
+        );
+
+        let late = s.submit(delayed(1_000), t0).unwrap().0.id;
+        s.cancel(late, at(t0, 10)).unwrap();
+        assert_eq!(state(&s, late), TaskState::Cancelled);
+        assert_eq!(sleeping(&s), 0);
+    }
+
+    #[test]
+    fn a_sleep_after_a_cancel_request_ends_as_cancelled() {
+        let (mut s, t0) = sched(10);
+        let id = s.submit(req(), t0).unwrap().0.id;
+        let lease = s.poll("q", 1, t0).pop().unwrap();
+        s.cancel(id, t0).unwrap();
+        let ack = s.sleep(id, lease.lease_token, "wait", 1_000, t0).unwrap();
+        assert_eq!(ack.wake_at_ms, None);
+        assert_eq!(state(&s, id), TaskState::Cancelled);
+        assert_eq!(s.queue_stats()[0].running, 0);
+    }
+
+    #[test]
+    fn a_sleep_that_would_end_after_max_duration_fails_at_once() {
+        let (mut s, t0) = sched(10);
+        let id = s
+            .submit(
+                SubmitRequest {
+                    max_duration_ms: Some(1_000),
+                    ..req()
+                },
+                t0,
+            )
+            .unwrap()
+            .0
+            .id;
+        let lease = s.poll("q", 1, t0).pop().unwrap();
+        let ack = s.sleep(id, lease.lease_token, "wait", 2_000, t0).unwrap();
+        assert_eq!(ack.wake_at_ms, None);
+        let v = s.get(id).unwrap();
+        assert_eq!(v.state, TaskState::Failed);
+        assert!(v.error.unwrap().contains("max_duration_ms (1000 ms)"));
+        assert_eq!(s.queue_stats()[0].running, 0);
+    }
+
+    #[test]
+    fn after_a_sleep_the_attempt_gets_a_fresh_timeout() {
+        let (mut s, t0) = sched(10);
+        let id = s
+            .submit(
+                SubmitRequest {
+                    timeout_ms: Some(500),
+                    max_attempts: Some(1),
+                    ..req()
+                },
+                t0,
+            )
+            .unwrap()
+            .0
+            .id;
+        let lease = s.poll("q", 1, t0).pop().unwrap();
+        s.sleep(id, lease.lease_token, "wait", 1_000, at(t0, 400))
+            .unwrap();
+        s.tick(at(t0, 1_400));
+        let again = s.poll("q", 1, at(t0, 1_400)).pop().unwrap();
+        s.heartbeat(id, again.lease_token, at(t0, 1_800)).unwrap();
+        s.tick(at(t0, 1_899));
+        assert_eq!(state(&s, id), TaskState::Running);
+        s.tick(at(t0, 1_900));
+        assert_eq!(state(&s, id), TaskState::Failed);
+    }
+
+    #[test]
+    fn timers_survive_a_restart() {
+        let (mut s, t0) = sched(10);
+        let late = s.submit(delayed(1_000), t0).unwrap().0.id;
+        let a = s.submit(keyed("acct"), t0).unwrap().0.id;
+        let lease = s.poll("q", 10, t0).pop().unwrap();
+        s.sleep(a, lease.lease_token, "wait", 2_000, t0).unwrap();
+        let b = s.submit(keyed("acct"), t0).unwrap().0.id;
+        let mut db = Fake::default();
+        db.apply(s.drain_changes());
+
+        // The fake store maps times through the wall clock, so restore at the same moment.
+        let mut r = db.restore(t0);
+        assert_eq!(sleeping(&r), 2);
+        assert_eq!(r.get(a).unwrap().state, TaskState::Sleeping);
+        assert!(
+            r.poll("q", 10, at(t0, 100)).is_empty(),
+            "the sleeper still holds the key; the delayed task waits"
+        );
+        r.tick(at(t0, 1_000));
+        let first = r.poll("q", 10, at(t0, 1_000)).pop().unwrap();
+        assert_eq!(first.id, late);
+        r.complete(late, first.lease_token, ok(), at(t0, 1_000))
+            .unwrap();
+        r.tick(at(t0, 2_000));
+        let woken = r.poll("q", 10, at(t0, 2_000));
+        assert_eq!(woken.len(), 1, "b still waits for a");
+        assert_eq!((woken[0].id, woken[0].attempt), (a, 1));
+        r.complete(a, woken[0].lease_token, ok(), at(t0, 2_100))
+            .unwrap();
+        assert_eq!(r.poll("q", 10, at(t0, 2_100))[0].id, b);
+    }
+
+    #[test]
+    fn a_woken_task_is_not_expired_by_its_old_start_deadline() {
+        let (mut s, t0) = sched(1);
+        s.configure_queue(
+            "q",
+            QueueConfig {
+                max_running: 1,
+                lease_ms: 60_000,
+                ..QueueConfig::default()
+            },
+        )
+        .unwrap();
+        let blocker = s.submit(req(), t0).unwrap().0.id;
+        let id = s
+            .submit(
+                SubmitRequest {
+                    start_deadline_ms: Some(1_000),
+                    ..req()
+                },
+                t0,
+            )
+            .unwrap()
+            .0
+            .id;
+        let first = s.poll("q", 1, t0).pop().unwrap();
+        assert_eq!(first.id, blocker);
+        s.complete(blocker, first.lease_token, ok(), t0).unwrap();
+        let lease = s.poll("q", 1, t0).pop().unwrap();
+        s.sleep(id, lease.lease_token, "wait", 100, t0).unwrap();
+        let other = s.submit(req(), t0).unwrap().0.id;
+        let busy = s.poll("q", 1, t0).pop().unwrap();
+        assert_eq!(busy.id, other);
+        s.tick(at(t0, 100)); // woken, but the only permit is taken
+        assert_eq!(state(&s, id), TaskState::Queued);
+
+        let mut db = Fake::default();
+        db.apply(s.drain_changes());
+        let mut r = db.restore(t0);
+        r.tick(at(t0, 1_500));
+        assert_eq!(
+            r.get(id).unwrap().state,
+            TaskState::Queued,
+            "it started in time"
+        );
+        r.complete(other, busy.lease_token, ok(), at(t0, 1_500))
+            .unwrap();
+        assert_eq!(r.poll("q", 1, at(t0, 1_500))[0].id, id);
+    }
+}

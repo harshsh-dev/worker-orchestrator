@@ -10,7 +10,7 @@ from .client import (
     TransportError,
 )
 from .plan import block, parallel, sequence
-from .worker import Context, FailedBlock, Failure, FatalError, LeaseLost, Worker
+from .worker import Context, FailedBlock, Failure, FatalError, LeaseLost, Sleeping, Worker
 
 __all__ = [
     "ApiError",
@@ -21,6 +21,7 @@ __all__ = [
     "FatalError",
     "LeaseLost",
     "OrchestratorError",
+    "Sleeping",
     "Task",
     "TaskFailed",
     "TaskTimeout",

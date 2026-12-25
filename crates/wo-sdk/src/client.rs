@@ -243,6 +243,26 @@ impl Client {
             .cancel_requested)
     }
 
+    /// Puts the execution to sleep; its lease ends. Returns when it wakes up, or `None` if
+    /// it ended instead (cancelled, or out of `max_duration_ms`).
+    pub(crate) async fn sleep(
+        &self,
+        id: TaskId,
+        lease_token: u64,
+        name: &str,
+        duration_ms: u64,
+    ) -> Result<Option<u64>, ClientError> {
+        let req = self
+            .http
+            .post(self.url(&format!("/v1/tasks/{id}/sleep")))
+            .json(&serde_json::json!({
+                "lease_token": lease_token,
+                "name": name,
+                "duration_ms": duration_ms,
+            }));
+        Ok(self.send::<wo_core::SleepAck>(req).await?.1.wake_at_ms)
+    }
+
     pub(crate) async fn complete(
         &self,
         id: TaskId,
