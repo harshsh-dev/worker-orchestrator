@@ -588,3 +588,95 @@ where
     .await;
     out
 }
+
+/// Paging in the store: page-ins by priority and key, a restore that leaves the backlog in
+/// the store, claims, live key lookups, and the repair after a page-in whose answer was lost.
+#[tokio::test]
+async fn paging_round_trip() {
+    let Some(store) = fresh_store().await else {
+        eprintln!("DATABASE_URL not set; skipping");
+        return;
+    };
+    let now = Instant::now();
+    let mut s = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
+    s.configure_queue(
+        "q",
+        QueueConfig {
+            max_running: 100,
+            max_per_key: 1,
+            lease_ms: 60_000,
+            ..QueueConfig::default()
+        },
+    )
+    .unwrap();
+    s.enable_paging(2);
+    let mut ids = Vec::new();
+    for i in 0..10u8 {
+        let r = SubmitRequest {
+            priority: if i == 9 { 5 } else { 0 },
+            concurrency_key: (i >= 6).then(|| "k".to_owned()),
+            idempotency_key: Some(format!("i{i}")),
+            ..req(None)
+        };
+        ids.push(s.submit(r, now).unwrap().0.id);
+    }
+    assert_eq!(s.task_count(), 2);
+    store.apply(&coalesce(s.drain_changes())).await.unwrap();
+
+    // Of key "k" (6, 7, 8 and the urgent 9) only the first waits to be loaded: 9 comes
+    // after 6 although it is more urgent.
+    let req = wo_core::PageRequest {
+        queue: "q".into(),
+        limit: 100,
+        max_per_key: 1,
+    };
+    let page: Vec<_> = store
+        .page_in(req.clone())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|item| match item {
+            wo_core::Stored::Task(r) => r.id,
+            wo_core::Stored::Graph(r) => r.id,
+        })
+        .collect();
+    assert_eq!(
+        page,
+        ids[2..7].to_vec(),
+        "priority, then seq, one of the key"
+    );
+    assert!(
+        store.page_in(req.clone()).await.unwrap().is_empty(),
+        "taken"
+    );
+
+    // The answer was lost: memory holds only the first two. Repair releases the rest.
+    let released = store
+        .unpage("q".into(), ids[..2].to_vec(), s.last_submit_seq())
+        .await
+        .unwrap();
+    assert_eq!(released, 5);
+
+    // Claims and reads of single tasks; a claimed task is not paged in again.
+    let Some(wo_core::Stored::Task(claimed)) = store.claim(ids[9]).await.unwrap() else {
+        panic!("not claimed");
+    };
+    assert_eq!(claimed.id, ids[9]);
+    assert!(store.claim(ids[9]).await.unwrap().is_none());
+    assert!(store.claim(ids[0]).await.unwrap().is_none(), "in memory");
+    assert!(store.fetch(ids[3]).await.unwrap().is_some());
+    let live = store
+        .find_live(vec![
+            ("q".into(), "i4".into(), false),
+            ("q".into(), "nope".into(), false),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(live.len(), 1);
+
+    // A restore loads what memory held and leaves waiting tasks in the store, counted.
+    let snap = store.load_paged().await.unwrap();
+    assert!(snap.tasks.is_empty(), "the waiting tasks were all released");
+    assert_eq!(snap.paged.iter().map(|p| p.count).sum::<u64>(), 10);
+    assert_eq!(snap.max_seq, s.last_submit_seq());
+}

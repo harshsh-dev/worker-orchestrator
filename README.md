@@ -200,7 +200,7 @@ its state from PostgreSQL.
 | --- | --- |
 | Submits, durable on PostgreSQL | 12,200 per second, p99 9 ms |
 | 20,000 workflows of three blocks, with MongoDB and an HTTP API | 1,961 workflows per second, orchestrator limited to 1 CPU and 1 GB |
-| Restart with 1.12 million queued tasks | 8.8 s |
+| 5 million queued tasks: submit, restart, drain | orchestrator under 280 MB throughout; restart in 3.4 s |
 
 Each on one machine. Details, limits and how to repeat them: [benchmarks](docs/benchmarks.md) and the
 [MongoDB test](docs/E2E_MONGO.md).
@@ -233,6 +233,9 @@ A `traceparent` header is continued, so one trace covers submit, queue, executio
 | `API_TOKEN` | unset (open) | If set, every `/v1` request must send `Authorization: Bearer <token>` |
 | `BIND_ADDR` | `0.0.0.0:8080` | Address to listen on |
 | `RETENTION_SECS` | 300 | How long finished tasks are kept in full. Their idempotency keys last longer: see below |
+| `HOT_TASKS_PER_QUEUE` | 10000 | Waiting tasks held in memory per queue; the rest wait in PostgreSQL. See [large backlogs](docs/PAGING.md) |
+| `MAX_TASKS_IN_MEMORY` | 1000000 | Unfinished tasks held in memory at most. Beyond it new work waits in PostgreSQL, or gets `429` without it |
+| `MAX_FINISHED_IN_MEMORY` | 100000 | Finished tasks kept in memory at most, besides `RETENTION_SECS` |
 | `DEFAULT_MAX_RUNNING` | 100 | Limit of queues that were not configured |
 | `DATABASE_POOL_SIZE` | 8 | Database connections |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | Where to send traces and logs |
@@ -275,7 +278,8 @@ yourself.
 ## Limits today
 
 - One active orchestrator per database (plus standbys): no sharding yet.
-- Unfinished tasks are held in memory: 1 GB is enough for a little over 200,000 waiting three-block workflows.
+- Waiting work beyond each queue's window stays in PostgreSQL, but running work is held in memory: plan about
+  2 KB per running task. Without PostgreSQL, submits beyond `MAX_TASKS_IN_MEMORY` get `429`.
 - The Java, Python and Go SDKs are installed from this repository, not from Maven Central or PyPI yet.
 - Version 0.1: the API may still change.
 

@@ -1,6 +1,9 @@
 use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 use sqlx::{Row, types::Json};
-use wo_core::{Change, GraphRecord, KeyRecord, QueueConfig, TaskRecord, TaskState};
+use wo_core::{
+    Change, GraphRecord, KeyRecord, PageRequest, PagedCount, QueueConfig, Stored, TaskId,
+    TaskRecord, TaskState,
+};
 
 use crate::{Snapshot, Store, StoreError};
 
@@ -170,10 +173,17 @@ struct Columns {
     idempotency_ttl_ms: Vec<Option<i64>>,
     timeouts: Vec<Option<String>>,
     wake_at_ms: Vec<Option<i64>>,
+    /// For new rows only: held in memory.
+    resident: Vec<bool>,
 }
 
 impl Columns {
     fn push(&mut self, r: &TaskRecord) {
+        self.push_with(r, true);
+    }
+
+    fn push_with(&mut self, r: &TaskRecord, resident: bool) {
+        self.resident.push(resident);
         self.id.push(r.id);
         self.queue.push(r.queue.clone());
         self.state.push(r.state.as_str().to_owned());
@@ -216,21 +226,21 @@ INSERT INTO wo_tasks (
     id, queue, state, payload, concurrency_key, idempotency_key, priority, attempt, max_attempts,
     seq, created_at_ms, start_deadline_ms, retry_at_ms, lease_token, lease_expires_ms,
     cancel_requested, result, error, trace_context, finished_at_ms, parent_id, block, checkpoints,
-    idempotency_ttl_ms, timeouts, wake_at_ms, updated_at)
+    idempotency_ttl_ms, timeouts, wake_at_ms, resident, updated_at)
 SELECT id, queue, state, payload::jsonb, concurrency_key, idempotency_key, priority, attempt,
     max_attempts, seq, created_at_ms, start_deadline_ms, retry_at_ms, lease_token, lease_expires_ms,
     cancel_requested, result::jsonb, error, trace_context, finished_at_ms, parent_id, block,
-    checkpoints::jsonb, idempotency_ttl_ms, timeouts::jsonb, wake_at_ms, now()
+    checkpoints::jsonb, idempotency_ttl_ms, timeouts::jsonb, wake_at_ms, resident, now()
 FROM UNNEST(
     $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::smallint[],
     $8::int[], $9::int[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[],
     $14::bigint[], $15::bigint[], $16::bool[], $17::text[], $18::text[], $19::text[], $20::bigint[],
     $21::uuid[], $22::text[], $23::text[], $24::bigint[], $25::text[],
-    $26::bigint[]
+    $26::bigint[], $27::bool[]
 ) AS u(id, queue, state, payload, concurrency_key, idempotency_key, priority, attempt,
     max_attempts, seq, created_at_ms, start_deadline_ms, retry_at_ms, lease_token,
     lease_expires_ms, cancel_requested, result, error, trace_context, finished_at_ms,
-    parent_id, block, checkpoints, idempotency_ttl_ms, timeouts, wake_at_ms)
+    parent_id, block, checkpoints, idempotency_ttl_ms, timeouts, wake_at_ms, resident)
 ON CONFLICT (id) DO UPDATE SET
     state = EXCLUDED.state,
     attempt = EXCLUDED.attempt,
@@ -250,10 +260,13 @@ ON CONFLICT (id) DO UPDATE SET
 
 const UPSERT_GRAPHS: &str = r"
 INSERT INTO wo_task_graphs (id, queue, state, idempotency_key, created_at_ms, finished_at_ms,
-    record, updated_at)
-SELECT id, queue, state, idempotency_key, created_at_ms, finished_at_ms, record::jsonb, now()
-FROM UNNEST($1::uuid[], $2::text[], $3::text[], $4::text[], $5::bigint[], $6::bigint[], $7::text[])
-    AS u(id, queue, state, idempotency_key, created_at_ms, finished_at_ms, record)
+    record, priority, seq, concurrency_key, resident, updated_at)
+SELECT id, queue, state, idempotency_key, created_at_ms, finished_at_ms, record::jsonb,
+    priority, seq, concurrency_key, resident, now()
+FROM UNNEST($1::uuid[], $2::text[], $3::text[], $4::text[], $5::bigint[], $6::bigint[], $7::text[],
+    $8::smallint[], $9::bigint[], $10::text[], $11::bool[])
+    AS u(id, queue, state, idempotency_key, created_at_ms, finished_at_ms, record, priority, seq,
+        concurrency_key, resident)
 ON CONFLICT (id) DO UPDATE SET
     state = EXCLUDED.state,
     finished_at_ms = EXCLUDED.finished_at_ms,
@@ -346,10 +359,18 @@ struct GraphColumns {
     created_at_ms: Vec<i64>,
     finished_at_ms: Vec<Option<i64>>,
     record: Vec<String>,
+    priority: Vec<i16>,
+    seq: Vec<i64>,
+    concurrency_key: Vec<Option<String>>,
+    resident: Vec<bool>,
 }
 
 impl GraphColumns {
     fn push(&mut self, r: &GraphRecord) -> Result<(), StoreError> {
+        self.push_with(r, true)
+    }
+
+    fn push_with(&mut self, r: &GraphRecord, resident: bool) -> Result<(), StoreError> {
         let record = serde_json::to_string(r).map_err(|e| StoreError::Corrupt {
             id: r.id.to_string(),
             reason: e.to_string(),
@@ -361,8 +382,80 @@ impl GraphColumns {
         self.created_at_ms.push(i64_of(r.created_at_ms));
         self.finished_at_ms.push(r.finished_at_ms.map(i64_of));
         self.record.push(record);
+        self.priority.push(i16::from(r.priority));
+        self.seq.push(i64_of(r.seq));
+        self.concurrency_key.push(r.concurrency_key.clone());
+        self.resident.push(resident);
         Ok(())
     }
+}
+
+/// Waiting tasks that have not started: those that paging moves between memory and store.
+const WAITING_TASK: &str = "state = 'queued' AND parent_id IS NULL AND attempt = 0";
+
+/// Marks the next waiting tasks of a queue as in memory and returns them. A task with a
+/// concurrency key comes only while fewer than `max_per_key` earlier tasks of its key wait.
+const PAGE_IN_TASKS: &str = r"
+UPDATE wo_tasks w SET resident = true
+FROM (
+    SELECT t.id FROM wo_tasks t
+    WHERE t.queue = $1 AND t.state = 'queued' AND NOT t.resident AND t.parent_id IS NULL
+        AND t.attempt = 0
+        AND (t.concurrency_key IS NULL OR (
+            SELECT count(*) FROM (
+                SELECT 1 FROM wo_tasks e
+                WHERE e.queue = t.queue AND e.concurrency_key = t.concurrency_key
+                    AND e.state = 'queued' AND e.parent_id IS NULL AND e.attempt = 0
+                    AND e.seq < t.seq
+                LIMIT $3) earlier) < $3)
+    ORDER BY t.priority DESC, t.seq
+    LIMIT $2
+) picked
+WHERE w.id = picked.id AND NOT w.resident
+RETURNING w.*
+";
+
+const PAGE_IN_GRAPHS: &str = r"
+UPDATE wo_task_graphs w SET resident = true
+FROM (
+    SELECT t.id FROM wo_task_graphs t
+    WHERE t.queue = $1 AND t.state = 'queued' AND NOT t.resident
+        AND (t.concurrency_key IS NULL OR (
+            SELECT count(*) FROM (
+                SELECT 1 FROM wo_task_graphs e
+                WHERE e.queue = t.queue AND e.concurrency_key = t.concurrency_key
+                    AND e.state = 'queued' AND e.seq < t.seq
+                LIMIT $3) earlier) < $3)
+    ORDER BY t.priority DESC, t.seq
+    LIMIT $2
+) picked
+WHERE w.id = picked.id AND NOT w.resident
+RETURNING w.record
+";
+
+impl PgStore {
+    /// A transaction that fails with `NotOwner` if another orchestrator has taken over.
+    async fn fenced(&self) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let (epoch, _): (i64, String) = sqlx::query_as(
+            "SELECT epoch, set_config('idle_in_transaction_session_timeout', '10s', true)
+             FROM wo_owner FOR SHARE",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        if epoch != self.epoch {
+            return Err(StoreError::NotOwner);
+        }
+        Ok(tx)
+    }
+}
+
+fn graph_of(row: &PgRow) -> Result<GraphRecord, StoreError> {
+    Ok(row.try_get::<Json<GraphRecord>, _>("record")?.0)
+}
+
+fn priority_of(v: i16) -> u8 {
+    u8::try_from(v).unwrap_or(0)
 }
 
 impl Store for PgStore {
@@ -395,6 +488,7 @@ impl Store for PgStore {
             queues,
             tasks,
             graphs,
+            ..Snapshot::default()
         })
     }
 
@@ -436,6 +530,8 @@ impl Store for PgStore {
                 Change::DeleteGraph(id) => graph_deletes.push(*id),
                 Change::UpsertGraph(r) => graphs.push(r)?,
                 Change::ArchiveKey(r) => keys.push(r),
+                Change::PageOutTask(r) => cols.push_with(r, false),
+                Change::PageOutGraph(r) => graphs.push_with(r, false)?,
             }
         }
         if !graph_deletes.is_empty() {
@@ -453,6 +549,10 @@ impl Store for PgStore {
                 .bind(&graphs.created_at_ms)
                 .bind(&graphs.finished_at_ms)
                 .bind(&graphs.record)
+                .bind(&graphs.priority)
+                .bind(&graphs.seq)
+                .bind(&graphs.concurrency_key)
+                .bind(&graphs.resident)
                 .execute(&mut *tx)
                 .await?;
         }
@@ -490,6 +590,7 @@ impl Store for PgStore {
                 .bind(&cols.idempotency_ttl_ms)
                 .bind(&cols.timeouts)
                 .bind(&cols.wake_at_ms)
+                .bind(&cols.resident)
                 .execute(&mut *tx)
                 .await?;
         }
@@ -511,6 +612,220 @@ impl Store for PgStore {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn load_paged(&self) -> Result<Snapshot, StoreError> {
+        let mut tx = self.fenced().await?;
+        // What was in memory before is waiting again, to be loaded in line.
+        sqlx::query(&format!(
+            "UPDATE wo_tasks SET resident = false
+             WHERE {WAITING_TASK} AND resident AND checkpoints = '[]'::jsonb"
+        ))
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE wo_task_graphs SET resident = false WHERE state = 'queued' AND resident",
+        )
+        .execute(&mut *tx)
+        .await?;
+        let queues = sqlx::query("SELECT name, config FROM wo_queues")
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(|row| {
+                Ok((
+                    row.try_get::<String, _>("name")?,
+                    row.try_get::<Json<QueueConfig>, _>("config")?.0,
+                ))
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()?;
+        let tasks = sqlx::query(&format!(
+            "SELECT * FROM wo_tasks WHERE resident OR NOT ({WAITING_TASK}) ORDER BY seq"
+        ))
+        .fetch_all(&mut *tx)
+        .await?
+        .iter()
+        .map(record_from_row)
+        .collect::<Result<Vec<_>, _>>()?;
+        let graphs = sqlx::query(
+            "SELECT record FROM wo_task_graphs WHERE resident OR state <> 'queued'
+             ORDER BY created_at_ms",
+        )
+        .fetch_all(&mut *tx)
+        .await?
+        .iter()
+        .map(graph_of)
+        .collect::<Result<Vec<_>, _>>()?;
+        let counts = sqlx::query(&format!(
+            "SELECT queue, priority, count(*) AS n, max(seq) AS max_seq FROM wo_tasks
+             WHERE {WAITING_TASK} AND NOT resident GROUP BY queue, priority
+             UNION ALL
+             SELECT queue, priority, count(*), max(seq) FROM wo_task_graphs
+             WHERE state = 'queued' AND NOT resident GROUP BY queue, priority"
+        ))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let mut paged = Vec::new();
+        let mut max_seq = 0;
+        for row in &counts {
+            max_seq = max_seq.max(u64_of(row.try_get::<i64, _>("max_seq")?));
+            paged.push(PagedCount {
+                queue: row.try_get("queue")?,
+                priority: priority_of(row.try_get("priority")?),
+                count: u64_of(row.try_get::<i64, _>("n")?),
+            });
+        }
+        Ok(Snapshot {
+            queues,
+            tasks,
+            graphs,
+            paged,
+            max_seq,
+        })
+    }
+
+    async fn page_in(&self, request: PageRequest) -> Result<Vec<Stored>, StoreError> {
+        let limit = i64::try_from(request.limit).unwrap_or(i64::MAX);
+        let per_key = i64::from(request.max_per_key.max(1));
+        let mut tx = self.fenced().await?;
+        let tasks = sqlx::query(PAGE_IN_TASKS)
+            .bind(&request.queue)
+            .bind(limit)
+            .bind(per_key)
+            .fetch_all(&mut *tx)
+            .await?;
+        let graphs = sqlx::query(PAGE_IN_GRAPHS)
+            .bind(&request.queue)
+            .bind(limit)
+            .bind(per_key)
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        let mut out = Vec::with_capacity(tasks.len() + graphs.len());
+        for row in &tasks {
+            out.push(Stored::Task(Box::new(record_from_row(row)?)));
+        }
+        for row in &graphs {
+            out.push(Stored::Graph(Box::new(graph_of(row)?)));
+        }
+        Ok(out)
+    }
+
+    async fn claim(&self, id: TaskId) -> Result<Option<Stored>, StoreError> {
+        let mut tx = self.fenced().await?;
+        let task = sqlx::query(&format!(
+            "UPDATE wo_tasks SET resident = true
+             WHERE id = $1 AND {WAITING_TASK} AND NOT resident RETURNING *"
+        ))
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let found = match task {
+            Some(row) => Some(Stored::Task(Box::new(record_from_row(&row)?))),
+            None => sqlx::query(
+                "UPDATE wo_task_graphs SET resident = true
+                 WHERE id = $1 AND state = 'queued' AND NOT resident RETURNING record",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .map(|row| graph_of(&row).map(|g| Stored::Graph(Box::new(g))))
+            .transpose()?,
+        };
+        tx.commit().await?;
+        Ok(found)
+    }
+
+    async fn fetch(&self, id: TaskId) -> Result<Option<Stored>, StoreError> {
+        if let Some(row) = sqlx::query("SELECT * FROM wo_tasks WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+        {
+            return Ok(Some(Stored::Task(Box::new(record_from_row(&row)?))));
+        }
+        sqlx::query("SELECT record FROM wo_task_graphs WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(|row| graph_of(&row).map(|g| Stored::Graph(Box::new(g))))
+            .transpose()
+    }
+
+    async fn find_live(
+        &self,
+        keys: Vec<(String, String, bool)>,
+    ) -> Result<Vec<Stored>, StoreError> {
+        let (graph_keys, task_keys): (Vec<_>, Vec<_>) = keys.into_iter().partition(|k| k.2);
+        let mut out = Vec::new();
+        if !task_keys.is_empty() {
+            let (queues, keys): (Vec<String>, Vec<String>) =
+                task_keys.into_iter().map(|(q, k, _)| (q, k)).unzip();
+            for row in sqlx::query(
+                "SELECT t.* FROM wo_tasks t
+                 JOIN UNNEST($1::text[], $2::text[]) AS k(queue, key)
+                   ON t.queue = k.queue AND t.idempotency_key = k.key
+                 WHERE t.parent_id IS NULL",
+            )
+            .bind(&queues)
+            .bind(&keys)
+            .fetch_all(&self.pool)
+            .await?
+            {
+                out.push(Stored::Task(Box::new(record_from_row(&row)?)));
+            }
+        }
+        if !graph_keys.is_empty() {
+            let (queues, keys): (Vec<String>, Vec<String>) =
+                graph_keys.into_iter().map(|(q, k, _)| (q, k)).unzip();
+            for row in sqlx::query(
+                "SELECT g.record FROM wo_task_graphs g
+                 JOIN UNNEST($1::text[], $2::text[]) AS k(queue, key)
+                   ON g.queue = k.queue AND g.idempotency_key = k.key",
+            )
+            .bind(&queues)
+            .bind(&keys)
+            .fetch_all(&self.pool)
+            .await?
+            {
+                out.push(Stored::Graph(Box::new(graph_of(&row)?)));
+            }
+        }
+        Ok(out)
+    }
+
+    async fn unpage(
+        &self,
+        queue: String,
+        keep: Vec<TaskId>,
+        up_to_seq: u64,
+    ) -> Result<u64, StoreError> {
+        let mut tx = self.fenced().await?;
+        let tasks = sqlx::query(&format!(
+            "UPDATE wo_tasks SET resident = false
+             WHERE queue = $1 AND {WAITING_TASK} AND resident AND checkpoints = '[]'::jsonb
+                 AND seq <= $3 AND NOT (id = ANY($2))"
+        ))
+        .bind(&queue)
+        .bind(&keep)
+        .bind(i64_of(up_to_seq))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let graphs = sqlx::query(
+            "UPDATE wo_task_graphs SET resident = false
+             WHERE queue = $1 AND state = 'queued' AND resident AND seq <= $3
+                 AND NOT (id = ANY($2))",
+        )
+        .bind(&queue)
+        .bind(&keep)
+        .bind(i64_of(up_to_seq))
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        tx.commit().await?;
+        Ok(tasks + graphs)
     }
 
     async fn find_keys(

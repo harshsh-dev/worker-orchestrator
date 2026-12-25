@@ -359,6 +359,9 @@ pub struct QueueStats {
     /// Waiting for a timer: a delayed start or a durable sleep.
     #[serde(default)]
     pub sleeping: usize,
+    /// Waiting in the store, not in memory: loaded as the tasks ahead of them start.
+    #[serde(default)]
+    pub paged: u64,
 }
 
 /// Durable snapshot of a task: everything needed to rebuild the scheduler after a restart.
@@ -490,4 +493,34 @@ pub enum Change {
     /// Keeps an idempotency key after its task is removed. Comes in the same batch as the
     /// task's deletion, so the store always has one or the other.
     ArchiveKey(Box<KeyRecord>),
+    /// A new task that is not held in memory: the store keeps it until it is paged in.
+    PageOutTask(Box<TaskRecord>),
+    /// A new multi-block task that is not held in memory.
+    PageOutGraph(Box<GraphRecord>),
+}
+
+/// A task or multi-block task as the store holds it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stored {
+    Task(Box<TaskRecord>),
+    Graph(Box<GraphRecord>),
+}
+
+/// What to page in for one queue: up to `limit` waiting tasks (and as many multi-block tasks)
+/// that are not in memory, highest priority first, then in submit order. A task with a
+/// concurrency key comes only once fewer than `max_per_key` earlier tasks of its key are
+/// still waiting to start, so per-key order holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageRequest {
+    pub queue: String,
+    pub limit: usize,
+    pub max_per_key: u32,
+}
+
+/// Number of tasks of a queue and priority that wait in the store, not in memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PagedCount {
+    pub queue: String,
+    pub priority: u8,
+    pub count: u64,
 }

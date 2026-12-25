@@ -12,7 +12,7 @@
 //! - Delivery is at-least-once: a task whose lease expires is retried.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -22,8 +22,8 @@ use uuid::Uuid;
 use crate::error::Error;
 use crate::model::{
     BlockView, Change, Checkpoint, FailedBlock, Failure, GraphRecord, KeyRecord, LeasedTask,
-    MAX_IDEMPOTENCY_TTL_MS, Outcome, QueueConfig, QueueStats, SleepAck, SubmitRequest, TaskId,
-    TaskRecord, TaskState, TaskView, Timeouts,
+    MAX_IDEMPOTENCY_TTL_MS, Outcome, PageRequest, PagedCount, QueueConfig, QueueStats, SleepAck,
+    Stored, SubmitRequest, TaskId, TaskRecord, TaskState, TaskView, Timeouts,
 };
 use crate::packed::Packed;
 use crate::plan::{Actions, BlockState, Graph, NodeStatus, Step};
@@ -105,6 +105,11 @@ pub enum Event {
     /// A block execution recorded a sub-block checkpoint.
     Checkpointed {
         queue: String,
+    },
+    /// Waiting tasks were loaded from the store into memory.
+    PagedIn {
+        queue: String,
+        count: usize,
     },
 }
 
@@ -355,6 +360,16 @@ struct QueueState {
     retry_wait: usize,
     /// Executions and multi-block tasks waiting for a timer.
     sleeping: usize,
+    /// Tasks and multi-block tasks submitted to this queue that are in memory and have not
+    /// started: the hot window that paging keeps bounded.
+    resident: HashSet<TaskId>,
+    /// Waiting tasks and multi-block tasks kept only in the store, by priority.
+    paged: BTreeMap<u8, u64>,
+    /// A page-in for this queue is under way.
+    paging_in: bool,
+    /// The last page-in found fewer tasks than asked for; no new one before this, unless
+    /// something changes which tasks may be paged in.
+    page_after: Option<Instant>,
 }
 
 impl QueueState {
@@ -368,6 +383,23 @@ impl QueueState {
             running: 0,
             retry_wait: 0,
             sleeping: 0,
+            resident: HashSet::new(),
+            paged: BTreeMap::new(),
+            paging_in: false,
+            page_after: None,
+        }
+    }
+
+    fn paged_total(&self) -> u64 {
+        self.paged.values().sum()
+    }
+
+    fn unpage(&mut self, priority: u8) {
+        if let Some(n) = self.paged.get_mut(&priority) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.paged.remove(&priority);
+            }
         }
     }
 
@@ -438,6 +470,18 @@ pub struct Scheduler {
     archive_hold: Option<Duration>,
     /// Archived keys not yet handed to the store.
     new_archived: Vec<KeyRecord>,
+    /// With paging: most tasks and multi-block tasks per queue held in memory before they
+    /// start. `None`: everything is held in memory.
+    hot_per_queue: Option<usize>,
+    /// Most unfinished executions and multi-block tasks held in memory.
+    max_unfinished: Option<usize>,
+    /// Finished tasks (and, separately, multi-block tasks) kept at most, newest first.
+    max_finished: Option<usize>,
+    /// New tasks written only to the store, to hand over with the next changes.
+    paged_out: Vec<Change>,
+    /// Idempotency keys of tasks written only to the store, until the store has them:
+    /// (queue, key, has a plan) to (submit number, the task as submitted).
+    pending_paged: HashMap<ArchivedKey, (u64, Box<TaskView>)>,
 }
 
 type ArchivedKey = (String, String, bool);
@@ -761,6 +805,11 @@ impl Scheduler {
             archived_drops: BTreeSet::new(),
             archive_hold: None,
             new_archived: Vec::new(),
+            hot_per_queue: None,
+            max_unfinished: None,
+            max_finished: None,
+            paged_out: Vec::new(),
+            pending_paged: HashMap::new(),
         }
     }
 
@@ -790,6 +839,7 @@ impl Scheduler {
                 .is_some_and(|id| self.tasks.contains_key(id))
         };
         live || self.archived_key(queue, key, graph, now).is_some()
+            || self.pending_paged_view(queue, Some(key), graph).is_some()
     }
 
     /// The archived record of a key still in memory and not expired.
@@ -832,6 +882,229 @@ impl Scheduler {
         self.archived.insert(k, (drop_at, Box::new(rec)));
     }
 
+    /// Pages waiting work out to the store: each queue keeps at most `hot_per_queue` tasks
+    /// and multi-block tasks in memory that have not started; the store holds the rest until
+    /// the ones ahead of them start. Needs a store that pages in ([`Self::page_requests`]).
+    pub fn enable_paging(&mut self, hot_per_queue: usize) {
+        self.hot_per_queue = Some(hot_per_queue.max(1));
+    }
+
+    /// Keeps at most `max` finished tasks (and as many multi-block tasks): older ones are
+    /// forgotten before their retention ends, as they would be at its end.
+    pub fn limit_finished(&mut self, max: usize) {
+        self.max_finished = Some(max);
+    }
+
+    /// True if waiting work is paged out to the store.
+    pub fn is_paging(&self) -> bool {
+        self.hot_per_queue.is_some()
+    }
+
+    /// Holds at most `max` unfinished executions and multi-block tasks in memory. Beyond that,
+    /// new work is paged out; work that cannot be (without paging, or delayed) is refused
+    /// with [`Error::Overloaded`].
+    pub fn limit_unfinished(&mut self, max: usize) {
+        self.max_unfinished = Some(max);
+    }
+
+    /// After a restore: tasks the store holds that were not loaded.
+    pub fn add_paged(&mut self, paged: PagedCount) {
+        let config = self.default_config.clone();
+        let q = self
+            .queues
+            .entry(paged.queue)
+            .or_insert_with(|| QueueState::new(config));
+        *q.paged.entry(paged.priority).or_insert(0) += paged.count;
+    }
+
+    /// After a restore: the latest submit number of tasks that were not loaded.
+    pub fn raise_seq(&mut self, seq: u64) {
+        self.next_seq = self.next_seq.max(seq);
+    }
+
+    /// The store has every submit up to `seq`: it can answer for their keys itself.
+    pub fn forget_paged_keys(&mut self, seq: u64) {
+        if !self.pending_paged.is_empty() {
+            self.pending_paged.retain(|_, (s, _)| *s > seq);
+        }
+    }
+
+    /// True if `queue` has waiting tasks that only the store holds.
+    pub fn has_paged(&self, queue: &str) -> bool {
+        self.queues
+            .get(queue)
+            .is_some_and(|q| q.paged_total() > 0 || q.paging_in)
+    }
+
+    /// Queues that should load waiting tasks from the store now, and how many. Each is
+    /// marked busy until [`Self::page_in`] or [`Self::page_failed`].
+    pub fn page_requests(&mut self, now: Instant) -> Vec<PageRequest> {
+        let Some(hot) = self.hot_per_queue else {
+            return Vec::new();
+        };
+        if self.is_full() {
+            return Vec::new(); // until running work finishes
+        }
+        let mut out = Vec::new();
+        for (name, q) in &mut self.queues {
+            let paged = q.paged_total();
+            if paged == 0 || q.paging_in || q.page_after.is_some_and(|t| t > now) {
+                continue;
+            }
+            let resident = q.resident.len();
+            let mut limit = 0;
+            if resident < hot - hot / 4 {
+                limit = hot - resident;
+            } else if let Some((Reverse(lowest), ..)) = q.ready.last()
+                && resident < 2 * hot
+            {
+                // Higher priority than work in memory: load it now, past the window.
+                let above: u64 = q
+                    .paged
+                    .range(lowest.saturating_add(1)..)
+                    .map(|(_, n)| n)
+                    .sum();
+                if *lowest < u8::MAX {
+                    limit = usize::try_from(above)
+                        .unwrap_or(usize::MAX)
+                        .min(2 * hot - resident);
+                }
+            }
+            let limit = limit.min(usize::try_from(paged).unwrap_or(usize::MAX));
+            if limit == 0 {
+                continue;
+            }
+            q.paging_in = true;
+            out.push(PageRequest {
+                queue: name.clone(),
+                limit,
+                max_per_key: q.config.max_per_key,
+            });
+        }
+        out
+    }
+
+    /// Loads what the store returned for `request`, in line. Returns how many were loaded.
+    pub fn page_in(&mut self, request: &PageRequest, items: Vec<Stored>, now: Instant) -> usize {
+        let mut items = items;
+        items.sort_by_key(|item| match item {
+            Stored::Task(r) => (Reverse(r.priority), r.seq),
+            Stored::Graph(r) => (Reverse(r.priority), r.seq),
+        });
+        let mut loaded = 0;
+        for item in items {
+            loaded += usize::from(self.load_stored(item, now));
+        }
+        if let Some(q) = self.queues.get_mut(&request.queue) {
+            q.paging_in = false;
+            if loaded < request.limit {
+                // The rest wait behind their keys, or are not written yet.
+                q.page_after = Some(now + PAGE_IDLE);
+            }
+        }
+        if loaded > 0 {
+            self.events.push(Event::PagedIn {
+                queue: request.queue.clone(),
+                count: loaded,
+            });
+        }
+        self.pump(now);
+        loaded
+    }
+
+    /// Loads one task the store holds, out of line: to cancel it.
+    pub fn page_in_one(&mut self, item: Stored, now: Instant) {
+        if self.load_stored(item, now) {
+            self.pump(now);
+        }
+    }
+
+    /// A page-in for `queue` failed; it is tried again a little later.
+    pub fn page_failed(&mut self, queue: &str, now: Instant) {
+        if let Some(q) = self.queues.get_mut(queue) {
+            q.paging_in = false;
+            q.page_after = Some(now + PAGE_RETRY);
+        }
+    }
+
+    /// Ids of the waiting tasks of `queue` held in memory: the store must not hand them
+    /// out again.
+    pub fn resident(&self, queue: &str) -> Vec<TaskId> {
+        self.queues
+            .get(queue)
+            .map(|q| q.resident.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// How a task the store holds looks to a client.
+    pub fn view_of(&self, item: &Stored, now: Instant) -> Result<TaskView, Error> {
+        Ok(match item {
+            Stored::Task(r) => Task::from_record((**r).clone(), self.clock, now).view(),
+            Stored::Graph(r) => GraphTask::from_record((**r).clone(), self.clock)?.view(),
+        })
+    }
+
+    /// Puts a task the store held into memory and queues it. False if it is already in
+    /// memory, or cannot be rebuilt.
+    fn load_stored(&mut self, item: Stored, now: Instant) -> bool {
+        let clock = self.clock;
+        match item {
+            Stored::Task(r) => {
+                if self.tasks.contains_key(&r.id) || r.state != TaskState::Queued {
+                    return false;
+                }
+                let (id, priority) = (r.id, r.priority);
+                let mut task = Task::from_record(*r, clock, now);
+                self.next_ord += 1;
+                task.ord = self.next_ord;
+                self.next_seq = self.next_seq.max(task.seq);
+                if let Some(deadline) = task.start_deadline {
+                    self.deadlines.insert((deadline, id));
+                }
+                if let Some(key) = &task.idempotency_key {
+                    self.idempotency
+                        .insert((task.queue.clone(), key.clone()), id);
+                }
+                let config = self.default_config.clone();
+                self.queues
+                    .entry(task.queue.clone())
+                    .or_insert_with(|| QueueState::new(config))
+                    .unpage(priority);
+                self.tasks.insert(id, Box::new(task));
+                self.admit(id, now);
+                true
+            }
+            Stored::Graph(r) => {
+                if self.graphs.contains_key(&r.id) || r.state != TaskState::Queued {
+                    return false;
+                }
+                let (queue, priority) = (r.queue.clone(), r.priority);
+                let config = self.default_config.clone();
+                self.queues
+                    .entry(queue)
+                    .or_insert_with(|| QueueState::new(config))
+                    .unpage(priority);
+                let Ok(g) = GraphTask::from_record(*r, clock) else {
+                    return false; // the store kept a plan this version cannot run
+                };
+                let id = g.id;
+                if let Some(key) = &g.idempotency_key {
+                    self.graph_idempotency
+                        .insert((g.queue.clone(), key.clone()), id);
+                }
+                self.next_seq = self.next_seq.max(g.seq);
+                let late = g.start_deadline.is_some_and(|d| d <= now);
+                self.graphs.insert(id, Box::new(g));
+                if late {
+                    self.expire_graph(id, now);
+                } else {
+                    self.admit_graph(id, now);
+                }
+                true
+            }
+        }
+    }
+
     /// Creates or updates a queue's configuration. Running tasks are not affected;
     /// a lower `max_running` takes effect as running tasks finish.
     pub fn configure_queue(&mut self, name: &str, config: QueueConfig) -> Result<(), Error> {
@@ -871,28 +1144,50 @@ impl Scheduler {
         {
             return Ok((rec.view(), false));
         }
-        let id = self.create_task(
-            NewTask {
-                queue: req.queue,
-                payload: req.payload,
-                concurrency_key: req.concurrency_key,
-                idempotency_key: req.idempotency_key,
-                idempotency_ttl_ms: req.idempotency_ttl_ms,
-                priority: req.priority,
-                max_attempts: req.max_attempts,
-                start_deadline: req
-                    .start_deadline_ms
-                    .map(|ms| now + Duration::from_millis(ms)),
-                delay_ms: req.delay_ms,
-                timeout_ms: req.timeout_ms,
-                max_duration_ms: req.max_duration_ms,
-                trace_context: req.trace_context,
-                parent: None,
-                block: None,
-                seq: None,
-            },
-            now,
-        );
+        if let Some(view) =
+            self.pending_paged_view(&req.queue, req.idempotency_key.as_deref(), false)
+        {
+            return Ok((view, false));
+        }
+        let place = self.placement(&req.queue, req.delay_ms.is_some())?;
+        let new = NewTask {
+            queue: req.queue,
+            payload: req.payload,
+            concurrency_key: req.concurrency_key,
+            idempotency_key: req.idempotency_key,
+            idempotency_ttl_ms: req.idempotency_ttl_ms,
+            priority: req.priority,
+            max_attempts: req.max_attempts,
+            start_deadline: req
+                .start_deadline_ms
+                .map(|ms| now + Duration::from_millis(ms)),
+            delay_ms: req.delay_ms,
+            timeout_ms: req.timeout_ms,
+            max_duration_ms: req.max_duration_ms,
+            trace_context: req.trace_context,
+            parent: None,
+            block: None,
+            seq: None,
+        };
+        if place == Place::Store {
+            let task = self.new_task(new, now);
+            let view = task.view();
+            let record = task.record(self.clock);
+            self.events.push(Event::Submitted {
+                run: task.run_ref(),
+                queue: task.queue.clone(),
+            });
+            self.page_out(
+                &task.queue,
+                task.priority,
+                task.idempotency_key.as_ref(),
+                false,
+                &view,
+            );
+            self.paged_out.push(Change::PageOutTask(Box::new(record)));
+            return Ok((view, true));
+        }
+        let id = self.create_task(new, now);
         self.pump(now);
         let view = self
             .tasks
@@ -902,8 +1197,102 @@ impl Scheduler {
         Ok((view, true))
     }
 
+    /// Where a new task (or multi-block task) of `queue` goes.
+    fn placement(&self, queue: &str, delayed: bool) -> Result<Place, Error> {
+        let full = self.is_full();
+        if let Some(hot) = self.hot_per_queue
+            && !delayed
+        {
+            let q = self.queues.get(queue);
+            let behind = q.is_some_and(|q| q.paged_total() > 0);
+            let window_full = q.is_some_and(|q| q.resident.len() >= hot);
+            // Behind tasks already in the store, so that it keeps its place in line.
+            return Ok(if behind || window_full || full {
+                Place::Store
+            } else {
+                Place::Memory
+            });
+        }
+        if full {
+            return Err(Error::Overloaded(format!(
+                "{} unfinished tasks are held in memory, the most allowed",
+                self.unfinished()
+            )));
+        }
+        Ok(Place::Memory)
+    }
+
+    /// Records a task written only to the store.
+    fn page_out(
+        &mut self,
+        queue: &str,
+        priority: u8,
+        key: Option<&String>,
+        graph: bool,
+        view: &TaskView,
+    ) {
+        if let Some(q) = self.queues.get_mut(queue) {
+            *q.paged.entry(priority).or_insert(0) += 1;
+            q.page_after = None;
+        }
+        if let Some(key) = key {
+            self.pending_paged.insert(
+                (queue.to_owned(), key.clone(), graph),
+                (self.next_seq, Box::new(view.clone())),
+            );
+        }
+    }
+
+    /// A task written only to the store whose key the store may not have yet.
+    fn pending_paged_view(&self, queue: &str, key: Option<&str>, graph: bool) -> Option<TaskView> {
+        let key = key?;
+        self.pending_paged
+            .get(&(queue.to_owned(), key.to_owned(), graph))
+            .map(|(_, v)| (**v).clone())
+    }
+
+    /// Number of executions and multi-block tasks held in memory that have not finished.
+    fn unfinished(&self) -> usize {
+        (self.tasks.len() - self.finished.len().min(self.tasks.len()))
+            + (self.graphs.len() - self.finished_graphs.len().min(self.graphs.len()))
+    }
+
+    fn is_full(&self) -> bool {
+        self.max_unfinished
+            .is_some_and(|max| self.unfinished() >= max)
+    }
+
     /// Creates a task (or a block execution) and queues it.
     fn create_task(&mut self, new: NewTask, now: Instant) -> TaskId {
+        let task = self.new_task(new, now);
+        let id = task.id;
+        if let Some(deadline) = task.start_deadline {
+            self.deadlines.insert((deadline, id));
+        }
+        if let Some(key) = &task.idempotency_key {
+            self.idempotency
+                .insert((task.queue.clone(), key.clone()), id);
+        }
+        let submitted = Event::Submitted {
+            run: task.run_ref(),
+            queue: task.queue.clone(),
+        };
+        let wake_at = task.wake_at;
+        let queue_name = task.queue.clone();
+        self.tasks.insert(id, Box::new(task));
+        self.dirty.insert(id);
+        self.events.push(submitted);
+        match wake_at {
+            // Delayed: admitted when its timer fires, so it holds no key slot meanwhile.
+            Some(at) => self.put_to_sleep(id, &queue_name, at),
+            None => self.admit(id, now),
+        }
+        id
+    }
+
+    /// A new task, not yet held anywhere. Creates its queue if needed and takes the next
+    /// position in line.
+    fn new_task(&mut self, new: NewTask, now: Instant) -> Task {
         if !self.queues.contains_key(&new.queue) {
             self.dirty_queues.insert(new.queue.clone());
         }
@@ -927,7 +1316,7 @@ impl Scheduler {
                 self.next_seq
             }
         };
-        let task = Task {
+        Task {
             id,
             queue: new.queue,
             payload: new.payload.into(),
@@ -963,29 +1352,7 @@ impl Scheduler {
             limits: Limits::new(new.timeout_ms, new.max_duration_ms),
             wake_at: new.delay_ms.map(|ms| now + Duration::from_millis(ms)),
             compacted: false,
-        };
-        if let Some(deadline) = task.start_deadline {
-            self.deadlines.insert((deadline, id));
         }
-        if let Some(key) = &task.idempotency_key {
-            self.idempotency
-                .insert((task.queue.clone(), key.clone()), id);
-        }
-        let submitted = Event::Submitted {
-            run: task.run_ref(),
-            queue: task.queue.clone(),
-        };
-        let wake_at = task.wake_at;
-        let queue_name = task.queue.clone();
-        self.tasks.insert(id, Box::new(task));
-        self.dirty.insert(id);
-        self.events.push(submitted);
-        match wake_at {
-            // Delayed: admitted when its timer fires, so it holds no key slot meanwhile.
-            Some(at) => self.put_to_sleep(id, &queue_name, at),
-            None => self.admit(id, now),
-        }
-        id
     }
 
     /// Starts the timer of an execution or multi-block task that is now `Sleeping`.
@@ -1018,6 +1385,11 @@ impl Scheduler {
         {
             return Ok((rec.view(), false));
         }
+        if let Some(view) =
+            self.pending_paged_view(&req.queue, req.idempotency_key.as_deref(), true)
+        {
+            return Ok((view, false));
+        }
 
         let plan = req
             .plan
@@ -1032,6 +1404,7 @@ impl Scheduler {
                 validate_name(q)?;
             }
         }
+        let place = self.placement(&req.queue, req.delay_ms.is_some())?;
         let n = graph.blocks().len();
         let id = Uuid::new_v4();
         if !self.queues.contains_key(&req.queue) {
@@ -1074,6 +1447,19 @@ impl Scheduler {
             errors: vec![None; n],
             compacted: false,
         };
+        if place == Place::Store {
+            let view = g.view();
+            let record = g.record(self.clock);
+            self.page_out(
+                &g.queue,
+                g.priority,
+                g.idempotency_key.as_ref(),
+                true,
+                &view,
+            );
+            self.paged_out.push(Change::PageOutGraph(Box::new(record)));
+            return Ok((view, true));
+        }
         if let Some(key) = &g.idempotency_key {
             self.graph_idempotency
                 .insert((g.queue.clone(), key.clone()), id);
@@ -1104,6 +1490,10 @@ impl Scheduler {
         let Some(g) = self.graphs.get_mut(&id) else {
             return;
         };
+        // Counts as waiting until a worker takes one of its blocks.
+        if let Some(q) = self.queues.get_mut(&g.queue) {
+            q.resident.insert(id);
+        }
         if let Some(key) = &g.concurrency_key {
             let limit = self
                 .queues
@@ -1142,6 +1532,9 @@ impl Scheduler {
     /// Frees a task-level key slot and starts the next waiting task of that key.
     fn release_graph_key(&mut self, queue: &str, key: &str, now: Instant) {
         let gate_key = (queue.to_owned(), key.to_owned());
+        if let Some(q) = self.queues.get_mut(queue) {
+            q.page_after = None; // the key's next task may be paged in now
+        }
         let Some(gate) = self.graph_keys.get_mut(&gate_key) else {
             return;
         };
@@ -1287,6 +1680,12 @@ impl Scheduler {
         g.wake_at = None;
         g.state = state;
         g.finished_at = Some(now);
+        if let Some(q) = self.queues.get_mut(&g.queue)
+            && q.resident.remove(&id)
+            && g.concurrency_key.is_some()
+        {
+            q.page_after = None;
+        }
         self.dirty_graphs.insert(id);
         self.finished_graphs.push_back((now, id));
         self.events.push(Event::TaskFinished {
@@ -1359,6 +1758,9 @@ impl Scheduler {
         let Some(queue) = self.queues.get_mut(&task.queue) else {
             return;
         };
+        if task.parent.is_none() && task.attempt == 0 && task.checkpoints.is_empty() {
+            queue.resident.insert(id);
+        }
         match &task.concurrency_key {
             Some(key) => {
                 let active = queue.key_active.entry(key.clone()).or_insert(0);
@@ -1399,6 +1801,8 @@ impl Scheduler {
         now: Instant,
     ) -> Vec<LeasedTask> {
         let mut out = Vec::new();
+        // Multi-block tasks one of whose blocks a worker took: they no longer wait.
+        let mut begun = Vec::new();
         loop {
             if out.len() >= max_tasks {
                 break;
@@ -1446,6 +1850,14 @@ impl Scheduler {
             }
             // Started: a later wait (sleep, retry) is no late start.
             task.start_deadline = None;
+            match task.parent {
+                None => {
+                    if queue.resident.remove(&id) && task.concurrency_key.is_some() {
+                        queue.page_after = None;
+                    }
+                }
+                Some((g, _)) => begun.push(g),
+            }
             self.next_token += 1;
             let token = self.next_token;
             let expires = task.lease_end(now, lease_ms);
@@ -1488,6 +1900,15 @@ impl Scheduler {
                 queue: queue_name.to_owned(),
                 queue_wait,
             });
+        }
+        for g in begun {
+            if let Some(graph) = self.graphs.get(&g)
+                && let Some(q) = self.queues.get_mut(&graph.queue)
+                && q.resident.remove(&g)
+                && graph.concurrency_key.is_some()
+            {
+                q.page_after = None;
+            }
         }
         self.pump(now);
         out
@@ -1900,6 +2321,11 @@ impl Scheduler {
         let held = std::mem::replace(&mut task.holds_key_slot, false);
         if task.parent.is_some() {
             self.graph_inbox.push(id);
+        } else if let Some(q) = self.queues.get_mut(&queue_name)
+            && q.resident.remove(&id)
+            && key.is_some()
+        {
+            q.page_after = None;
         }
         self.finished.push_back((now, id));
         self.events.push(Event::Finished {
@@ -1920,6 +2346,7 @@ impl Scheduler {
         let Some(queue) = self.queues.get_mut(queue_name) else {
             return;
         };
+        queue.page_after = None; // the key's next task may be paged in now
         if let Some(active) = queue.key_active.get_mut(key) {
             *active = active.saturating_sub(1);
         }
@@ -2086,9 +2513,12 @@ impl Scheduler {
         self.pump(now);
 
         // Retention of finished multi-block tasks.
+        let max_finished = self.max_finished.unwrap_or(usize::MAX);
         let mut still_held = Vec::new();
         while let Some(&(at, id)) = self.finished_graphs.front() {
-            if now.saturating_duration_since(at) < self.retention {
+            if now.saturating_duration_since(at) < self.retention
+                && self.finished_graphs.len() <= max_finished
+            {
                 break;
             }
             self.finished_graphs.pop_front();
@@ -2128,7 +2558,9 @@ impl Scheduler {
         // Retention of finished tasks.
         let mut needed = Vec::new();
         while let Some(&(at, id)) = self.finished.front() {
-            if now.saturating_duration_since(at) < self.retention {
+            if now.saturating_duration_since(at) < self.retention
+                && self.finished.len() <= max_finished
+            {
                 break;
             }
             self.finished.pop_front();
@@ -2245,6 +2677,7 @@ impl Scheduler {
                 .into_iter()
                 .map(|r| Change::ArchiveKey(Box::new(r))),
         );
+        out.append(&mut self.paged_out);
         let clock = self.clock;
         for id in std::mem::take(&mut self.dirty_graphs) {
             if let Some(g) = self.graphs.get_mut(&id)
@@ -2472,6 +2905,7 @@ impl Scheduler {
                 key_blocked: q.key_blocked_count + waiting.get(name.as_str()).unwrap_or(&0),
                 retry_wait: q.retry_wait,
                 sleeping: q.sleeping,
+                paged: q.paged_total(),
             })
             .collect();
         stats.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2493,6 +2927,20 @@ impl Scheduler {
         std::mem::take(&mut self.events)
     }
 }
+
+/// Where a new task goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Memory,
+    /// Only to the store: paged in once the tasks ahead of it start.
+    Store,
+}
+
+/// After a page-in found fewer tasks than asked for, the next waits this long, unless
+/// something changes which tasks may be paged in.
+const PAGE_IDLE: Duration = Duration::from_millis(250);
+/// After a failed page-in, the next waits this long.
+const PAGE_RETRY: Duration = Duration::from_secs(1);
 
 /// Fields of a new execution.
 struct NewTask {

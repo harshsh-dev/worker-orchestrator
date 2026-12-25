@@ -9,7 +9,10 @@ mod postgres;
 
 use std::future::Future;
 
-use wo_core::{Change, GraphRecord, KeyRecord, QueueConfig, TaskRecord};
+use wo_core::{
+    Change, GraphRecord, KeyRecord, PageRequest, PagedCount, QueueConfig, Stored, TaskId,
+    TaskRecord,
+};
 
 pub use election::{Leader, Standby};
 pub use postgres::PgStore;
@@ -20,6 +23,10 @@ pub struct Snapshot {
     pub queues: Vec<(String, QueueConfig)>,
     pub tasks: Vec<TaskRecord>,
     pub graphs: Vec<GraphRecord>,
+    /// With [`Store::load_paged`]: waiting tasks left in the store, by queue and priority.
+    pub paged: Vec<PagedCount>,
+    /// With [`Store::load_paged`]: the latest submit number, loaded or not.
+    pub max_seq: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -51,6 +58,58 @@ pub trait Store: Send + Sync + 'static {
         async { Ok(Vec::new()) }
     }
 
+    /// Like `load`, but leaves waiting tasks that have not started in the store, to be
+    /// paged in: releases those that were in memory and counts them in `paged`.
+    fn load_paged(&self) -> impl Future<Output = Result<Snapshot, StoreError>> + Send {
+        self.load()
+    }
+
+    /// Marks the next waiting tasks of a queue as in memory and returns them (see
+    /// [`PageRequest`]).
+    fn page_in(
+        &self,
+        request: PageRequest,
+    ) -> impl Future<Output = Result<Vec<Stored>, StoreError>> + Send {
+        let _ = request;
+        async { Ok(Vec::new()) }
+    }
+
+    /// Marks one waiting task (or multi-block task) as in memory and returns it, if the
+    /// store holds it and it is not in memory.
+    fn claim(&self, id: TaskId) -> impl Future<Output = Result<Option<Stored>, StoreError>> + Send {
+        let _ = id;
+        async { Ok(None) }
+    }
+
+    /// A task or multi-block task as stored.
+    fn fetch(&self, id: TaskId) -> impl Future<Output = Result<Option<Stored>, StoreError>> + Send {
+        let _ = id;
+        async { Ok(None) }
+    }
+
+    /// Stored tasks (and multi-block tasks) with these idempotency keys (queue, key, has a
+    /// plan).
+    fn find_live(
+        &self,
+        keys: Vec<(String, String, bool)>,
+    ) -> impl Future<Output = Result<Vec<Stored>, StoreError>> + Send {
+        let _ = keys;
+        async { Ok(Vec::new()) }
+    }
+
+    /// Releases waiting tasks of `queue` marked as in memory that are not: all but `keep`,
+    /// among submits up to `up_to_seq`. After a page-in whose answer was lost: the scheduler
+    /// still counts those tasks as waiting in the store. Returns how many it released.
+    fn unpage(
+        &self,
+        queue: String,
+        keep: Vec<TaskId>,
+        up_to_seq: u64,
+    ) -> impl Future<Output = Result<u64, StoreError>> + Send {
+        let _ = (queue, keep, up_to_seq);
+        async { Ok(0) }
+    }
+
     /// Deletes up to `limit` archived keys that expired by `now_ms`; returns how many.
     fn purge_keys(
         &self,
@@ -72,6 +131,7 @@ pub fn coalesce(changes: Vec<Change>) -> Vec<Change> {
     let mut keys: HashMap<(String, String, bool), Box<KeyRecord>> = HashMap::new();
     let mut order = Vec::new();
     let mut graph_order = Vec::new();
+    let mut paged = Vec::new();
     for c in changes {
         match c {
             Change::UpsertQueue { name, config } => {
@@ -104,6 +164,8 @@ pub fn coalesce(changes: Vec<Change>) -> Vec<Change> {
             Change::ArchiveKey(r) => {
                 keys.insert((r.queue.clone(), r.key.clone(), r.graph), r);
             }
+            // New and never in memory: nothing else in the batch refers to them.
+            c @ (Change::PageOutTask(_) | Change::PageOutGraph(_)) => paged.push(c),
         }
     }
     let mut out: Vec<Change> = queues
@@ -126,6 +188,7 @@ pub fn coalesce(changes: Vec<Change>) -> Vec<Change> {
         }
     }
     out.extend(upserts);
+    out.extend(paged);
     out.extend(keys.into_values().map(Change::ArchiveKey));
     out
 }

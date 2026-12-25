@@ -289,6 +289,8 @@ pub(crate) mod persistence {
         tasks: HashMap<TaskId, TaskRecord>,
         pub(crate) graphs: HashMap<TaskId, GraphRecord>,
         pub(crate) keys: HashMap<(String, String, bool), KeyRecord>,
+        /// Tasks and multi-block tasks that are not in memory.
+        pub(crate) paged: std::collections::HashSet<TaskId>,
     }
 
     impl Fake {
@@ -314,8 +316,94 @@ pub(crate) mod persistence {
                         self.keys
                             .insert((r.queue.clone(), r.key.clone(), r.graph), *r);
                     }
+                    Change::PageOutTask(r) => {
+                        self.paged.insert(r.id);
+                        self.tasks.insert(r.id, *r);
+                    }
+                    Change::PageOutGraph(r) => {
+                        self.paged.insert(r.id);
+                        self.graphs.insert(r.id, *r);
+                    }
                 }
             }
+        }
+
+        pub(crate) fn tasks_by_id(&self, id: TaskId) -> crate::Stored {
+            crate::Stored::Task(Box::new(self.tasks[&id].clone()))
+        }
+
+        /// Like the PostgreSQL store's page-in.
+        pub(crate) fn page(&mut self, req: &crate::PageRequest) -> Vec<crate::Stored> {
+            use std::cmp::Reverse;
+            let unstarted = |r: &TaskRecord| {
+                r.state == TaskState::Queued && r.parent_id.is_none() && r.attempt == 0
+            };
+            let mut tasks: Vec<&TaskRecord> = self
+                .tasks
+                .values()
+                .filter(|r| r.queue == req.queue && unstarted(r) && self.paged.contains(&r.id))
+                .filter(|r| {
+                    r.concurrency_key.as_ref().is_none_or(|k| {
+                        let earlier = self
+                            .tasks
+                            .values()
+                            .filter(|e| {
+                                e.queue == r.queue
+                                    && unstarted(e)
+                                    && e.concurrency_key.as_ref() == Some(k)
+                                    && e.seq < r.seq
+                            })
+                            .count();
+                        earlier < req.max_per_key as usize
+                    })
+                })
+                .collect();
+            tasks.sort_by_key(|r| (Reverse(r.priority), r.seq));
+            let mut graphs: Vec<&GraphRecord> = self
+                .graphs
+                .values()
+                .filter(|r| {
+                    r.queue == req.queue
+                        && r.state == TaskState::Queued
+                        && self.paged.contains(&r.id)
+                })
+                .filter(|r| {
+                    r.concurrency_key.as_ref().is_none_or(|k| {
+                        let earlier = self
+                            .graphs
+                            .values()
+                            .filter(|e| {
+                                e.queue == r.queue
+                                    && e.state == TaskState::Queued
+                                    && e.concurrency_key.as_ref() == Some(k)
+                                    && e.seq < r.seq
+                            })
+                            .count();
+                        earlier < req.max_per_key as usize
+                    })
+                })
+                .collect();
+            graphs.sort_by_key(|r| (Reverse(r.priority), r.seq));
+            let mut out: Vec<crate::Stored> = tasks
+                .into_iter()
+                .take(req.limit)
+                .map(|r| crate::Stored::Task(Box::new(r.clone())))
+                .chain(
+                    graphs
+                        .into_iter()
+                        .take(req.limit)
+                        .map(|r| crate::Stored::Graph(Box::new(r.clone()))),
+                )
+                .collect();
+            for item in &out {
+                let id = match item {
+                    crate::Stored::Task(r) => r.id,
+                    crate::Stored::Graph(r) => r.id,
+                };
+                self.paged.remove(&id);
+            }
+            out.shrink_to_fit();
+            out
         }
 
         pub(crate) fn restore(&self, now: Instant) -> Scheduler {
