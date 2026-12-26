@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, mpsc, oneshot};
 use wo_core::{Change, Event, KeyRecord, LeasedTask, RunRef, Scheduler, Stored, TaskId, TaskView};
-use wo_store::{DeadLetterEntry, DeadLetterQuery, Store, StoreError, coalesce};
+use wo_store::{
+    AuditQuery, AuditRecord, DeadLetterEntry, DeadLetterQuery, Store, StoreError, coalesce,
+};
 
 use crate::dead::MemoryDeadLetters;
 use crate::history;
@@ -44,6 +46,8 @@ fn retention_of(secs: Option<&str>) -> Duration {
 }
 /// Most dead letters kept without a store.
 const MAX_DEAD_IN_MEMORY: usize = 100_000;
+/// Most audit entries kept without a store.
+const MAX_AUDIT_IN_MEMORY: usize = 10_000;
 
 /// Most idempotency keys looked up in one query.
 const MAX_KEY_LOOKUPS: usize = 1_000;
@@ -76,6 +80,7 @@ trait StoreCalls: Send + Sync {
     fn dead_letter(&self, id: TaskId) -> StoreFuture<'_, Option<DeadLetterEntry>>;
     fn record_replay(&self, original: TaskId, replay: TaskId) -> StoreFuture<'_, ()>;
     fn replay_of(&self, id: TaskId) -> StoreFuture<'_, Option<TaskId>>;
+    fn audit_log(&self, q: AuditQuery) -> StoreFuture<'_, Vec<AuditRecord>>;
 }
 
 impl<S: Store> StoreCalls for S {
@@ -101,6 +106,10 @@ impl<S: Store> StoreCalls for S {
 
     fn replay_of(&self, id: TaskId) -> StoreFuture<'_, Option<TaskId>> {
         Box::pin(Store::replay_of(self, id))
+    }
+
+    fn audit_log(&self, q: AuditQuery) -> StoreFuture<'_, Vec<AuditRecord>> {
+        Box::pin(Store::audit_log(self, q))
     }
 }
 
@@ -198,6 +207,8 @@ pub struct AppState {
     dead: Mutex<MemoryDeadLetters>,
     /// How long dead letters are kept.
     dead_retention: Duration,
+    /// Audit entries in in-memory mode, oldest first.
+    audit: Mutex<std::collections::VecDeque<AuditRecord>>,
     /// Woken whenever capacity or ready work may have changed, so long-polling workers re-check.
     pub work_changed: Arc<Notify>,
     pub metrics: Arc<Metrics>,
@@ -220,6 +231,7 @@ impl AppState {
             store: None,
             dead: Mutex::new(MemoryDeadLetters::new(MAX_DEAD_IN_MEMORY)),
             dead_retention: dead_letter_retention(),
+            audit: Mutex::default(),
             work_changed: Arc::new(Notify::new()),
             metrics: Arc::new(Metrics::new()),
         })
@@ -275,6 +287,7 @@ impl AppState {
             store: Some(calls),
             dead: Mutex::new(MemoryDeadLetters::new(0)),
             dead_retention: dead_letter_retention(),
+            audit: Mutex::default(),
             work_changed,
             metrics,
         });
@@ -430,6 +443,26 @@ impl AppState {
         })
     }
 
+    /// Audit entries, newest first, including those of actions just taken.
+    pub async fn audit_log(&self, query: AuditQuery) -> Result<Vec<AuditRecord>, NotDurable> {
+        let Some(store) = &self.store else {
+            let audit = self.audit.lock().unwrap_or_else(PoisonError::into_inner);
+            return Ok(audit
+                .iter()
+                .rev()
+                .filter(|r| query.before.is_none_or(|b| r.id < b))
+                .filter(|r| query.queue.as_ref().is_none_or(|q| *q == r.entry.queue))
+                .take(query.limit)
+                .cloned()
+                .collect());
+        };
+        self.flush().await?;
+        store.audit_log(query).await.map_err(|err| {
+            tracing::error!(%err, "cannot read the audit log");
+            NotDurable
+        })
+    }
+
     /// Drops dead letters older than their retention (in-memory mode; a store purges its own).
     fn purge_memory_dead(&self) {
         if self.store.is_none() {
@@ -493,9 +526,18 @@ impl AppState {
         let mut changes = inner.sched.drain_changes();
         if self.persist.is_none() {
             let mut dead = self.dead.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut audit = self.audit.lock().unwrap_or_else(PoisonError::into_inner);
             for c in changes.drain(..) {
-                if let Change::DeadLetter(d) = c {
-                    dead.add(*d);
+                match c {
+                    Change::DeadLetter(d) => dead.add(*d),
+                    Change::Audit(entry) => {
+                        let id = audit.back().map_or(1, |last| last.id + 1);
+                        audit.push_back(AuditRecord { id, entry: *entry });
+                        if audit.len() > MAX_AUDIT_IN_MEMORY {
+                            audit.pop_front();
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -543,7 +585,8 @@ impl AppState {
                 | Event::PagedIn { .. }
                 | Event::Requeued { .. }
                 | Event::LeaseExpired { .. }
-                | Event::Woke { .. } => {
+                | Event::Woke { .. }
+                | Event::QueueControlled { .. } => {
                     wake_pollers = true;
                 }
                 Event::Started { .. }

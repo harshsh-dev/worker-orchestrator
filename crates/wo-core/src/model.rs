@@ -70,6 +70,12 @@ pub struct QueueConfig {
     /// of starting a new one. Outlasts the retention of the task itself: once the task is
     /// removed, the key keeps a compact record of its outcome. 0 = only while the task is kept.
     pub idempotency_ttl_ms: u64,
+    /// Paused: workers get no new tasks, running ones finish. Changed only by
+    /// `Scheduler::control_queue`; `configure_queue` keeps the current value.
+    pub paused: bool,
+    /// New tasks are refused (`Error::QueueClosed`); a known idempotency key still returns its
+    /// task. Changed like `paused`.
+    pub reject_submits: bool,
 }
 
 /// Default for [`QueueConfig::idempotency_ttl_ms`]: 7 days.
@@ -86,6 +92,8 @@ impl Default for QueueConfig {
             max_attempts: 3,
             retry_backoff_ms: 500,
             idempotency_ttl_ms: DEFAULT_IDEMPOTENCY_TTL_MS,
+            paused: false,
+            reject_submits: false,
         }
     }
 }
@@ -362,6 +370,48 @@ pub struct QueueStats {
     /// Waiting in the store, not in memory: loaded as the tasks ahead of them start.
     #[serde(default)]
     pub paged: u64,
+    /// Workers get no new tasks.
+    #[serde(default)]
+    pub paused: bool,
+    /// New tasks are refused.
+    #[serde(default)]
+    pub reject_submits: bool,
+}
+
+/// An operator's action on a queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueAction {
+    /// Stop handing out tasks (and, if asked, refuse new ones).
+    Pause,
+    /// Refuse new tasks; queued ones still run, until the queue is empty.
+    Drain,
+    /// Hand out tasks and accept new ones again.
+    Resume,
+}
+
+impl QueueAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::Drain => "drain",
+            Self::Resume => "resume",
+        }
+    }
+}
+
+/// Who did what to a queue, when and why, and the state it left.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub at_ms: u64,
+    pub actor: String,
+    pub action: QueueAction,
+    pub queue: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// State after the action.
+    pub paused: bool,
+    pub reject_submits: bool,
 }
 
 /// Durable snapshot of a task: everything needed to rebuild the scheduler after a restart.
@@ -499,6 +549,8 @@ pub enum Change {
     PageOutGraph(Box<GraphRecord>),
     /// A task (or multi-block task) failed for good: kept to be looked at and replayed.
     DeadLetter(Box<DeadLetter>),
+    /// An operator acted on a queue.
+    Audit(Box<AuditEntry>),
 }
 
 /// A task or multi-block task as the store holds it.
