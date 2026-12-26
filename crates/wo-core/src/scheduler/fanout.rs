@@ -138,8 +138,7 @@ impl Scheduler {
         self.leases.insert((expires, req.lease_token, id));
         self.dirty.insert(id);
 
-        // At most MAX_SPAWN_BATCH: checked above.
-        let mut ids = Vec::with_capacity(req.children.len().min(MAX_SPAWN_BATCH));
+        let mut ids = Vec::new();
         for (index, mut child) in (req.start..).zip(req.children) {
             let link = SpawnedBy {
                 parent: id,
