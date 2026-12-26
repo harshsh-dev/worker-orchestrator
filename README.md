@@ -14,6 +14,8 @@ if the worker fails or dies, and reports the result. You can watch every step in
 - **Limits that hold.** At most N tasks of a queue run at once; the rest wait, whatever the load.
 - **Order per key.** Tasks with the same key (a customer, an account) run one at a time in arrival order. Different keys run in parallel.
 - **Workflows.** Blocks run in sequence or in parallel. A retry resumes after the last completed step.
+- **Fan-out.** A handler can start thousands of child tasks while it runs and wait for all, any or
+  some of them, without holding a worker. A crash halfway creates none twice.
 - **Cleanup.** If a workflow fails, your [`on_failure` steps](docs/BLOCKS.md#when-a-task-fails-on_failure) run: a refund, an alert, whatever you choose.
 - **Survives crashes.** An accepted task is in PostgreSQL. A dead worker's task is given to another one.
 - **Visible.** Metrics, traces, and a page per workflow with its timeline and logs.
@@ -107,6 +109,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+### Child tasks
+
+When a handler only learns at run time how much work there is, it starts child tasks and waits for them.
+The worker is free while they run; the handler runs again when they are done, and its `spawn` then
+creates nothing twice. Cancelling the parent cancels its children.
+
+```rust
+async fn handle(&self, mut ctx: TaskContext) -> Result<Value, HandlerError> {
+    let rows: Vec<Value> = serde_json::from_value(ctx.payload["rows"].clone()).unwrap_or_default();
+    let children = rows
+        .into_iter()
+        .map(|row| SubmitRequest { queue: "rows".into(), payload: row, ..SubmitRequest::default() })
+        .collect();
+    ctx.spawn("rows", children).await?;
+    let group = ctx.await_all("rows").await?; // also await_any, await_at_least(n)
+    Ok(json!({ "succeeded": group.succeeded, "failed": group.failed }))
+}
+```
+
+`GET /v1/tasks/{id}/children?group=rows` lists them. Details: [child tasks](docs/BLOCKS.md#child-tasks-dynamic-fan-out).
 
 ## Java, Python and Go
 
@@ -210,6 +233,25 @@ its state from PostgreSQL.
 Each on one machine. Details, limits and how to repeat them: [benchmarks](docs/benchmarks.md) and the
 [MongoDB test](docs/E2E_MONGO.md).
 
+### Adding workers
+
+The same 20,000 three-block workflows (MongoDB read, HTTP API call, MongoDB write), run three times while
+workers were added: 1, then 3, then 5. The API queue is limited to 300 at once; each worker has 100 slots,
+0.5 CPU and 128 MB. The orchestrator has 1 CPU and 1 GB. Every order was correct and saved exactly once.
+
+| Workers (API slots) | Time | Workflows/s | End to end p50 / p99 | Orchestrator peak CPU / memory | Each worker, peak CPU |
+| ---: | ---: | ---: | --- | --- | --- |
+| 1 (100) | 25.5 s | 786 | 10.4 / 20.0 s | 0.60 of 1 CPU / 266 MB | 0.50 of 0.5 (full) |
+| 3 (300) | 9.4 s | 2,127 | 2.7 / 4.6 s | 0.82 of 1 CPU / 381 MB | 0.49 of 0.5 |
+| 5 (500) | 8.9 s | 2,239 | 0.7 / 1.75 s | 0.91 of 1 CPU / 426 MB | 0.34 of 0.5 |
+
+One worker is the bottleneck: its CPU is full and blocks wait 20 s for it. Three workers fill the API's
+limit of 300, and the orchestrator shares the blocks out evenly (6,714 / 6,660 / 6,626). With five, the
+limit decides how fast work goes, and workers have spare CPU, but blocks wait less, so each workflow
+finishes sooner. Memory per worker stays near 50 MB.
+
+![Dashboard over the three runs: workers up 1, 3, 5; blocks per worker; CPU and memory against limits](docs/img/e2e-mongo-workers.png)
+
 ## API
 
 HTTP and JSON, version 1.
@@ -298,7 +340,8 @@ yourself.
 - Waiting work beyond each queue's window stays in PostgreSQL, but running work is held in memory: plan about
   2 KB per running task. Without PostgreSQL, submits beyond `MAX_TASKS_IN_MEMORY` get `429`.
 - The Java, Python and Go SDKs are installed from this repository, not from Maven Central or PyPI yet.
-- Version 0.1: the API may still change.
+- Child tasks are in the Rust SDK only so far; other languages can use the [HTTP API](#api).
+- Before 1.0: the API may still change.
 
 Next steps are in the [development plan](docs/DEVELOPMENT_PLAN.md).
 
