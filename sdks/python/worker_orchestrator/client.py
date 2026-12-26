@@ -77,6 +77,10 @@ class Task:
     #: True if that earlier task was already removed: its state is final, but its result,
     #: error and blocks are no longer kept.
     archived: bool = False
+    #: The retry policy in effect, every field resolved (in task details).
+    retry: Optional[Dict[str, Any]] = None
+    #: While the task waits for a retry: when it starts, in ms since the Unix epoch.
+    next_retry_at_ms: Optional[int] = None
 
     @property
     def done(self) -> bool:
@@ -94,6 +98,8 @@ class Task:
             blocks=v.get("blocks") or [],
             created=v.get("created", True),
             archived=v.get("archived", False),
+            retry=v.get("retry"),
+            next_retry_at_ms=v.get("next_retry_at_ms"),
         )
 
 
@@ -117,6 +123,7 @@ def _submit_body(
     delay_ms: Optional[int] = None,
     timeout_ms: Optional[int] = None,
     max_duration_ms: Optional[int] = None,
+    retry: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     if not idempotency_key and idempotency_ttl_ms is None:
         idempotency_ttl_ms = 0  # a random key only makes retries safe
@@ -134,6 +141,7 @@ def _submit_body(
         "delay_ms": delay_ms,
         "timeout_ms": timeout_ms,
         "max_duration_ms": max_duration_ms,
+        "retry": retry,
     }
     return {k: v for k, v in body.items() if v is not None}
 
@@ -202,6 +210,7 @@ class Client:
         delay_ms: Optional[int] = None,
         timeout_ms: Optional[int] = None,
         max_duration_ms: Optional[int] = None,
+        retry: Optional[Dict[str, Any]] = None,
         traceparent: Optional[str] = None,
         _wait: Optional[float] = None,
     ) -> Task:
@@ -223,6 +232,9 @@ class Client:
 
         ``delay_ms``: start the task this long after the submit; until then it is
         ``sleeping`` and holds nothing.
+
+        ``retry``: how failed attempts are retried (see :func:`retry_policy`); with a plan,
+        the default of its blocks.
         """
         body = _submit_body(
             queue,
@@ -238,6 +250,7 @@ class Client:
             delay_ms=delay_ms,
             timeout_ms=timeout_ms,
             max_duration_ms=max_duration_ms,
+            retry=retry,
         )
         if _wait is not None:
             body["wait_ms"] = int(_wait * 1000)

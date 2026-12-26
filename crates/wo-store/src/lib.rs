@@ -10,7 +10,7 @@ mod postgres;
 use std::future::Future;
 
 use wo_core::{
-    Change, DeadLetter, GraphRecord, KeyRecord, PageRequest, PagedCount, QueueConfig,
+    AuditEntry, Change, DeadLetter, GraphRecord, KeyRecord, PageRequest, PagedCount, QueueConfig,
     ResourceConfig, Stored, TaskId, TaskRecord,
 };
 
@@ -49,6 +49,23 @@ impl DeadLetterQuery {
             })
             && self.replayed.is_none_or(|r| r == !entry.replays.is_empty())
     }
+}
+
+/// An audit entry with its number: higher is later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditRecord {
+    pub id: u64,
+    pub entry: AuditEntry,
+}
+
+/// Which audit entries to list, newest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuditQuery {
+    /// Only this queue's.
+    pub queue: Option<String>,
+    /// Older than this entry (`id` of the last one of the previous page).
+    pub before: Option<u64>,
+    pub limit: usize,
 }
 
 /// A dead letter with its lineage.
@@ -152,6 +169,15 @@ pub trait Store: Send + Sync + 'static {
     ) -> impl Future<Output = Result<u64, StoreError>> + Send {
         let _ = (queue, keep, up_to_seq);
         async { Ok(0) }
+    }
+
+    /// Audit entries, newest first.
+    fn audit_log(
+        &self,
+        query: AuditQuery,
+    ) -> impl Future<Output = Result<Vec<AuditRecord>, StoreError>> + Send {
+        let _ = query;
+        async { Ok(Vec::new()) }
     }
 
     /// Dead letters of a queue, oldest failure first.
@@ -262,7 +288,10 @@ pub fn coalesce(changes: Vec<Change>) -> Vec<Change> {
                 keys.insert((r.queue.clone(), r.key.clone(), r.graph), r);
             }
             // New and never in memory: nothing else in the batch refers to them.
-            c @ (Change::PageOutTask(_) | Change::PageOutGraph(_) | Change::DeadLetter(_)) => {
+            c @ (Change::PageOutTask(_)
+            | Change::PageOutGraph(_)
+            | Change::DeadLetter(_)
+            | Change::Audit(_)) => {
                 paged.push(c);
             }
         }

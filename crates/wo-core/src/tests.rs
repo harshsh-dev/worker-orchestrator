@@ -293,6 +293,8 @@ pub(crate) mod persistence {
         pub(crate) paged: std::collections::HashSet<TaskId>,
         /// Tasks that failed for good.
         pub(crate) dead: Vec<crate::DeadLetter>,
+        /// Operator actions on queues.
+        pub(crate) audit: Vec<crate::AuditEntry>,
     }
 
     impl Fake {
@@ -324,6 +326,7 @@ pub(crate) mod persistence {
                         self.tasks.insert(r.id, *r);
                     }
                     Change::DeadLetter(d) => self.dead.push(*d),
+                    Change::Audit(a) => self.audit.push(*a),
                     Change::PageOutGraph(r) => {
                         self.paged.insert(r.id);
                         self.graphs.insert(r.id, *r);

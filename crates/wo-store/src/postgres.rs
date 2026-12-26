@@ -1,11 +1,13 @@
 use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 use sqlx::{Row, types::Json};
 use wo_core::{
-    Change, DeadLetter, GraphRecord, KeyRecord, PageRequest, PagedCount, QueueConfig,
+    AuditEntry, Change, DeadLetter, GraphRecord, KeyRecord, PageRequest, PagedCount, QueueConfig,
     ResourceConfig, Stored, TaskId, TaskRecord, TaskState,
 };
 
-use crate::{DeadLetterEntry, DeadLetterQuery, Snapshot, Store, StoreError};
+use crate::{
+    AuditQuery, AuditRecord, DeadLetterEntry, DeadLetterQuery, Snapshot, Store, StoreError,
+};
 
 /// PostgreSQL store. Batches are written in one transaction with array-based upserts,
 /// so a batch of thousands of changes costs a handful of round trips.
@@ -141,6 +143,9 @@ fn record_from_row(row: &PgRow) -> Result<TaskRecord, StoreError> {
             .try_get::<Option<Json<wo_core::Timeouts>>, _>("timeouts")?
             .map(|j| j.0),
         wake_at_ms: row.try_get::<Option<i64>, _>("wake_at_ms")?.map(u64_of),
+        retry: row
+            .try_get::<Option<Json<wo_core::RetryPolicy>>, _>("retry")?
+            .map(|j| j.0),
     })
 }
 
@@ -173,6 +178,7 @@ struct Columns {
     idempotency_ttl_ms: Vec<Option<i64>>,
     timeouts: Vec<Option<String>>,
     wake_at_ms: Vec<Option<i64>>,
+    retry: Vec<Option<String>>,
     /// For new rows only: held in memory.
     resident: Vec<bool>,
 }
@@ -218,6 +224,8 @@ impl Columns {
                 .and_then(|t| serde_json::to_string(t).ok()),
         );
         self.wake_at_ms.push(r.wake_at_ms.map(i64_of));
+        self.retry
+            .push(r.retry.as_ref().and_then(|p| serde_json::to_string(p).ok()));
     }
 }
 
@@ -226,21 +234,22 @@ INSERT INTO wo_tasks (
     id, queue, state, payload, concurrency_key, idempotency_key, priority, attempt, max_attempts,
     seq, created_at_ms, start_deadline_ms, retry_at_ms, lease_token, lease_expires_ms,
     cancel_requested, result, error, trace_context, finished_at_ms, parent_id, block, checkpoints,
-    idempotency_ttl_ms, timeouts, wake_at_ms, resident, updated_at)
+    idempotency_ttl_ms, timeouts, wake_at_ms, resident, retry, updated_at)
 SELECT id, queue, state, payload::jsonb, concurrency_key, idempotency_key, priority, attempt,
     max_attempts, seq, created_at_ms, start_deadline_ms, retry_at_ms, lease_token, lease_expires_ms,
     cancel_requested, result::jsonb, error, trace_context, finished_at_ms, parent_id, block,
-    checkpoints::jsonb, idempotency_ttl_ms, timeouts::jsonb, wake_at_ms, resident, now()
+    checkpoints::jsonb, idempotency_ttl_ms, timeouts::jsonb, wake_at_ms, resident, retry::jsonb,
+    now()
 FROM UNNEST(
     $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::smallint[],
     $8::int[], $9::int[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[],
     $14::bigint[], $15::bigint[], $16::bool[], $17::text[], $18::text[], $19::text[], $20::bigint[],
     $21::uuid[], $22::text[], $23::text[], $24::bigint[], $25::text[],
-    $26::bigint[], $27::bool[]
+    $26::bigint[], $27::bool[], $28::text[]
 ) AS u(id, queue, state, payload, concurrency_key, idempotency_key, priority, attempt,
     max_attempts, seq, created_at_ms, start_deadline_ms, retry_at_ms, lease_token,
     lease_expires_ms, cancel_requested, result, error, trace_context, finished_at_ms,
-    parent_id, block, checkpoints, idempotency_ttl_ms, timeouts, wake_at_ms, resident)
+    parent_id, block, checkpoints, idempotency_ttl_ms, timeouts, wake_at_ms, resident, retry)
 ON CONFLICT (id) DO UPDATE SET
     state = EXCLUDED.state,
     attempt = EXCLUDED.attempt,
@@ -541,6 +550,7 @@ impl Store for PgStore {
         let mut graphs = GraphColumns::default();
         let mut keys = KeyColumns::default();
         let mut dead = Vec::new();
+        let mut audit = Vec::new();
         let mut tx = self.pool.begin().await?;
         // The row lock is held until the transaction ends, so a takeover waits for it. If
         // this host vanishes mid-way, the timeout ends the transaction and frees the lock.
@@ -583,6 +593,7 @@ impl Store for PgStore {
                 Change::PageOutTask(r) => cols.push_with(r, false),
                 Change::PageOutGraph(r) => graphs.push_with(r, false)?,
                 Change::DeadLetter(d) => dead.push(d),
+                Change::Audit(a) => audit.push(a),
             }
         }
         if !graph_deletes.is_empty() {
@@ -642,8 +653,24 @@ impl Store for PgStore {
                 .bind(&cols.timeouts)
                 .bind(&cols.wake_at_ms)
                 .bind(&cols.resident)
+                .bind(&cols.retry)
                 .execute(&mut *tx)
                 .await?;
+        }
+        for a in audit {
+            sqlx::query(
+                "INSERT INTO wo_audit (at_ms, actor, action, queue, reason, paused, reject_submits)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            )
+            .bind(i64_of(a.at_ms))
+            .bind(&a.actor)
+            .bind(a.action.as_str())
+            .bind(&a.queue)
+            .bind(&a.reason)
+            .bind(a.paused)
+            .bind(a.reject_submits)
+            .execute(&mut *tx)
+            .await?;
         }
         for d in dead {
             sqlx::query(INSERT_DEAD_LETTER)
@@ -902,6 +929,41 @@ impl Store for PgStore {
         .rows_affected();
         tx.commit().await?;
         Ok(tasks + graphs)
+    }
+
+    async fn audit_log(&self, q: AuditQuery) -> Result<Vec<AuditRecord>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT * FROM wo_audit
+             WHERE ($1::text IS NULL OR queue = $1) AND ($2::bigint IS NULL OR id < $2)
+             ORDER BY id DESC LIMIT $3",
+        )
+        .bind(&q.queue)
+        .bind(q.before.map(i64_of))
+        .bind(i64::try_from(q.limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|row| {
+                let action: String = row.try_get("action")?;
+                let id: i64 = row.try_get("id")?;
+                Ok(AuditRecord {
+                    id: u64_of(id),
+                    entry: AuditEntry {
+                        at_ms: u64_of(row.try_get("at_ms")?),
+                        actor: row.try_get("actor")?,
+                        action: serde_json::from_value(serde_json::Value::String(action.clone()))
+                            .map_err(|_| StoreError::Corrupt {
+                            id: id.to_string(),
+                            reason: format!("unknown audit action {action:?}"),
+                        })?,
+                        queue: row.try_get("queue")?,
+                        reason: row.try_get("reason")?,
+                        paused: row.try_get("paused")?,
+                        reject_submits: row.try_get("reject_submits")?,
+                    },
+                })
+            })
+            .collect()
     }
 
     async fn dead_letters(&self, q: DeadLetterQuery) -> Result<Vec<DeadLetterEntry>, StoreError> {

@@ -16,8 +16,8 @@ mod worker;
 
 pub use client::{Client, ClientError};
 pub use wo_core::{
-    BlockSpec, BlockState, BlockView, Checkpoint, FailedBlock, Failure, Join, LeasedTask,
-    OnFailure, Outcome, ParallelSpec, QueueConfig, QueueStats, Step, SubmitRequest, TaskId,
-    TaskState, TaskView,
+    BlockSpec, BlockState, BlockView, Checkpoint, EffectiveRetry, FailedBlock, Failure, Join,
+    LeasedTask, OnFailure, Outcome, ParallelSpec, QueueConfig, QueueStats, RetryPolicy, Step,
+    SubmitRequest, TaskId, TaskState, TaskView,
 };
 pub use worker::{Handler, HandlerError, TaskContext, Worker, WorkerConfig};

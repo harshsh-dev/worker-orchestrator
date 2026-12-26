@@ -32,6 +32,9 @@ pub struct Metrics {
     retry_wait: IntGaugeVec,
     sleeping: IntGaugeVec,
     paged: IntGaugeVec,
+    paused: IntGaugeVec,
+    rejecting: IntGaugeVec,
+    queue_controls: IntCounterVec,
     paged_in: IntCounterVec,
     wake_lag: HistogramVec,
     tasks_in_memory: IntGauge,
@@ -175,6 +178,22 @@ impl Metrics {
                 "queue_paged",
                 "Tasks waiting in PostgreSQL, not in memory, until those ahead of them start",
             ),
+            paused: gauge(
+                &r,
+                "queue_paused",
+                "1 while the queue is paused: no new leases",
+            ),
+            rejecting: gauge(
+                &r,
+                "queue_rejecting_submits",
+                "1 while the queue refuses new tasks (drain, or pause with reject_submits)",
+            ),
+            queue_controls: counter(
+                &r,
+                "queue_controls_total",
+                "Operator actions on queues; each also has an audit entry",
+                &["queue", "action"],
+            ),
             paged_in: counter(
                 &r,
                 "paged_in_total",
@@ -257,6 +276,10 @@ impl Metrics {
                 .with_label_values(&[queue.as_str()])
                 .observe(lag.as_secs_f64()),
             Event::Sleeping { .. } => {}
+            Event::QueueControlled { queue, action, .. } => self
+                .queue_controls
+                .with_label_values(&[queue.as_str(), action.as_str()])
+                .inc(),
             Event::TimedOut { run, queue, total } => self
                 .timeouts
                 .with_label_values(&[
@@ -343,6 +366,10 @@ impl Metrics {
             self.paged
                 .with_label_values(&q)
                 .set(i64::try_from(s.paged).unwrap_or(i64::MAX));
+            self.paused.with_label_values(&q).set(i64::from(s.paused));
+            self.rejecting
+                .with_label_values(&q)
+                .set(i64::from(s.reject_submits));
         }
         self.tasks_in_memory.set(to_i64(tasks_in_memory));
     }

@@ -32,6 +32,20 @@ func MaxDurationMs(ms int64) BlockOption {
 // DelayMs makes the block wait this long before it starts, holding nothing.
 func DelayMs(ms int64) BlockOption { return func(b map[string]any) { b["delay_ms"] = ms } }
 
+// RetryPolicy says how failed attempts are retried. The wait before attempt n+1 is
+// InitialMs * Multiplier^(n-1), at most MaxMs. A failure whose error starts with one of
+// NonRetryableErrors is not retried. What is zero (or nil) comes from the task, then the queue.
+type RetryPolicy struct {
+	InitialMs          int64    `json:"initial_ms,omitempty"`
+	Multiplier         float64  `json:"multiplier,omitempty"`
+	MaxMs              int64    `json:"max_ms,omitempty"`
+	MaxAttempts        int      `json:"max_attempts,omitempty"`
+	NonRetryableErrors []string `json:"non_retryable_errors,omitempty"`
+}
+
+// Retry sets how the block's failed attempts are retried.
+func Retry(p RetryPolicy) BlockOption { return func(b map[string]any) { b["retry"] = p } }
+
 // Priority from 0 to 255; higher runs first.
 func Priority(p uint8) BlockOption { return func(b map[string]any) { b["priority"] = p } }
 

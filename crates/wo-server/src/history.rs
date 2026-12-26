@@ -59,6 +59,21 @@ pub fn log(event: &Event) {
                 "activity will be retried"
             );
         }
+        Event::QueueControlled {
+            queue,
+            action,
+            paused,
+            reject_submits,
+        } => {
+            tracing::warn!(
+                target: "wo::audit",
+                %queue,
+                action = action.as_str(),
+                paused,
+                reject_submits,
+                "queue {}", action.as_str()
+            );
+        }
         Event::Sleeping {
             run,
             queue,

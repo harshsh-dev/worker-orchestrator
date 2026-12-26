@@ -3,12 +3,14 @@ name: PR description
 # Fails while a pull request's description leaves the template unanswered. See
 # scripts/check_pr_description.py and CONTRIBUTING.md.
 #
-# pull_request_target runs this workflow and the script as they are on main, never as the
-# pull request changes them, so a pull request cannot loosen its own check. It reads only the
-# description; the pull request's code is not checked out.
+# The script is read from the pull request's base commit, not from the pull request, so a pull
+# request cannot loosen the check by editing it. (A change to this workflow file itself needs
+# a code owner's review, like every change.) Only the description is read; the pull request's
+# code is never checked out. GitHub restricts pull_request_target on public repositories, so
+# this uses pull_request.
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, reopened, synchronize, ready_for_review]
 
 permissions:
@@ -22,6 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           sparse-checkout: scripts/check_pr_description.py
           sparse-checkout-cone-mode: false
           persist-credentials: false

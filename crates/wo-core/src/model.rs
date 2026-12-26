@@ -77,6 +77,12 @@ pub struct QueueConfig {
     /// A named resource whose rate limit this queue shares with other queues.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
+    /// Paused: workers get no new tasks, running ones finish. Changed only by
+    /// `Scheduler::control_queue`; `configure_queue` keeps the current value.
+    pub paused: bool,
+    /// New tasks are refused (`Error::QueueClosed`); a known idempotency key still returns its
+    /// task. Changed like `paused`.
+    pub reject_submits: bool,
 }
 
 /// Default for [`QueueConfig::idempotency_ttl_ms`]: 7 days.
@@ -95,6 +101,8 @@ impl Default for QueueConfig {
             idempotency_ttl_ms: DEFAULT_IDEMPOTENCY_TTL_MS,
             rate_limit: None,
             resource: None,
+            paused: false,
+            reject_submits: false,
         }
     }
 }
@@ -152,6 +160,83 @@ pub struct SubmitRequest {
     /// The task ends after them, still as failed or cancelled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_failure: Option<Step>,
+    /// How failed attempts are retried; for a multi-block task, the default of its blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryPolicy>,
+}
+
+/// How a task's (or block's) failed attempts are retried. Unset fields come from the level
+/// above: a block's from its task, a task's from its queue (`retry_backoff_ms`,
+/// `max_attempts`), then the defaults (multiplier 2, at most 60 s).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RetryPolicy {
+    /// Wait before the second attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_ms: Option<u64>,
+    /// Each further wait is this many times the one before (at least 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multiplier: Option<f64>,
+    /// Longest wait.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ms: Option<u64>,
+    /// Attempts in all, the first included. Same as `max_attempts` beside it; set one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_attempts: Option<u32>,
+    /// A failure whose error starts with one of these is not retried, even if the worker
+    /// marked it retryable (for example `"ValidationError"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_retryable_errors: Option<Vec<String>>,
+}
+
+impl RetryPolicy {
+    /// This policy, with unset fields taken from `base`.
+    pub fn or(&self, base: &RetryPolicy) -> RetryPolicy {
+        RetryPolicy {
+            initial_ms: self.initial_ms.or(base.initial_ms),
+            multiplier: self.multiplier.or(base.multiplier),
+            max_ms: self.max_ms.or(base.max_ms),
+            max_attempts: self.max_attempts.or(base.max_attempts),
+            non_retryable_errors: self
+                .non_retryable_errors
+                .clone()
+                .or_else(|| base.non_retryable_errors.clone()),
+        }
+    }
+
+    /// True if a failure with this error must not be retried.
+    pub fn refuses(&self, error: &str) -> bool {
+        self.non_retryable_errors
+            .as_ref()
+            .is_some_and(|list| list.iter().any(|p| error.starts_with(p.as_str())))
+    }
+}
+
+/// The retry policy a task uses, every field resolved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EffectiveRetry {
+    pub initial_ms: u64,
+    pub multiplier: f64,
+    pub max_ms: u64,
+    pub max_attempts: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub non_retryable_errors: Vec<String>,
+}
+
+impl EffectiveRetry {
+    /// Wait before the attempt after attempt number `attempt` (1 for the first).
+    pub fn backoff(&self, attempt: u32) -> std::time::Duration {
+        let exp = i32::try_from(attempt.saturating_sub(1)).unwrap_or(i32::MAX);
+        #[allow(clippy::cast_precision_loss)]
+        let ms = self.initial_ms as f64 * self.multiplier.powi(exp);
+        #[allow(clippy::cast_precision_loss)]
+        let max = self.max_ms as f64;
+        if ms.is_nan() || ms >= max {
+            std::time::Duration::from_millis(self.max_ms)
+        } else {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            std::time::Duration::from_millis(ms as u64)
+        }
+    }
 }
 
 /// Why the plan of a task did not succeed, for the blocks of its `on_failure` steps.
@@ -238,6 +323,12 @@ pub struct TaskView {
     /// record is left: the state is final, but result, error and blocks are gone.
     #[serde(default, skip_serializing_if = "is_false")]
     pub archived: bool,
+    /// The retry policy in effect (in task details).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<EffectiveRetry>,
+    /// While waiting for a retry: when it starts (unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_retry_at_ms: Option<u64>,
     /// Milliseconds since the Unix epoch. Set on archived tasks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at_ms: Option<u64>,
@@ -285,6 +376,8 @@ impl KeyRecord {
             checkpoints: Vec::new(),
             blocks: None,
             archived: true,
+            retry: None,
+            next_retry_at_ms: None,
             finished_at_ms: Some(self.finished_at_ms),
         }
     }
@@ -371,6 +464,48 @@ pub struct QueueStats {
     /// Waiting in the store, not in memory: loaded as the tasks ahead of them start.
     #[serde(default)]
     pub paged: u64,
+    /// Workers get no new tasks.
+    #[serde(default)]
+    pub paused: bool,
+    /// New tasks are refused.
+    #[serde(default)]
+    pub reject_submits: bool,
+}
+
+/// An operator's action on a queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueAction {
+    /// Stop handing out tasks (and, if asked, refuse new ones).
+    Pause,
+    /// Refuse new tasks; queued ones still run, until the queue is empty.
+    Drain,
+    /// Hand out tasks and accept new ones again.
+    Resume,
+}
+
+impl QueueAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::Drain => "drain",
+            Self::Resume => "resume",
+        }
+    }
+}
+
+/// Who did what to a queue, when and why, and the state it left.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    pub at_ms: u64,
+    pub actor: String,
+    pub action: QueueAction,
+    pub queue: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// State after the action.
+    pub paused: bool,
+    pub reject_submits: bool,
 }
 
 /// Durable snapshot of a task: everything needed to rebuild the scheduler after a restart.
@@ -407,6 +542,9 @@ pub struct TaskRecord {
     /// Time limits, if the execution has any.
     #[serde(default)]
     pub timeouts: Option<Timeouts>,
+    /// Retry settings of its own, beside the queue's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryPolicy>,
     /// When a sleeping execution wakes up.
     #[serde(default)]
     pub wake_at_ms: Option<u64>,
@@ -452,6 +590,9 @@ pub struct GraphRecord {
     pub plan: Step,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_failure: Option<Step>,
+    /// Default retry settings of its blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryPolicy>,
     pub idempotency_key: Option<String>,
     /// Overrides the queue's `idempotency_ttl_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -512,6 +653,8 @@ pub enum Change {
     PageOutGraph(Box<GraphRecord>),
     /// A task (or multi-block task) failed for good: kept to be looked at and replayed.
     DeadLetter(Box<DeadLetter>),
+    /// An operator acted on a queue.
+    Audit(Box<AuditEntry>),
 }
 
 /// A task or multi-block task as the store holds it.

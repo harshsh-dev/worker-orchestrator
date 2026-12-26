@@ -7,7 +7,8 @@ import unittest
 import uuid
 
 from worker_orchestrator import (
-    ApiError, Client, FatalError, TaskFailed, TaskTimeout, TransportError, Worker, block, parallel, sequence,
+    ApiError, Client, FatalError, TaskFailed, TaskTimeout, TransportError, Worker, block, parallel, retry_policy,
+    sequence,
 )
 
 
@@ -89,6 +90,46 @@ class SdkTest(unittest.TestCase):
             self.client.run(self.queue, plan=block("bad"))
         with self.assertRaisesRegex(TaskFailed, "no handler"):
             self.client.run(self.queue, plan=block("nobody"))
+
+    def test_retry_policies(self):
+        attempts = []
+
+        class ValidationError(Exception):
+            pass
+
+        def check(ctx):
+            attempts.append(ctx.attempt)
+            raise ValidationError("amount < 0")
+
+        def flaky(ctx):
+            attempts.append(ctx.attempt)
+            if ctx.attempt < 4:
+                raise TimeoutError("slow")
+            return ctx.attempt
+
+        self.worker.on("check", check)
+        self.worker.on("flaky", flaky)
+        self.worker.start()
+        # The worker reports "ValidationError: amount < 0"; the policy makes it final.
+        task_policy = retry_policy(initial_ms=5, non_retryable_errors=["ValidationError"])
+        with self.assertRaises(TaskFailed) as e:
+            self.client.run(self.queue, plan=block("check"), retry=task_policy)
+        self.assertEqual(attempts, [1])
+        self.assertEqual(e.exception.task.retry["non_retryable_errors"], ["ValidationError"])
+        # The block allows more attempts than the queue's 3, with the task's 5 ms first wait.
+        attempts.clear()
+        plan = block("flaky", retry=retry_policy(max_attempts=4, multiplier=1.0))
+        task = self.client.run(self.queue, plan=plan, retry=task_policy)
+        self.assertEqual(task.result, {"flaky": 4})
+        self.assertEqual(attempts, [1, 2, 3, 4])
+        # Details show the policy in effect, and when a waiting task retries.
+        waiting = self.client.submit(self.queue, retry=retry_policy(initial_ms=60_000, max_attempts=2))
+        self.assertEqual(
+            self.client.get(waiting.id).retry,
+            {"initial_ms": 60_000, "multiplier": 2.0, "max_ms": 60_000, "max_attempts": 2},
+        )
+        with self.assertRaisesRegex(ApiError, "retry.multiplier"):
+            self.client.submit(self.queue, retry=retry_policy(multiplier=0.5))
 
     def test_on_failure_steps(self):
         def charge(ctx):

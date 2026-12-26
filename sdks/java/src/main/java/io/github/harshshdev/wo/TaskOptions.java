@@ -15,6 +15,7 @@ public final class TaskOptions {
     private Long maxDurationMs;
     private Long delayMs;
     private Step onFailure;
+    private RetryPolicy retry;
     String traceparent;
 
     /** Tasks with the same key run one at a time, in arrival order. */
@@ -94,6 +95,12 @@ public final class TaskOptions {
         return onFailure(Step.sequence(blocks));
     }
 
+    /** How failed attempts are retried; with a plan, the default of its blocks. */
+    public TaskOptions retry(RetryPolicy policy) {
+        retry = policy;
+        return this;
+    }
+
     /** Continues a W3C trace. */
     public TaskOptions traceparent(String value) {
         traceparent = value;
@@ -101,6 +108,9 @@ public final class TaskOptions {
     }
 
     void writeTo(ObjectNode body, ObjectMapper mapper) {
+        if (retry != null) {
+            body.set("retry", mapper.valueToTree(retry));
+        }
         if (onFailure != null) {
             body.set("on_failure", mapper.valueToTree(onFailure));
         }

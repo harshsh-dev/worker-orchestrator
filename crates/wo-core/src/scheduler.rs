@@ -21,16 +21,55 @@ use uuid::Uuid;
 
 use crate::error::Error;
 use crate::model::{
-    BlockView, Change, Checkpoint, DeadLetter, FailedBlock, Failure, GraphRecord, KeyRecord,
-    LeasedTask, MAX_IDEMPOTENCY_TTL_MS, Outcome, PageRequest, PagedCount, QueueConfig, QueueStats,
-    SleepAck, Stored, SubmitRequest, TaskId, TaskRecord, TaskState, TaskView, Timeouts,
+    AuditEntry, BlockView, Change, Checkpoint, DeadLetter, EffectiveRetry, FailedBlock, Failure,
+    GraphRecord, KeyRecord, LeasedTask, MAX_IDEMPOTENCY_TTL_MS, Outcome, PageRequest, PagedCount,
+    QueueAction, QueueConfig, QueueStats, RetryPolicy, SleepAck, Stored, SubmitRequest, TaskId,
+    TaskRecord, TaskState, TaskView, Timeouts,
 };
 use crate::packed::Packed;
 use crate::plan::{Actions, BlockState, Graph, NodeStatus, Step};
 use crate::ratelimit::{Bucket, LimitMode, MAX_RATE, RateLimit, ResourceConfig};
 use crate::validate;
 
+/// Longest wait between attempts unless a retry policy says otherwise (or starts longer).
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// Each wait between attempts is this many times the one before, unless a policy says otherwise.
+const DEFAULT_MULTIPLIER: f64 = 2.0;
+
+/// A task's own retry settings: `own` over `inherited`, without `max_attempts` (resolved
+/// apart), or `None` if nothing is set.
+fn own_retry(own: Option<&RetryPolicy>, inherited: Option<&RetryPolicy>) -> Option<RetryPolicy> {
+    let merged = match (own, inherited) {
+        (Some(o), Some(i)) => o.or(i),
+        (Some(p), None) | (None, Some(p)) => p.clone(),
+        (None, None) => return None,
+    };
+    let merged = RetryPolicy {
+        max_attempts: None,
+        ..merged
+    };
+    (merged != RetryPolicy::default()).then_some(merged)
+}
+
+/// The policy in effect: `own` settings, then the queue's backoff, then the defaults. The
+/// longest wait defaults to 60 s, or to the first wait if that is longer.
+fn resolve_retry(
+    own: Option<&RetryPolicy>,
+    queue_backoff_ms: u64,
+    max_attempts: u32,
+) -> EffectiveRetry {
+    let own = own.cloned().unwrap_or_default();
+    let initial_ms = own.initial_ms.unwrap_or(queue_backoff_ms);
+    EffectiveRetry {
+        initial_ms,
+        multiplier: own.multiplier.unwrap_or(DEFAULT_MULTIPLIER),
+        max_ms: own
+            .max_ms
+            .unwrap_or_else(|| initial_ms.max(duration_ms(MAX_BACKOFF))),
+        max_attempts,
+        non_retryable_errors: own.non_retryable_errors.unwrap_or_default(),
+    }
+}
 /// Most sub-block checkpoints one block execution may record.
 pub const MAX_CHECKPOINTS: usize = 1_000;
 
@@ -82,6 +121,13 @@ pub enum Event {
         error: Option<String>,
         run_time: Option<Duration>,
         total_time: Duration,
+    },
+    /// An operator paused, drained or resumed a queue; the state after it.
+    QueueControlled {
+        queue: String,
+        action: QueueAction,
+        paused: bool,
+        reject_submits: bool,
     },
     /// An execution went to sleep (its handler called `sleep`) for `duration`.
     Sleeping {
@@ -153,6 +199,8 @@ struct Task {
     limits: Option<Box<Limits>>,
     /// While sleeping: when it wakes up.
     wake_at: Option<Instant>,
+    /// Retry settings of its own (its block's and task's), beside the queue's.
+    retry: Option<Box<RetryPolicy>>,
     /// See `Task::compact`.
     compacted: bool,
 }
@@ -254,6 +302,8 @@ impl Task {
             checkpoints: self.checkpoints.clone(),
             blocks: None,
             archived: false,
+            retry: None,
+            next_retry_at_ms: None,
             finished_at_ms: None,
         }
     }
@@ -286,6 +336,7 @@ impl Task {
             checkpoints: self.checkpoints.clone(),
             timeouts: self.limits.as_ref().map(|l| l.record(clock)),
             wake_at_ms: self.wake_at.map(|t| clock.ms_of(t)),
+            retry: self.retry.as_deref().cloned(),
         }
     }
 
@@ -323,6 +374,7 @@ impl Task {
             checkpoints: r.checkpoints,
             limits: r.timeouts.map(|t| Limits::from_record(t, clock)),
             wake_at: r.wake_at_ms.map(|ms| clock.instant_of(ms)),
+            retry: r.retry.map(Box::new),
             compacted: false,
         }
     }
@@ -465,6 +517,8 @@ impl QueueState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeartbeatAck {
     pub cancel_requested: bool,
+    /// The task's queue is paused: it may finish, but no new tasks start.
+    pub queue_paused: bool,
 }
 
 /// The scheduler.
@@ -524,7 +578,7 @@ pub struct Scheduler {
     max_finished: Option<usize>,
     /// New tasks written only to the store, to hand over with the next changes.
     paged_out: Vec<Change>,
-    /// Tasks that failed for good since the last `drain_changes`.
+    /// Tasks that failed for good, and audit entries, since the last `drain_changes`.
     dead_letters: Vec<Change>,
     /// Idempotency keys of tasks written only to the store, until the store has them:
     /// (queue, key, has a plan) to (submit number, the task as submitted).
@@ -575,6 +629,8 @@ struct GraphTask {
     runs: Vec<Option<TaskId>>,
     results: Vec<Option<Packed>>,
     errors: Vec<Option<String>>,
+    /// Default retry settings of its blocks.
+    retry: Option<RetryPolicy>,
     /// See `GraphTask::compact`.
     compacted: bool,
 }
@@ -613,6 +669,8 @@ impl GraphTask {
             checkpoints: Vec::new(),
             blocks: Some(blocks),
             archived: false,
+            retry: None,
+            next_retry_at_ms: None,
             finished_at_ms: None,
         }
     }
@@ -694,6 +752,7 @@ impl GraphTask {
             payload: self.payload.get(),
             plan: self.plan.clone(),
             on_failure: self.on_failure.clone(),
+            retry: self.retry.clone(),
             idempotency_key: self.idempotency_key.clone(),
             idempotency_ttl_ms: self.idempotency_ttl_ms,
             concurrency_key: self.concurrency_key.clone(),
@@ -762,6 +821,7 @@ impl GraphTask {
                 .map(|r| r.map(Packed::from))
                 .collect(),
             errors: r.block_errors,
+            retry: r.retry,
             compacted: false,
         })
     }
@@ -1089,8 +1149,12 @@ impl Scheduler {
     /// How a task the store holds looks to a client.
     pub fn view_of(&self, item: &Stored, now: Instant) -> Result<TaskView, Error> {
         Ok(match item {
-            Stored::Task(r) => Task::from_record((**r).clone(), self.clock, now).view(),
-            Stored::Graph(r) => GraphTask::from_record((**r).clone(), self.clock)?.view(),
+            Stored::Task(r) => {
+                self.task_details(&Task::from_record((**r).clone(), self.clock, now))
+            }
+            Stored::Graph(r) => {
+                self.graph_details(&GraphTask::from_record((**r).clone(), self.clock)?)
+            }
         })
     }
 
@@ -1167,12 +1231,73 @@ impl Scheduler {
                 "resource {resource} does not exist; create it first"
             )));
         }
+        // Pausing and draining are operator actions with an audit entry; a config does not
+        // undo them.
+        let mut config = config;
+        let current = self.queues.get(name).map(|q| &q.config);
+        config.paused = current.is_some_and(|c| c.paused);
+        config.reject_submits = current.is_some_and(|c| c.reject_submits);
         self.queues
             .entry(name.to_owned())
             .and_modify(|q| q.config = config.clone())
             .or_insert_with(|| QueueState::new(config));
         self.dirty_queues.insert(name.to_owned());
         Ok(())
+    }
+
+    /// Pauses, drains or resumes a queue (creating it with the default config if needed), and
+    /// records who did it. `Pause` with `reject_submits` also refuses new tasks; `Resume`
+    /// clears both. Returns the queue's config after the action.
+    pub fn control_queue(
+        &mut self,
+        name: &str,
+        action: QueueAction,
+        reject_submits: bool,
+        actor: &str,
+        reason: Option<String>,
+        now: Instant,
+    ) -> Result<QueueConfig, Error> {
+        validate_name(name)?;
+        let default_config = self.default_config.clone();
+        let queue = self
+            .queues
+            .entry(name.to_owned())
+            .or_insert_with(|| QueueState::new(default_config));
+        let c = &mut queue.config;
+        match action {
+            QueueAction::Pause => {
+                c.paused = true;
+                c.reject_submits |= reject_submits;
+            }
+            QueueAction::Drain => c.reject_submits = true,
+            QueueAction::Resume => {
+                c.paused = false;
+                c.reject_submits = false;
+            }
+        }
+        let config = c.clone();
+        self.dirty_queues.insert(name.to_owned());
+        self.dead_letters.push(Change::Audit(Box::new(AuditEntry {
+            at_ms: self.clock.ms_of(now),
+            actor: actor.to_owned(),
+            action,
+            queue: name.to_owned(),
+            reason,
+            paused: config.paused,
+            reject_submits: config.reject_submits,
+        })));
+        self.events.push(Event::QueueControlled {
+            queue: name.to_owned(),
+            action,
+            paused: config.paused,
+            reject_submits: config.reject_submits,
+        });
+        Ok(config)
+    }
+
+    /// True if workers get no new tasks from this queue.
+    pub fn is_paused(&self, queue: &str) -> bool {
+        self.queues.get(queue).is_some_and(|q| q.config.paused)
     }
 
     pub fn queue_config(&self, name: &str) -> Option<&QueueConfig> {
@@ -1224,7 +1349,11 @@ impl Scheduler {
     pub fn rate_wait(&mut self, queue_name: &str, now: Instant) -> Option<Duration> {
         let queue = self.queues.get_mut(queue_name)?;
         let limited = queue.config.rate_limit.is_some() || queue.config.resource.is_some();
-        if !limited || queue.ready.is_empty() || queue.running >= queue.config.max_running {
+        if !limited
+            || queue.config.paused
+            || queue.ready.is_empty()
+            || queue.running >= queue.config.max_running
+        {
             return None;
         }
         Some(token_wait(queue, &mut self.resources, now).unwrap_or_default())
@@ -1265,13 +1394,18 @@ impl Scheduler {
             idempotency_key: req.idempotency_key,
             idempotency_ttl_ms: req.idempotency_ttl_ms,
             priority: req.priority,
-            max_attempts: req.max_attempts,
+            max_attempts: req
+                .retry
+                .as_ref()
+                .and_then(|r| r.max_attempts)
+                .or(req.max_attempts),
             start_deadline: req
                 .start_deadline_ms
                 .map(|ms| now + Duration::from_millis(ms)),
             delay_ms: req.delay_ms,
             timeout_ms: req.timeout_ms,
             max_duration_ms: req.max_duration_ms,
+            retry: own_retry(req.retry.as_ref(), None),
             trace_context: req.trace_context,
             parent: None,
             block: None,
@@ -1307,6 +1441,13 @@ impl Scheduler {
 
     /// Where a new task (or multi-block task) of `queue` goes.
     fn placement(&self, queue: &str, delayed: bool) -> Result<Place, Error> {
+        if self
+            .queues
+            .get(queue)
+            .is_some_and(|q| q.config.reject_submits)
+        {
+            return Err(Error::QueueClosed(queue.to_owned()));
+        }
         let full = self.is_full();
         if let Some(hot) = self.hot_per_queue
             && !delayed
@@ -1459,6 +1600,7 @@ impl Scheduler {
             checkpoints: Vec::new(),
             limits: Limits::new(new.timeout_ms, new.max_duration_ms),
             wake_at: new.delay_ms.map(|ms| now + Duration::from_millis(ms)),
+            retry: new.retry.map(Box::new),
             compacted: false,
         }
     }
@@ -1536,7 +1678,11 @@ impl Scheduler {
             holds_key: false,
             seq: self.next_seq,
             priority: req.priority,
-            max_attempts: req.max_attempts,
+            max_attempts: req
+                .retry
+                .as_ref()
+                .and_then(|r| r.max_attempts)
+                .or(req.max_attempts),
             timeout_ms: req.timeout_ms,
             max_duration_ms: req.max_duration_ms,
             trace_context: req.trace_context,
@@ -1553,6 +1699,7 @@ impl Scheduler {
             runs: vec![None; n],
             results: vec![None; n],
             errors: vec![None; n],
+            retry: req.retry,
             compacted: false,
         };
         if place == Place::Store {
@@ -1726,7 +1873,13 @@ impl Scheduler {
                 idempotency_key: None,
                 idempotency_ttl_ms: None,
                 priority: spec.priority.unwrap_or(g.priority),
-                max_attempts: spec.max_attempts.or(g.max_attempts),
+                max_attempts: spec
+                    .retry
+                    .as_ref()
+                    .and_then(|r| r.max_attempts)
+                    .or(spec.max_attempts)
+                    .or(g.max_attempts),
+                retry: own_retry(spec.retry.as_deref(), g.retry.as_ref()),
                 // The task's start deadline applies to the blocks it starts with.
                 start_deadline: g.start_deadline,
                 delay_ms: spec.delay_ms,
@@ -1811,6 +1964,7 @@ impl Scheduler {
                     trace_context: r.trace_context,
                     plan: Some(r.plan),
                     on_failure: r.on_failure,
+                    retry: r.retry,
                     ..SubmitRequest::default()
                 },
             };
@@ -1946,7 +2100,7 @@ impl Scheduler {
             let Some(queue) = self.queues.get_mut(queue_name) else {
                 break;
             };
-            if queue.running >= queue.config.max_running {
+            if queue.running >= queue.config.max_running || queue.config.paused {
                 break;
             }
             let Some(ready_key) = queue.next_ready(up_to) else {
@@ -2069,17 +2223,20 @@ impl Scheduler {
         token: u64,
         now: Instant,
     ) -> Result<HeartbeatAck, Error> {
-        let lease_ms = {
+        let (lease_ms, queue_paused) = {
             let task = self.tasks.get(&id).ok_or(Error::NotFound(id))?;
             self.queues
                 .get(&task.queue)
-                .map_or(self.default_config.lease_ms, |q| q.config.lease_ms)
+                .map_or((self.default_config.lease_ms, false), |q| {
+                    (q.config.lease_ms, q.config.paused)
+                })
         };
         let task = self.running_task_mut(id, token)?;
         let expires = task.lease_end(now, lease_ms);
         task.lease_expires = Some(expires);
         let ack = HeartbeatAck {
             cancel_requested: task.cancel_requested,
+            queue_paused,
         };
         self.leases.insert((expires, token, id));
         self.dirty.insert(id);
@@ -2114,7 +2271,10 @@ impl Scheduler {
                 let (cancel_requested, can_retry) = self
                     .tasks
                     .get(&id)
-                    .map(|t| (t.cancel_requested, t.attempt < t.max_attempts))
+                    .map(|t| {
+                        let refused = t.retry.as_ref().is_some_and(|r| r.refuses(&error));
+                        (t.cancel_requested, t.attempt < t.max_attempts && !refused)
+                    })
                     .unwrap_or((false, false));
                 if cancel_requested {
                     self.finish(id, TaskState::Cancelled, Some(error), now);
@@ -2323,14 +2483,14 @@ impl Scheduler {
         let Some(task) = self.tasks.get_mut(&id) else {
             return;
         };
-        let base = self
+        let queue_backoff = self
             .queues
             .get(&task.queue)
             .map_or(self.default_config.retry_backoff_ms, |q| {
                 q.config.retry_backoff_ms
             });
-        let factor = 2u64.saturating_pow(task.attempt.saturating_sub(1));
-        let backoff = Duration::from_millis(base.saturating_mul(factor)).min(MAX_BACKOFF);
+        let policy = resolve_retry(task.retry.as_deref(), queue_backoff, task.max_attempts);
+        let backoff = policy.backoff(task.attempt);
         let at = now + backoff;
         if let Some(l) = task.limits.as_ref().filter(|l| l.total_passed(at)) {
             // The next attempt could not start in time.
@@ -2472,6 +2632,7 @@ impl Scheduler {
                     timeout_ms: task.limits.as_ref().and_then(|l| l.timeout_ms),
                     max_duration_ms: task.limits.as_ref().and_then(|l| l.max_duration_ms),
                     trace_context: task.trace_context.clone(),
+                    retry: task.retry.as_deref().cloned(),
                     ..SubmitRequest::default()
                 },
             };
@@ -3049,12 +3210,42 @@ impl Scheduler {
         self.next_seq
     }
 
-    /// A task, a multi-block task or a block execution.
+    /// A task, a multi-block task or a block execution, with its retry policy in effect and,
+    /// while it waits for a retry, when the next attempt starts.
     pub fn get(&self, id: TaskId) -> Option<TaskView> {
         self.tasks
             .get(&id)
-            .map(|t| t.view())
-            .or_else(|| self.graphs.get(&id).map(|g| g.view()))
+            .map(|t| self.task_details(t))
+            .or_else(|| self.graphs.get(&id).map(|g| self.graph_details(g)))
+    }
+
+    fn config_of(&self, queue: &str) -> &QueueConfig {
+        self.queues
+            .get(queue)
+            .map_or(&self.default_config, |q| &q.config)
+    }
+
+    fn task_details(&self, t: &Task) -> TaskView {
+        let mut v = t.view();
+        let config = self.config_of(&t.queue);
+        v.retry = Some(resolve_retry(
+            t.retry.as_deref(),
+            config.retry_backoff_ms,
+            t.max_attempts,
+        ));
+        v.next_retry_at_ms = t.retry_at.map(|at| self.clock.ms_of(at));
+        v
+    }
+
+    fn graph_details(&self, g: &GraphTask) -> TaskView {
+        let mut v = g.view();
+        let config = self.config_of(&g.queue);
+        v.retry = Some(resolve_retry(
+            g.retry.as_ref(),
+            config.retry_backoff_ms,
+            g.max_attempts.unwrap_or(config.max_attempts),
+        ));
+        v
     }
 
     /// Number of multi-block tasks held in memory, including finished ones within retention.
@@ -3080,6 +3271,8 @@ impl Scheduler {
                 retry_wait: q.retry_wait,
                 sleeping: q.sleeping,
                 paged: q.paged_total(),
+                paused: q.config.paused,
+                reject_submits: q.config.reject_submits,
             })
             .collect();
         stats.sort_by(|a, b| a.name.cmp(&b.name));
@@ -3130,6 +3323,8 @@ struct NewTask {
     delay_ms: Option<u64>,
     timeout_ms: Option<u64>,
     max_duration_ms: Option<u64>,
+    /// Retry settings beside the queue's; `max_attempts` is resolved separately.
+    retry: Option<RetryPolicy>,
     trace_context: Option<String>,
     parent: Option<(TaskId, usize)>,
     block: Option<String>,

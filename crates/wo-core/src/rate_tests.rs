@@ -1,6 +1,8 @@
 use std::time::{Duration, Instant};
 
-use crate::{Error, LimitMode, QueueConfig, RateLimit, ResourceConfig, Scheduler, SubmitRequest};
+use crate::{
+    Error, LimitMode, QueueAction, QueueConfig, RateLimit, ResourceConfig, Scheduler, SubmitRequest,
+};
 
 type TestResult = Result<(), Error>;
 
@@ -126,4 +128,17 @@ fn bad_limits_and_unknown_resources_are_refused() {
     );
     assert!(queue_using(&mut s, "q", "missing").is_err());
     assert!(s.acquire("missing", Instant::now()).is_err());
+}
+
+#[test]
+fn a_paused_queue_asks_for_no_rate_limit_wakeups() -> TestResult {
+    let mut s = scheduler();
+    let t0 = Instant::now();
+    s.configure_resource("r", resource(10, LimitMode::TaskStart))?;
+    queue_using(&mut s, "q", "r")?;
+    fill(&mut s, "q", 5, t0)?;
+    assert!(s.rate_wait("q", t0).is_some());
+    s.control_queue("q", QueueAction::Pause, false, "test", None, t0)?;
+    assert_eq!(s.rate_wait("q", t0), None);
+    Ok(())
 }

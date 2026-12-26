@@ -13,4 +13,7 @@ pub enum Error {
     /// Too much unfinished work is held in memory; send the request again later.
     #[error("overloaded: {0}")]
     Overloaded(String),
+    /// The queue refuses new tasks (it is being drained or was paused with `reject_submits`).
+    #[error("queue {0} does not accept new tasks")]
+    QueueClosed(String),
 }
