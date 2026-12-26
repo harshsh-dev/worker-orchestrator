@@ -56,7 +56,7 @@ curl -X POST localhost:8080/v1/workers/poll -H 'content-type: application/json' 
 Add the SDK to `Cargo.toml`:
 
 ```toml
-wo-sdk = { git = "https://github.com/harshsh-dev/worker-orchestrator", tag = "v0.3.0" }
+wo-sdk = { git = "https://github.com/harshsh-dev/worker-orchestrator", tag = "v0.4.0" }
 ```
 
 This workflow has two blocks; the second one uses the result of the first. Run it with
