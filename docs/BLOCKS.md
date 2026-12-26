@@ -23,7 +23,7 @@ sub-block model".
 
 ## Submitting a task with a plan
 
-`POST /v1/tasks` with a `plan`. `queue`, `priority`, `max_attempts`, `timeout_ms` and `max_duration_ms` are
+`POST /v1/tasks` with a `plan`. `queue`, `priority`, `max_attempts`, `timeout_ms`, `max_duration_ms` and `retry` are
 defaults for the blocks;
 `payload` is the task input that every block receives.
 
@@ -51,7 +51,7 @@ defaults for the blocks;
 
 | Step | Fields |
 | --- | --- |
-| `{"block": {...}}` | `name` (unique in the task, `[A-Za-z0-9-_.]`), optional `queue`, `payload`, `concurrency_key`, `max_attempts`, `priority`, `timeout_ms`, `max_duration_ms` |
+| `{"block": {...}}` | `name` (unique in the task, `[A-Za-z0-9-_.]`), optional `queue`, `payload`, `concurrency_key`, `max_attempts`, `priority`, `timeout_ms`, `max_duration_ms`, `delay_ms`, `retry` ([retry policies](RETRY_POLICY.md)) |
 | `{"sequence": [steps]}` | Children run one after another; the first failure fails the sequence and the rest are skipped |
 | `{"parallel": {...}}` | `steps`; `join`: `"all"` (default), `"any"`, `{"at_least": n}`; `on_failure`: `"fail_fast"` (default) or `"wait_all"` |
 
@@ -137,7 +137,7 @@ its concurrency key, forever. Time limits end that:
 
 - **`timeout_ms`**: the longest one attempt may run, heartbeats or not. Then the attempt fails with
   `timed out: the attempt took longer than timeout_ms (… ms)` and is retried like any error, after the
-  queue's backoff, until `max_attempts` is used up.
+  [retry policy](RETRY_POLICY.md)'s wait, until `max_attempts` is used up.
 - **`max_duration_ms`**: the longest all attempts together may take, counted from the first start. Then the
   execution fails for good. A retry that could only start after this time is not scheduled.
 

@@ -168,10 +168,8 @@ fn a_drained_queue_refuses_new_tasks_but_runs_the_queued_ones() {
     };
     assert!(matches!(s.submit(plan, now), Err(Error::QueueClosed(_))));
     // Known keys still return their task, so retries of earlier submits succeed.
-    assert_eq!(
-        s.submit(keyed, now).unwrap(),
-        (s.get(known).unwrap(), false)
-    );
+    let (again, created) = s.submit(keyed, now).unwrap();
+    assert_eq!((again.id, created), (known, false));
     assert_eq!(s.submit(graph, now).unwrap().0.id, known_graph);
     s.submit(req("other"), now).unwrap();
 

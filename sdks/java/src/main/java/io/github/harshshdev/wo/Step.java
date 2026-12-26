@@ -85,6 +85,11 @@ public sealed class Step {
             return with("concurrency_key", key);
         }
 
+        /** How this block's failed attempts are retried; unset fields come from the task. */
+        public Block retry(RetryPolicy policy) {
+            return with("retry", policy);
+        }
+
         /** How often the block is tried, including the first time. */
         public Block maxAttempts(int attempts) {
             return with("max_attempts", attempts);

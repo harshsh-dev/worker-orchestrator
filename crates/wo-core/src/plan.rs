@@ -98,6 +98,9 @@ pub struct BlockSpec {
     /// Waits this long before the block starts, counted from when it would have started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delay_ms: Option<u64>,
+    /// How this block's failed attempts are retried; unset fields come from the task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<Box<crate::RetryPolicy>>,
 }
 
 /// How many children of a parallel group must succeed.
