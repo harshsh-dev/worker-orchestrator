@@ -181,6 +181,58 @@ and of the workers. The reaper fires timers within about 100 ms of their time:
 `wo_timer_wake_lag_seconds{queue}` shows how late, and `wo_queue_sleeping{queue}` how many are waiting.
 A delay or sleep is at most 365 days.
 
+## Child tasks: dynamic fan-out
+
+A plan is fixed at submit time. When a handler only finds out at run time how much work there is
+(one task per record of an uploaded file, for example), it spawns **child tasks** and waits for them.
+
+```rust
+async fn handle(&self, mut ctx: TaskContext) -> Result<Value, HandlerError> {
+    let rows: Vec<Row> = ctx.sub_block("read", |_| read_file(&ctx.payload)).await?;
+    let children = rows.iter().map(|r| SubmitRequest {
+        queue: "rows".into(),
+        payload: json!(r),
+        ..SubmitRequest::default()
+    }).collect();
+    ctx.spawn("rows", children).await?;          // durable; repeats create nothing twice
+    let group = ctx.await_all("rows").await?;     // the worker is freed while they run
+    if group.outcome == Some(NodeStatus::Failed) { /* a row failed; the rest were cancelled */ }
+    let results = ctx.children("rows").await?;   // each child, with its result
+    Ok(json!({ "rows": group.succeeded }))
+}
+```
+
+- **Children are ordinary tasks**, with or without a plan, in any queue, with their own retries,
+  limits and keys. A child shows `spawned_by` (parent, group, number); the parent shows its `children`
+  groups with counts: `spawned`, `succeeded`, `failed`, `cancelled`, and the join's `outcome`.
+- **Spawn** (`POST /v1/tasks/{id}/spawn`, at most 1,000 children per call; the SDK splits larger
+  lists): children are numbered in their group in spawn order, and their ids derive from
+  (parent, group, number). A child and the group's count are written in one store transaction, so a
+  handler that runs again after a crash, a retry or a wait repeats its spawns and only the missing
+  children are created. Keep what a run spawns the same on every run. A child cannot set an
+  `idempotency_key`.
+- **Await** (`POST /v1/tasks/{id}/await`): `await_all`, `await_any`, `await_at_least(n)` and
+  `on_failure` (`fail_fast`, `wait_all`) work as in a parallel group, over the children spawned so
+  far. The first await closes the group to new children. If the join is decided, the call returns
+  the group and the handler goes on. If not, the lease ends and the execution is `waiting`: it holds
+  no worker or permit, but keeps its concurrency key. When the join is decided it is queued again
+  and the handler runs from the start, without using up an attempt; its spawns and the await then
+  answer from what is recorded. Put work that must not repeat before them into sub-blocks.
+- **Deciding** a join cancels the children still unfinished (`any`, `at_least`, or `fail_fast` after
+  a failure). Decided is final; later ends of children only change the counts.
+- **When the parent ends** (succeeded without waiting, failed or cancelled), its unfinished children are
+  cancelled, unless the group was spawned with `on_parent_close: "abandon"` (`spawn_with` in the
+  SDK). Cancelling a waiting parent ends it at once. Children waiting in the store (see
+  [paging](PAGING.md)) are cancelled when they are loaded.
+- **The tree**: `GET /v1/tasks/{id}/children?group=rows&start=0&limit=100` lists one group's
+  children in order, 1,000 at most per page, with `next` for the next page.
+- **Limits**: 100 groups per execution, 1,000,000 children per group. `max_duration_ms` keeps
+  counting while the parent waits, and is checked when it runs again.
+
+`wo_child_joins_total{queue,outcome}` counts decided joins; children count in the per-queue metrics of
+their queues, and run in the parent's trace. The Rust SDK supports child tasks; the Go, Java and
+Python SDKs do not yet. A server without this feature answers `404` to these calls.
+
 ## Sub-blocks: checkpoints, resume, fencing and idempotency
 
 ```rust
@@ -251,13 +303,13 @@ in [benchmarks](benchmarks.md).
 | `wo_task_graphs_finished_total{state}` | Tasks with a plan reaching a terminal state |
 | `wo_task_graph_total_seconds{state}` | Submit to terminal state for those tasks |
 | `wo_checkpoints_total{queue}` | Sub-block checkpoints recorded |
+| `wo_child_joins_total{queue,outcome}` | Groups of child tasks whose join was decided |
 
 Blocks also count as executions in all the per-queue metrics. Traces: every block runs in the trace of
 the submit call (`execute <queue> <block>` spans), with a `sub-block <name>` span per sub-block.
 
 ## Not built yet
 
-- Dynamic fan-out (one block per item of a list).
 - Append-only checkpoint storage: today a checkpoint rewrites the execution's row, which is fine up to
   hundreds of checkpoints per execution.
 - Passing large results by reference; today every block receives all earlier results inline.

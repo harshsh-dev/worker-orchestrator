@@ -617,6 +617,7 @@ impl AppState {
                 | Event::Requeued { .. }
                 | Event::LeaseExpired { .. }
                 | Event::Woke { .. }
+                | Event::Joined { .. }
                 | Event::QueueControlled { .. } => {
                     wake_pollers = true;
                 }
@@ -624,7 +625,8 @@ impl AppState {
                 | Event::Retrying { .. }
                 | Event::Checkpointed { .. }
                 | Event::TimedOut { .. }
-                | Event::Sleeping { .. } => {}
+                | Event::Sleeping { .. }
+                | Event::Awaiting { .. } => {}
             }
         }
         drop(inner);

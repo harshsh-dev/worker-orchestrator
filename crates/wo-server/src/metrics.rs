@@ -4,7 +4,7 @@ use prometheus::{
     Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
     TextEncoder,
 };
-use wo_core::{Event, QueueStats};
+use wo_core::{Event, NodeStatus, QueueStats};
 
 /// Close enough together for useful quantiles up to 10 minutes: with a large backlog, waits
 /// of one to five minutes are normal.
@@ -42,6 +42,7 @@ pub struct Metrics {
     task_graphs_finished: IntCounterVec,
     task_graph_time: HistogramVec,
     checkpoints: IntCounterVec,
+    joins: IntCounterVec,
     store_writes: IntCounterVec,
     store_write_time: HistogramVec,
     store_batch_size: HistogramVec,
@@ -216,6 +217,12 @@ impl Metrics {
                 "Sub-block checkpoints recorded",
                 &["queue"],
             )?,
+            joins: counter(
+                &r,
+                "child_joins_total",
+                "Groups of child tasks whose join was decided, by outcome",
+                &["queue", "outcome"],
+            )?,
             store_writes: counter(
                 &r,
                 "store_writes_total",
@@ -264,7 +271,18 @@ impl Metrics {
                 .wake_lag
                 .with_label_values(&[queue.as_str()])
                 .observe(lag.as_secs_f64()),
-            Event::Sleeping { .. } => {}
+            Event::Sleeping { .. } | Event::Awaiting { .. } => {}
+            Event::Joined { queue, outcome, .. } => self
+                .joins
+                .with_label_values(&[
+                    queue.as_str(),
+                    match outcome {
+                        NodeStatus::Succeeded => "succeeded",
+                        NodeStatus::Failed => "failed",
+                        NodeStatus::Running => "running",
+                    },
+                ])
+                .inc(),
             Event::QueueControlled { queue, action, .. } => self
                 .queue_controls
                 .with_label_values(&[queue.as_str(), action.as_str()])

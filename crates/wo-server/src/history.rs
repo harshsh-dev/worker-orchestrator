@@ -89,6 +89,28 @@ pub fn log(event: &Event) {
                 "the activity sleeps; no worker is held"
             );
         }
+        Event::Awaiting { run, queue, group } => activity!(
+            info,
+            run,
+            queue,
+            "waiting_for_children",
+            group = %group,
+            "the activity waits for its children; no worker is held"
+        ),
+        Event::Joined {
+            run,
+            queue,
+            group,
+            outcome,
+        } => activity!(
+            info,
+            run,
+            queue,
+            "children_joined",
+            group = %group,
+            outcome = ?outcome,
+            "the join of its children is decided; the activity is queued"
+        ),
         Event::Woke { run, queue, lag } => {
             let lag_ms = lag.as_millis() as u64;
             activity!(

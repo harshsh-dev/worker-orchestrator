@@ -754,3 +754,84 @@ async fn a_retried_write_stores_an_audit_entry_once() {
     store.apply(&[again]).await.unwrap();
     assert_eq!(store.audit_log(query).await.unwrap().len(), 2);
 }
+
+/// A parent's groups of children and each child's link survive a restart, and a parent that
+/// was woken after waiting for its children (queued again, attempt back to 0) is never
+/// mistaken for a task that has not started: paging keeps it in memory.
+#[tokio::test]
+async fn children_and_their_parent_survive_a_restart() {
+    let Some(store) = fresh_store().await else {
+        eprintln!("DATABASE_URL not set; skipping");
+        return;
+    };
+    let now = Instant::now();
+    let mut s = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
+    s.configure_queue(
+        "q",
+        QueueConfig {
+            lease_ms: 60_000,
+            ..QueueConfig::default()
+        },
+    )
+    .unwrap();
+    s.enable_paging(1);
+    let parent = s.submit(req(None), now).unwrap().0.id;
+    let p = s.poll("q", 1, now).pop().unwrap();
+    let ack = s
+        .spawn(
+            parent,
+            wo_core::SpawnRequest {
+                lease_token: p.lease_token,
+                group: "rows".into(),
+                start: 0,
+                children: vec![req(None), req(None), req(None)],
+                on_parent_close: wo_core::ParentClose::Abandon,
+            },
+            now,
+        )
+        .unwrap();
+    s.await_children(
+        parent,
+        p.lease_token,
+        "rows",
+        wo_core::Join::AtLeast(1),
+        wo_core::OnFailure::FailFast,
+        now,
+    )
+    .unwrap();
+    store.apply(&coalesce(s.drain_changes())).await.unwrap();
+
+    // A child in memory succeeds: the join is met and the parent is queued again.
+    let child = s.poll("q", 1, now).pop().unwrap();
+    s.complete(
+        child.id,
+        child.lease_token,
+        Outcome::Success { result: json!(1) },
+        now,
+    )
+    .unwrap();
+    assert_eq!(s.get(parent).unwrap().state, TaskState::Queued);
+    store.apply(&coalesce(s.drain_changes())).await.unwrap();
+
+    let snap = store.load_paged().await.unwrap();
+    let rec = snap.tasks.iter().find(|r| r.id == parent).unwrap();
+    assert_eq!((rec.state, rec.attempt), (TaskState::Queued, 0));
+    let g = &rec.children[0];
+    assert_eq!((g.name.as_str(), g.spawned, g.succeeded), ("rows", 3, 1));
+    assert_eq!(g.outcome, Some(wo_core::NodeStatus::Succeeded));
+    assert_eq!(g.on_parent_close, wo_core::ParentClose::Abandon);
+    let linked = snap.tasks.iter().find(|r| r.id == child.id).unwrap();
+    let link = linked.spawned_by.as_ref().unwrap();
+    assert_eq!(
+        (link.parent, link.index),
+        (
+            parent,
+            ack.ids.iter().position(|i| *i == child.id).unwrap() as u32
+        )
+    );
+    // A child still waiting in the store keeps its link.
+    let Some(wo_core::Stored::Task(other)) = store.fetch(ack.ids[2]).await.unwrap() else {
+        panic!("child missing");
+    };
+    assert_eq!(other.spawned_by.unwrap().group, "rows");
+}

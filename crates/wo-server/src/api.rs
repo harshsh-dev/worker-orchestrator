@@ -48,6 +48,12 @@ pub fn router_with_token(state: Arc<AppState>, token: Option<String>) -> Router 
         .route("/v1/tasks/{id}/complete", post(complete))
         .route("/v1/tasks/{id}/checkpoint", post(checkpoint))
         .route("/v1/tasks/{id}/sleep", post(sleep))
+        .route(
+            "/v1/tasks/{id}/spawn",
+            post(spawn).layer(axum::extract::DefaultBodyLimit::max(BATCH_BODY_LIMIT)),
+        )
+        .route("/v1/tasks/{id}/await", post(await_children))
+        .route("/v1/tasks/{id}/children", get(children))
         .route("/v1/tasks/{id}/replay", post(replay))
         .route("/v1/tasks/{id}/lineage", get(lineage))
         .route("/v1/queues/{name}/failed", get(list_failed))
@@ -1054,6 +1060,89 @@ async fn sleep(
         })
         .await??;
     Ok(Json(ack))
+}
+
+/// Starts child tasks of a running execution. Answers only after they are durable, so the
+/// handler can move on and a repeat after a crash finds them.
+async fn spawn(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<TaskId>,
+    Json(body): Json<wo_core::SpawnRequest>,
+) -> ApiResult<Json<wo_core::SpawnAck>> {
+    let ack = st
+        .run_durable(|inner, now| inner.sched.spawn(id, body, now))
+        .await??;
+    Ok(Json(ack))
+}
+
+/// Waits for a group of children. Answers after the wait is durable: with the group's
+/// outcome if its join is decided, else the execution's lease has ended.
+async fn await_children(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<TaskId>,
+    Json(body): Json<wo_core::AwaitRequest>,
+) -> ApiResult<Json<wo_core::AwaitAck>> {
+    let ack = st
+        .run_durable(|inner, now| {
+            inner.sched.await_children(
+                id,
+                body.lease_token,
+                &body.group,
+                body.join,
+                body.on_failure,
+                now,
+            )
+        })
+        .await??;
+    Ok(Json(ack))
+}
+
+/// Default and largest page of `GET /v1/tasks/{id}/children`.
+const CHILDREN_PAGE: u32 = 100;
+const MAX_CHILDREN_PAGE: u32 = 1_000;
+
+#[derive(Deserialize)]
+struct ChildrenQuery {
+    group: String,
+    /// Number of the first child to list.
+    #[serde(default)]
+    start: u32,
+    limit: Option<u32>,
+}
+
+/// Lists the children of one group of an execution, in the order they were spawned.
+async fn children(
+    State(st): State<Arc<AppState>>,
+    Path(id): Path<TaskId>,
+    Query(q): Query<ChildrenQuery>,
+) -> ApiResult<Json<wo_core::ChildrenPage>> {
+    let limit = q.limit.unwrap_or(CHILDREN_PAGE).clamp(1, MAX_CHILDREN_PAGE);
+    let group = match st.run(|inner, _| inner.sched.child_group(id, &q.group)) {
+        Some(g) => g,
+        None => st
+            .stored_view(id)
+            .await?
+            .and_then(|v| v.children.into_iter().find(|g| g.name == q.group))
+            .ok_or(ApiError::Domain(Error::NotFound(id)))?,
+    };
+    let end = q.start.saturating_add(limit).min(group.spawned);
+    let ids: Vec<TaskId> = (q.start..end)
+        .map(|i| wo_core::child_id_of(id, &q.group, i))
+        .collect();
+    let in_memory = st.run(|inner, _| ids.iter().map(|c| inner.sched.get(*c)).collect::<Vec<_>>());
+    let mut children = Vec::with_capacity(ids.len());
+    for (child, view) in ids.iter().zip(in_memory) {
+        match view {
+            Some(v) => children.push(v),
+            // Waiting in the store, or removed after its retention.
+            None => children.extend(st.stored_view(*child).await?),
+        }
+    }
+    Ok(Json(wo_core::ChildrenPage {
+        next: (end < group.spawned).then_some(end),
+        group,
+        children,
+    }))
 }
 
 #[derive(Deserialize)]

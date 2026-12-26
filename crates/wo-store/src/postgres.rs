@@ -107,6 +107,7 @@ fn parse_state(s: &str) -> Option<TaskState> {
         "running" => TaskState::Running,
         "retry_wait" => TaskState::RetryWait,
         "sleeping" => TaskState::Sleeping,
+        "waiting" => TaskState::Waiting,
         "succeeded" => TaskState::Succeeded,
         "failed" => TaskState::Failed,
         "cancelled" => TaskState::Cancelled,
@@ -167,6 +168,13 @@ fn record_from_row(row: &PgRow) -> Result<TaskRecord, StoreError> {
         retry: row
             .try_get::<Option<Json<wo_core::RetryPolicy>>, _>("retry")?
             .map(|j| j.0),
+        spawned_by: row
+            .try_get::<Option<Json<wo_core::SpawnedBy>>, _>("spawned_by")?
+            .map(|j| j.0),
+        children: row
+            .try_get::<Option<Json<Vec<wo_core::ChildGroup>>>, _>("children")?
+            .map(|j| j.0)
+            .unwrap_or_default(),
     })
 }
 
@@ -200,6 +208,8 @@ struct Columns {
     timeouts: Vec<Option<String>>,
     wake_at_ms: Vec<Option<i64>>,
     retry: Vec<Option<String>>,
+    spawned_by: Vec<Option<String>>,
+    children: Vec<Option<String>>,
     /// For new rows only: held in memory.
     resident: Vec<bool>,
 }
@@ -247,6 +257,16 @@ impl Columns {
         self.wake_at_ms.push(r.wake_at_ms.map(i64_of));
         self.retry
             .push(r.retry.as_ref().and_then(|p| serde_json::to_string(p).ok()));
+        self.spawned_by.push(
+            r.spawned_by
+                .as_ref()
+                .and_then(|l| serde_json::to_string(l).ok()),
+        );
+        self.children.push(
+            (!r.children.is_empty())
+                .then(|| serde_json::to_string(&r.children).ok())
+                .flatten(),
+        );
     }
 }
 
@@ -255,22 +275,23 @@ INSERT INTO wo_tasks (
     id, queue, state, payload, concurrency_key, idempotency_key, priority, attempt, max_attempts,
     seq, created_at_ms, start_deadline_ms, retry_at_ms, lease_token, lease_expires_ms,
     cancel_requested, result, error, trace_context, finished_at_ms, parent_id, block, checkpoints,
-    idempotency_ttl_ms, timeouts, wake_at_ms, resident, retry, updated_at)
+    idempotency_ttl_ms, timeouts, wake_at_ms, resident, retry, spawned_by, children, updated_at)
 SELECT id, queue, state, payload::jsonb, concurrency_key, idempotency_key, priority, attempt,
     max_attempts, seq, created_at_ms, start_deadline_ms, retry_at_ms, lease_token, lease_expires_ms,
     cancel_requested, result::jsonb, error, trace_context, finished_at_ms, parent_id, block,
     checkpoints::jsonb, idempotency_ttl_ms, timeouts::jsonb, wake_at_ms, resident, retry::jsonb,
-    now()
+    spawned_by::jsonb, children::jsonb, now()
 FROM UNNEST(
     $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::smallint[],
     $8::int[], $9::int[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[],
     $14::bigint[], $15::bigint[], $16::bool[], $17::text[], $18::text[], $19::text[], $20::bigint[],
     $21::uuid[], $22::text[], $23::text[], $24::bigint[], $25::text[],
-    $26::bigint[], $27::bool[], $28::text[]
+    $26::bigint[], $27::bool[], $28::text[], $29::text[], $30::text[]
 ) AS u(id, queue, state, payload, concurrency_key, idempotency_key, priority, attempt,
     max_attempts, seq, created_at_ms, start_deadline_ms, retry_at_ms, lease_token,
     lease_expires_ms, cancel_requested, result, error, trace_context, finished_at_ms,
-    parent_id, block, checkpoints, idempotency_ttl_ms, timeouts, wake_at_ms, resident, retry)
+    parent_id, block, checkpoints, idempotency_ttl_ms, timeouts, wake_at_ms, resident, retry,
+    spawned_by, children)
 ON CONFLICT (id) DO UPDATE SET
     state = EXCLUDED.state,
     attempt = EXCLUDED.attempt,
@@ -285,6 +306,7 @@ ON CONFLICT (id) DO UPDATE SET
     checkpoints = EXCLUDED.checkpoints,
     timeouts = EXCLUDED.timeouts,
     wake_at_ms = EXCLUDED.wake_at_ms,
+    children = EXCLUDED.children,
     updated_at = now()
 ";
 
@@ -421,7 +443,9 @@ impl GraphColumns {
 }
 
 /// Waiting tasks that have not started: those that paging moves between memory and store.
-const WAITING_TASK: &str = "state = 'queued' AND parent_id IS NULL AND attempt = 0";
+/// A task with children has run, even when its attempt number is back to 0 after a wait.
+const WAITING_TASK: &str =
+    "state = 'queued' AND parent_id IS NULL AND attempt = 0 AND children IS NULL";
 
 /// Marks the next waiting tasks of a queue as in memory and returns them. A task with a
 /// concurrency key comes only while fewer than `max_per_key` earlier tasks of its key wait.
@@ -658,6 +682,8 @@ impl Store for PgStore {
                 .bind(&cols.wake_at_ms)
                 .bind(&cols.resident)
                 .bind(&cols.retry)
+                .bind(&cols.spawned_by)
+                .bind(&cols.children)
                 .execute(&mut *tx)
                 .await?;
         }

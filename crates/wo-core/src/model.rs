@@ -22,6 +22,9 @@ pub enum TaskState {
     /// Waiting for a timer: a delayed start (`delay_ms`) or a durable sleep of its handler.
     /// Holds no worker, lease or permit.
     Sleeping,
+    /// Waiting for child tasks it spawned (see `Scheduler::await_children`). Holds no
+    /// worker, lease or permit.
+    Waiting,
     Succeeded,
     /// Failed permanently (non-retryable error, or attempts exhausted). Dead-lettered.
     Failed,
@@ -44,6 +47,7 @@ impl TaskState {
             TaskState::Running => "running",
             TaskState::RetryWait => "retry_wait",
             TaskState::Sleeping => "sleeping",
+            TaskState::Waiting => "waiting",
             TaskState::Succeeded => "succeeded",
             TaskState::Failed => "failed",
             TaskState::Cancelled => "cancelled",
@@ -323,6 +327,12 @@ pub struct TaskView {
     /// Milliseconds since the Unix epoch. Set on archived tasks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at_ms: Option<u64>,
+    /// For a child task: the execution that spawned it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawned_by: Option<SpawnedBy>,
+    /// For an execution that spawned child tasks: its groups of children.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<ChildGroup>,
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
@@ -370,6 +380,8 @@ impl KeyRecord {
             retry: None,
             next_retry_at_ms: None,
             finished_at_ms: Some(self.finished_at_ms),
+            spawned_by: None,
+            children: Vec::new(),
         }
     }
 }
@@ -542,6 +554,174 @@ pub struct TaskRecord {
     /// When a sleeping execution wakes up.
     #[serde(default)]
     pub wake_at_ms: Option<u64>,
+    /// For a child task: the execution that spawned it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawned_by: Option<SpawnedBy>,
+    /// For an execution that spawned child tasks: its groups of children.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<ChildGroup>,
+}
+
+/// Most children one spawn call may create. A larger fan-out is sent in several calls,
+/// each its own store transaction.
+pub const MAX_SPAWN_BATCH: usize = 1_000;
+/// Most children in one group.
+pub const MAX_GROUP_CHILDREN: u32 = 1_000_000;
+/// Most groups of children one execution may spawn.
+pub const MAX_CHILD_GROUPS: usize = 100;
+
+/// What happens to unfinished children when the execution that spawned them ends, however
+/// it ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParentClose {
+    /// Cancel them.
+    #[default]
+    Cancel,
+    /// Let them run to their end.
+    Abandon,
+}
+
+/// A running execution asks to start child tasks in group `group`. Children are numbered
+/// in the order they are spawned, from 0; `start` is the number of the first one here. A
+/// call is idempotent: children whose number the group already has are not created again,
+/// so a handler that runs again after a crash can repeat its spawns.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpawnRequest {
+    pub lease_token: u64,
+    pub group: String,
+    #[serde(default)]
+    pub start: u32,
+    /// Ordinary submits, with or without a plan. They may not set an `idempotency_key`.
+    pub children: Vec<SubmitRequest>,
+    /// Set by the first spawn of the group; later ones must agree.
+    #[serde(default)]
+    pub on_parent_close: ParentClose,
+}
+
+/// Answer to a spawn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnAck {
+    /// The ids of the children of the request, in order.
+    pub ids: Vec<TaskId>,
+    /// Children in the group so far.
+    pub spawned: u32,
+    pub cancel_requested: bool,
+}
+
+/// A running execution waits for a group of its children.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AwaitRequest {
+    pub lease_token: u64,
+    pub group: String,
+    /// How many children must succeed; `at_least` counts the children spawned so far.
+    #[serde(default)]
+    pub join: crate::plan::Join,
+    #[serde(default)]
+    pub on_failure: crate::plan::OnFailure,
+}
+
+/// Answer to an await.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwaitAck {
+    /// The group, with `outcome` set if its join is decided: the handler then goes on.
+    /// Otherwise the execution's lease has ended: it waits, or it ended (it was cancelled).
+    pub group: ChildGroup,
+}
+
+/// A page of the children of one group (`GET /v1/tasks/{id}/children`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChildrenPage {
+    pub group: ChildGroup,
+    /// Children in number order. One removed after its retention is left out.
+    pub children: Vec<TaskView>,
+    /// `start` of the next page, if there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<u32>,
+}
+
+/// Link from a child task to the execution that spawned it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnedBy {
+    pub parent: TaskId,
+    pub group: String,
+    /// Number of the child in its group, from 0.
+    pub index: u32,
+    #[serde(default)]
+    pub on_parent_close: ParentClose,
+}
+
+/// A group of child tasks of one execution, and how far they got. Counts only grow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildGroup {
+    pub name: String,
+    /// Children created so far.
+    pub spawned: u32,
+    pub succeeded: u32,
+    /// Failed or expired.
+    pub failed: u32,
+    pub cancelled: u32,
+    #[serde(default)]
+    pub on_parent_close: ParentClose,
+    /// Set by the first await: from then on the group takes no new children.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub join: Option<crate::plan::Join>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_failure: Option<crate::plan::OnFailure>,
+    /// Set once the join is decided. Final: later ends of children only change the counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<NodeStatus>,
+}
+
+impl ChildGroup {
+    pub fn new(name: String, on_parent_close: ParentClose) -> Self {
+        Self {
+            name,
+            spawned: 0,
+            succeeded: 0,
+            failed: 0,
+            cancelled: 0,
+            on_parent_close,
+            join: None,
+            on_failure: None,
+            outcome: None,
+        }
+    }
+
+    /// Children that have ended.
+    pub fn finished(&self) -> u32 {
+        self.succeeded
+            .saturating_add(self.failed)
+            .saturating_add(self.cancelled)
+    }
+
+    /// True while a child has not ended.
+    pub fn has_unfinished(&self) -> bool {
+        self.finished() < self.spawned
+    }
+
+    /// The join's outcome from the counts, if it is decided. `None` before the first await.
+    pub fn evaluate(&self) -> Option<NodeStatus> {
+        use crate::plan::{Join, OnFailure};
+        let n = self.spawned;
+        let need = match self.join? {
+            Join::All => n,
+            Join::Any => 1,
+            Join::AtLeast(k) => k,
+        };
+        let bad = self.failed.saturating_add(self.cancelled);
+        if self.succeeded >= need {
+            Some(NodeStatus::Succeeded)
+        } else if bad > n.saturating_sub(need) {
+            match self.on_failure.unwrap_or_default() {
+                OnFailure::FailFast => Some(NodeStatus::Failed),
+                OnFailure::WaitAll if !self.has_unfinished() => Some(NodeStatus::Failed),
+                OnFailure::WaitAll => None,
+            }
+        } else {
+            None
+        }
+    }
 }
 
 /// Time limits of an execution and their current deadlines. Durations in milliseconds,
@@ -621,6 +801,9 @@ pub struct GraphRecord {
     pub block_errors: Vec<Option<String>>,
     /// Decided outcome per plan node (see `plan::Graph`).
     pub decided: Vec<Option<NodeStatus>>,
+    /// For a child task: the execution that spawned it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawned_by: Option<SpawnedBy>,
 }
 
 /// A state change the scheduler asks the store to persist. Applied in order.
