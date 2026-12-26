@@ -22,6 +22,8 @@ mod graph_tests;
 #[cfg(test)]
 mod paging_tests;
 #[cfg(test)]
+mod property_tests;
+#[cfg(test)]
 mod queue_control_tests;
 #[cfg(test)]
 mod rate_tests;

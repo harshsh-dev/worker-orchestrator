@@ -81,7 +81,7 @@ async fn run_one(payload: &str, failures: u32, applied: bool) -> (TaskView, u32)
         failures: Mutex::new(failures),
         applied,
     };
-    let client = serve(AppState::in_memory(scheduler()), o).await;
+    let client = serve(AppState::in_memory(scheduler()).unwrap(), o).await;
     let runs = Arc::new(AtomicU32::new(0));
     let work = Arc::new(Work {
         runs: Arc::clone(&runs),
@@ -154,7 +154,7 @@ async fn unstorable_input_does_not_block_the_store() {
         failures: Mutex::new(0),
         applied: false,
     };
-    let client = serve(AppState::with_store(scheduler(), store), o).await;
+    let client = serve(AppState::with_store(scheduler(), store).unwrap(), o).await;
     // Random, so PostgreSQL cannot compress it to fit its index.
     let key = |len: usize| {
         let mut k = String::new();
@@ -181,7 +181,7 @@ async fn unstorable_input_does_not_block_the_store() {
 #[tokio::test]
 async fn with_a_token_only_its_holders_can_use_the_api() {
     let sched = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
-    let app = api::router_with_token(AppState::in_memory(sched), Some("s3cret".into()));
+    let app = api::router_with_token(AppState::in_memory(sched).unwrap(), Some("s3cret".into()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -214,7 +214,7 @@ async fn with_a_token_only_its_holders_can_use_the_api() {
 #[tokio::test]
 async fn polling_made_up_queues_adds_no_metrics() {
     let sched = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
-    let st = AppState::in_memory(sched);
+    let st = AppState::in_memory(sched).unwrap();
     let app = api::router(std::sync::Arc::clone(&st));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1/workers/poll", listener.local_addr().unwrap());

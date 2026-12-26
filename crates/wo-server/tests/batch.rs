@@ -50,7 +50,7 @@ async fn on_postgres(url: &str) -> (String, Arc<AppState>) {
         Instant::now(),
     )
     .unwrap();
-    let state = AppState::with_store(sched, store);
+    let state = AppState::with_store(sched, store).unwrap();
     (serve(Arc::clone(&state)).await, state)
 }
 
@@ -137,7 +137,7 @@ async fn each_task_of_a_batch_has_its_own_result() {
 async fn limits_and_refusals() {
     let mut sched = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
     sched.limit_unfinished(3);
-    let base = serve(AppState::in_memory(sched)).await;
+    let base = serve(AppState::in_memory(sched).unwrap()).await;
     assert_eq!(post(&base, json!({"tasks": []})).await.0, 400);
     let too_many: Vec<_> = (0..1_001)
         .map(|i| json!({"queue": "q", "payload": i}))
@@ -162,10 +162,13 @@ async fn limits_and_refusals() {
 
 #[tokio::test]
 async fn the_sdk_splits_large_batches_and_keeps_order() {
-    let base = serve(AppState::in_memory(Scheduler::new(
-        QueueConfig::default(),
-        Duration::from_secs(60),
-    )))
+    let base = serve(
+        AppState::in_memory(Scheduler::new(
+            QueueConfig::default(),
+            Duration::from_secs(60),
+        ))
+        .unwrap(),
+    )
     .await;
     let client = Client::new(&base).unwrap();
     client

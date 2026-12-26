@@ -713,3 +713,77 @@ async fn rate_limits_survive_a_restart() -> Result<(), Box<dyn std::error::Error
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn a_write_stuck_on_a_lock_fails_after_the_write_timeout() {
+    let Some(store) = fresh_store().await else {
+        eprintln!("DATABASE_URL not set; skipping");
+        return;
+    };
+    let store = store.write_timeout(Duration::from_millis(300));
+    let queue = |max_running| wo_core::Change::UpsertQueue {
+        name: "q".into(),
+        config: QueueConfig {
+            max_running,
+            ..QueueConfig::default()
+        },
+    };
+    store.apply(&[queue(1)]).await.unwrap();
+
+    // Another session holds the queue's row.
+    let mut other = store.pool().acquire().await.unwrap();
+    sqlx::query("BEGIN").execute(&mut *other).await.unwrap();
+    sqlx::query("SELECT 1 FROM wo_queues WHERE name = 'q' FOR UPDATE")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+
+    // The writer gives up instead of waiting for ever, and can retry.
+    let started = Instant::now();
+    let stuck = tokio::time::timeout(Duration::from_secs(10), store.apply(&[queue(2)])).await;
+    let err = stuck.expect("the write hung").unwrap_err();
+    assert!(matches!(err, StoreError::Database(_)), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    sqlx::query("ROLLBACK").execute(&mut *other).await.unwrap();
+    drop(other);
+    store.apply(&[queue(2)]).await.unwrap();
+    let snap = store.load().await.unwrap();
+    assert_eq!(snap.queues[0].1.max_running, 2);
+}
+
+#[tokio::test]
+async fn a_retried_write_stores_an_audit_entry_once() {
+    let Some(store) = fresh_store().await else {
+        eprintln!("DATABASE_URL not set; skipping");
+        return;
+    };
+    let entry = wo_core::AuditEntry {
+        entry_id: uuid::Uuid::new_v4(),
+        at_ms: 1,
+        actor: "ops".into(),
+        action: wo_core::QueueAction::Pause,
+        queue: "q".into(),
+        reason: None,
+        paused: true,
+        reject_submits: false,
+    };
+    let batch = [wo_core::Change::Audit(Box::new(entry.clone()))];
+    // The first commit's answer was lost, so the writer sends the batch again.
+    store.apply(&batch).await.unwrap();
+    store.apply(&batch).await.unwrap();
+    let query = wo_store::AuditQuery {
+        queue: None,
+        before: None,
+        limit: 10,
+    };
+    assert_eq!(store.audit_log(query.clone()).await.unwrap().len(), 1);
+
+    // Another action, even an identical one, is its own entry.
+    let again = wo_core::Change::Audit(Box::new(wo_core::AuditEntry {
+        entry_id: uuid::Uuid::new_v4(),
+        ..entry
+    }));
+    store.apply(&[again]).await.unwrap();
+    assert_eq!(store.audit_log(query).await.unwrap().len(), 2);
+}

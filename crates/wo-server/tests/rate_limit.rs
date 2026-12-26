@@ -61,7 +61,7 @@ fn resource(rate_per_sec: u32, mode: LimitMode) -> ResourceConfig {
 /// Runs `tasks` tasks; returns the calls per second the downstream system saw.
 async fn measure(mode: LimitMode, tasks: u64, max_delay_ms: u64) -> Result<f64, Box<dyn Error>> {
     let sched = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
-    let st = AppState::in_memory(sched);
+    let st = AppState::in_memory(sched)?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let client = Client::new(format!("http://{}", listener.local_addr()?))?;
     let app = api::router(st);

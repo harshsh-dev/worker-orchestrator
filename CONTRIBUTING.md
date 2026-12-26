@@ -54,6 +54,15 @@ docker run -d --name wo-pg -e POSTGRES_PASSWORD=wo -p 5432:5432 postgres:17
 DATABASE_URL=postgres://postgres:wo@127.0.0.1:5432/postgres cargo test --workspace --locked
 ```
 
+Write the test first and see it fail for the reason you expect, then make it pass. Wait for a
+condition (a channel, a status), not a fixed sleep: fixed sleeps make tests slow and flaky.
+Code that takes client input (plans, policies) also has property tests in
+`crates/wo-core/src/property_tests.rs`; run more cases with `PROPTEST_CASES=5000`.
+For a change to critical logic, `cargo mutants --in-diff <diff>` shows changes the tests miss.
+
+Production code must not panic: clippy denies `unwrap`, `expect`, `panic!`, `unreachable!`, `todo!`
+and `unimplemented!` outside tests. Return an error instead.
+
 Changes to an SDK also run that SDK's tests against a local server (see `sdks/README.md`).
 For coverage, `cargo llvm-cov --workspace` shows what your tests reach. New code should be
 covered almost completely.

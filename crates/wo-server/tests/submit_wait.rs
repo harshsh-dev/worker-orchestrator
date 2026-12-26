@@ -12,7 +12,8 @@ async fn server() -> String {
     let st = AppState::in_memory(Scheduler::new(
         QueueConfig::default(),
         Duration::from_secs(60),
-    ));
+    ))
+    .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, api::router(st)).await.unwrap() });

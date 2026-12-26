@@ -47,196 +47,187 @@ pub struct Metrics {
     store_batch_size: HistogramVec,
 }
 
-fn counter(registry: &Registry, name: &str, help: &str, labels: &[&str]) -> IntCounterVec {
-    let c = IntCounterVec::new(Opts::new(name, help), labels)
-        .unwrap_or_else(|e| panic!("invalid metric {name}: {e}"));
-    registry
-        .register(Box::new(c.clone()))
-        .unwrap_or_else(|e| panic!("cannot register {name}: {e}"));
-    c
+fn counter(
+    registry: &Registry,
+    name: &str,
+    help: &str,
+    labels: &[&str],
+) -> Result<IntCounterVec, prometheus::Error> {
+    let c = IntCounterVec::new(Opts::new(name, help), labels)?;
+    registry.register(Box::new(c.clone()))?;
+    Ok(c)
 }
 
-fn gauge(registry: &Registry, name: &str, help: &str) -> IntGaugeVec {
-    let g = IntGaugeVec::new(Opts::new(name, help), &["queue"])
-        .unwrap_or_else(|e| panic!("invalid metric {name}: {e}"));
-    registry
-        .register(Box::new(g.clone()))
-        .unwrap_or_else(|e| panic!("cannot register {name}: {e}"));
-    g
+fn gauge(registry: &Registry, name: &str, help: &str) -> Result<IntGaugeVec, prometheus::Error> {
+    let g = IntGaugeVec::new(Opts::new(name, help), &["queue"])?;
+    registry.register(Box::new(g.clone()))?;
+    Ok(g)
 }
 
-fn histogram(registry: &Registry, name: &str, help: &str, labels: &[&str]) -> HistogramVec {
+fn histogram(
+    registry: &Registry,
+    name: &str,
+    help: &str,
+    labels: &[&str],
+) -> Result<HistogramVec, prometheus::Error> {
     let h = HistogramVec::new(
         HistogramOpts::new(name, help).buckets(LATENCY_BUCKETS.to_vec()),
         labels,
-    )
-    .unwrap_or_else(|e| panic!("invalid metric {name}: {e}"));
-    registry
-        .register(Box::new(h.clone()))
-        .unwrap_or_else(|e| panic!("cannot register {name}: {e}"));
-    h
-}
-
-impl Default for Metrics {
-    fn default() -> Self {
-        Self::new()
-    }
+    )?;
+    registry.register(Box::new(h.clone()))?;
+    Ok(h)
 }
 
 impl Metrics {
-    pub fn new() -> Self {
-        let r = Registry::new_custom(Some("wo".into()), None)
-            .unwrap_or_else(|e| panic!("cannot create registry: {e}"));
+    /// Fails only if a metric is malformed, which the tests rule out for these fixed names.
+    pub fn new() -> Result<Self, prometheus::Error> {
+        let r = Registry::new_custom(Some("wo".into()), None)?;
         let tasks_in_memory = IntGauge::new(
             "tasks_in_memory",
             "Tasks held by the scheduler, including finished ones within retention",
-        )
-        .unwrap_or_else(|e| panic!("invalid metric: {e}"));
-        r.register(Box::new(tasks_in_memory.clone()))
-            .unwrap_or_else(|e| panic!("cannot register: {e}"));
+        )?;
+        r.register(Box::new(tasks_in_memory.clone()))?;
         let leader = IntGauge::new(
             "leader",
             "1 while this orchestrator leads and serves; 0 as a standby or with a lapsed lease",
-        )
-        .unwrap_or_else(|e| panic!("invalid metric: {e}"));
-        r.register(Box::new(leader.clone()))
-            .unwrap_or_else(|e| panic!("cannot register: {e}"));
-        Self {
+        )?;
+        r.register(Box::new(leader.clone()))?;
+        Ok(Self {
             leader,
-            submitted: counter(&r, "tasks_submitted_total", "Tasks accepted", &["queue"]),
+            submitted: counter(&r, "tasks_submitted_total", "Tasks accepted", &["queue"])?,
             started: counter(
                 &r,
                 "tasks_started_total",
                 "Executions leased to workers",
                 &["queue"],
-            ),
+            )?,
             finished: counter(
                 &r,
                 "tasks_finished_total",
                 "Tasks reaching a terminal state",
                 &["queue", "state"],
-            ),
+            )?,
             retried: counter(
                 &r,
                 "tasks_retried_total",
                 "Executions scheduled for retry",
                 &["queue"],
-            ),
+            )?,
             lease_expired: counter(
                 &r,
                 "lease_expired_total",
                 "Leases that expired without completion",
                 &["queue"],
-            ),
+            )?,
             timeouts: counter(
                 &r,
                 "task_timeouts_total",
                 "Executions out of time, by block (the queue for a task without a plan): \
                  kind=attempt (timeout_ms) or total (max_duration_ms)",
                 &["queue", "block", "kind"],
-            ),
+            )?,
             polls: counter(
                 &r,
                 "worker_polls_total",
                 "Worker poll requests",
                 &["queue", "result"],
-            ),
+            )?,
             queue_wait: histogram(
                 &r,
                 "task_queue_wait_seconds",
                 "Time from ready to started",
                 &["queue"],
-            ),
+            )?,
             run_time: histogram(
                 &r,
                 "task_run_seconds",
                 "Time of the last execution attempt",
                 &["queue", "state"],
-            ),
+            )?,
             total_time: histogram(
                 &r,
                 "task_total_seconds",
                 "Time from submit to terminal state",
                 &["queue", "state"],
-            ),
-            running: gauge(&r, "queue_running", "Executions running now"),
-            max_running: gauge(&r, "queue_max_running", "Concurrency limit of the queue"),
-            ready: gauge(&r, "queue_ready", "Tasks ready and waiting for a permit"),
+            )?,
+            running: gauge(&r, "queue_running", "Executions running now")?,
+            max_running: gauge(&r, "queue_max_running", "Concurrency limit of the queue")?,
+            ready: gauge(&r, "queue_ready", "Tasks ready and waiting for a permit")?,
             key_blocked: gauge(
                 &r,
                 "queue_key_blocked",
                 "Tasks waiting behind their concurrency key",
-            ),
-            retry_wait: gauge(&r, "queue_retry_wait", "Tasks waiting for retry backoff"),
+            )?,
+            retry_wait: gauge(&r, "queue_retry_wait", "Tasks waiting for retry backoff")?,
             sleeping: gauge(
                 &r,
                 "queue_sleeping",
                 "Executions and tasks waiting for a timer (delay_ms or sleep), holding no worker",
-            ),
+            )?,
             paged: gauge(
                 &r,
                 "queue_paged",
                 "Tasks waiting in PostgreSQL, not in memory, until those ahead of them start",
-            ),
+            )?,
             paused: gauge(
                 &r,
                 "queue_paused",
                 "1 while the queue is paused: no new leases",
-            ),
+            )?,
             rejecting: gauge(
                 &r,
                 "queue_rejecting_submits",
                 "1 while the queue refuses new tasks (drain, or pause with reject_submits)",
-            ),
+            )?,
             queue_controls: counter(
                 &r,
                 "queue_controls_total",
                 "Operator actions on queues; each also has an audit entry",
                 &["queue", "action"],
-            ),
+            )?,
             paged_in: counter(
                 &r,
                 "paged_in_total",
                 "Waiting tasks loaded from PostgreSQL into memory",
                 &["queue"],
-            ),
+            )?,
             wake_lag: histogram(
                 &r,
                 "timer_wake_lag_seconds",
                 "How late timers fire after their due time (delay_ms and sleep)",
                 &["queue"],
-            ),
+            )?,
             tasks_in_memory,
             task_graphs_finished: counter(
                 &r,
                 "task_graphs_finished_total",
                 "Multi-block tasks reaching a terminal state",
                 &["state"],
-            ),
+            )?,
             task_graph_time: histogram(
                 &r,
                 "task_graph_total_seconds",
                 "Time from submit to terminal state of multi-block tasks",
                 &["state"],
-            ),
+            )?,
             checkpoints: counter(
                 &r,
                 "checkpoints_total",
                 "Sub-block checkpoints recorded",
                 &["queue"],
-            ),
+            )?,
             store_writes: counter(
                 &r,
                 "store_writes_total",
                 "Store transactions by result",
                 &["result"],
-            ),
+            )?,
             store_write_time: histogram(
                 &r,
                 "store_write_seconds",
                 "Time to commit one store batch",
                 &[],
-            ),
+            )?,
             store_batch_size: {
                 let h = HistogramVec::new(
                     HistogramOpts::new(
@@ -247,14 +238,12 @@ impl Metrics {
                         1.0, 5.0, 10.0, 50.0, 100.0, 500.0, 1_000.0, 5_000.0, 20_000.0,
                     ]),
                     &[],
-                )
-                .unwrap_or_else(|e| panic!("invalid metric: {e}"));
-                r.register(Box::new(h.clone()))
-                    .unwrap_or_else(|e| panic!("cannot register: {e}"));
+                )?;
+                r.register(Box::new(h.clone()))?;
                 h
             },
             registry: r,
-        }
+        })
     }
 
     pub fn record(&self, event: &Event) {

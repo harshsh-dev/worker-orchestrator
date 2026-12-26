@@ -43,7 +43,7 @@ fn sched() -> Scheduler {
 }
 
 async fn in_memory() -> String {
-    serve(AppState::in_memory(sched())).await
+    serve(AppState::in_memory(sched()).unwrap()).await
 }
 
 async fn on_postgres(url: &str) -> String {
@@ -58,7 +58,7 @@ async fn on_postgres(url: &str) -> String {
         Instant::now(),
     )
     .unwrap();
-    serve(AppState::with_store(sched, store)).await
+    serve(AppState::with_store(sched, store).unwrap()).await
 }
 
 async fn send(
@@ -553,12 +553,12 @@ impl Store for Failing {
 
 #[tokio::test]
 async fn audit_log_from_other_stores() {
-    let base = serve(AppState::with_store(sched(), Plain)).await;
+    let base = serve(AppState::with_store(sched(), Plain).unwrap()).await;
     act(&base, "pause", json!({"actor": "ops"})).await;
     let (s, log) = get(&base, "/v1/audit").await;
     assert_eq!((s, log["entries"].clone()), (200, json!([])));
 
-    let base = serve(AppState::with_store(sched(), Failing)).await;
+    let base = serve(AppState::with_store(sched(), Failing).unwrap()).await;
     let (s, e) = get(&base, "/v1/audit").await;
     assert_eq!(
         (s, e["error"]["code"].as_str()),

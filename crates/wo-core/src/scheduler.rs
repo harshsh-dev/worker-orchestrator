@@ -1278,6 +1278,7 @@ impl Scheduler {
         let config = c.clone();
         self.dirty_queues.insert(name.to_owned());
         self.dead_letters.push(Change::Audit(Box::new(AuditEntry {
+            entry_id: Uuid::new_v4(),
             at_ms: self.clock.ms_of(now),
             actor: actor.to_owned(),
             action,

@@ -54,7 +54,7 @@ async fn on_postgres(url: &str) -> String {
         Instant::now(),
     )
     .unwrap();
-    serve(AppState::with_store(sched, store)).await
+    serve(AppState::with_store(sched, store).unwrap()).await
 }
 
 async fn post(base: &str, path: &str, body: Value) -> (u16, Value) {
@@ -169,7 +169,7 @@ async fn details_and_errors(base: &str) {
 
 #[tokio::test]
 async fn in_memory_details_and_errors() {
-    details_and_errors(&serve(AppState::in_memory(sched())).await).await;
+    details_and_errors(&serve(AppState::in_memory(sched()).unwrap()).await).await;
 }
 
 #[tokio::test]
@@ -183,7 +183,7 @@ async fn postgres_details_and_errors() {
 
 #[tokio::test]
 async fn invalid_policies_are_refused() {
-    let base = serve(AppState::in_memory(sched())).await;
+    let base = serve(AppState::in_memory(sched()).unwrap()).await;
     for (body, message) in [
         (
             json!({"queue": "q", "retry": {"multiplier": 0.5}}),
