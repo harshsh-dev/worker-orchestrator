@@ -40,10 +40,13 @@ async fn serve(state: Arc<AppState>) -> String {
 }
 
 async fn in_memory() -> String {
-    serve(AppState::in_memory(Scheduler::new(
-        QueueConfig::default(),
-        Duration::from_secs(60),
-    )))
+    serve(
+        AppState::in_memory(Scheduler::new(
+            QueueConfig::default(),
+            Duration::from_secs(60),
+        ))
+        .unwrap(),
+    )
     .await
 }
 
@@ -59,7 +62,7 @@ async fn on_postgres(url: &str) -> (String, Arc<AppState>, PgStore) {
         Instant::now(),
     )
     .unwrap();
-    let state = AppState::with_store(sched, store.clone());
+    let state = AppState::with_store(sched, store.clone()).unwrap();
     (serve(Arc::clone(&state)).await, state, store)
 }
 
@@ -507,7 +510,7 @@ async fn in_memory_replays_in_bulk() {
 async fn in_memory_reports_refused_replays() {
     let mut sched = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
     sched.limit_unfinished(4);
-    let base = serve(AppState::in_memory(sched)).await;
+    let base = serve(AppState::in_memory(sched).unwrap()).await;
     setup(&base).await;
     for i in 0..4 {
         submit(

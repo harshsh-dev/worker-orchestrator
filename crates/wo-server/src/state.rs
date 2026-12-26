@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -199,6 +199,8 @@ pub struct AppState {
     committed: Arc<AtomicU64>,
     /// Set once another orchestrator has taken over the database.
     replaced: Arc<AtomicBool>,
+    /// The first background task that panicked; then this orchestrator stops serving.
+    failed: Arc<OnceLock<&'static str>>,
     /// Looks up idempotency keys the scheduler no longer holds; `None` in in-memory mode.
     keys: Option<mpsc::UnboundedSender<KeyQuery>>,
     /// Reads tasks the scheduler does not hold; `None` in in-memory mode.
@@ -216,8 +218,8 @@ pub struct AppState {
 
 impl AppState {
     /// In-memory mode: nothing survives a restart.
-    pub fn in_memory(sched: Scheduler) -> Arc<Self> {
-        Arc::new(Self {
+    pub fn in_memory(sched: Scheduler) -> Result<Arc<Self>, prometheus::Error> {
+        Ok(Arc::new(Self {
             inner: Mutex::new(Inner {
                 sched,
                 waiters: HashMap::new(),
@@ -227,14 +229,15 @@ impl AppState {
             // Without a store there is nothing to wait for.
             committed: Arc::new(AtomicU64::new(u64::MAX)),
             replaced: Arc::default(),
+            failed: Arc::default(),
             keys: None,
             store: None,
             dead: Mutex::new(MemoryDeadLetters::new(MAX_DEAD_IN_MEMORY)),
             dead_retention: dead_letter_retention(),
             audit: Mutex::default(),
             work_changed: Arc::new(Notify::new()),
-            metrics: Arc::new(Metrics::new()),
-        })
+            metrics: Arc::new(Metrics::new()?),
+        }))
     }
 
     /// Durable mode: every change is written to `store` by one background writer that
@@ -242,7 +245,10 @@ impl AppState {
     ///
     /// Idempotency keys of removed tasks stay in memory only briefly; after that the store
     /// answers for them, and expired ones are deleted from it in the background.
-    pub fn with_store<S: Store + Clone>(sched: Scheduler, store: S) -> Arc<Self> {
+    pub fn with_store<S: Store + Clone>(
+        sched: Scheduler,
+        store: S,
+    ) -> Result<Arc<Self>, prometheus::Error> {
         Self::with_store_and_lease(sched, store, Lease::always())
     }
 
@@ -251,14 +257,19 @@ impl AppState {
         mut sched: Scheduler,
         store: S,
         lease: Arc<Lease>,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, prometheus::Error> {
         sched.hold_archived_keys_for(sched.retention().max(MIN_ARCHIVE_HOLD));
+        let failed: Arc<OnceLock<&'static str>> = Arc::default();
         let (keys, queries) = mpsc::unbounded_channel();
-        tokio::spawn(find_keys(store.clone(), queries));
-        tokio::spawn(purge_keys(store.clone()));
-        tokio::spawn(purge_dead_letters(store.clone(), dead_letter_retention()));
+        supervise("key lookup", &failed, find_keys(store.clone(), queries));
+        supervise("key purge", &failed, purge_keys(store.clone()));
+        supervise(
+            "dead letter purge",
+            &failed,
+            purge_dead_letters(store.clone(), dead_letter_retention()),
+        );
         let (tx, rx) = mpsc::unbounded_channel();
-        let metrics = Arc::new(Metrics::new());
+        let metrics = Arc::new(Metrics::new()?);
         // Everything restored from the store is committed.
         let committed = Arc::new(AtomicU64::new(sched.last_submit_seq()));
         let replaced = Arc::new(AtomicBool::new(false));
@@ -266,14 +277,18 @@ impl AppState {
         let calls: Arc<dyn StoreCalls> = Arc::new(store.clone());
         let paging = sched.is_paging();
         let pager_store = store.clone();
-        tokio::spawn(writer(
-            store,
-            rx,
-            Arc::clone(&committed),
-            Arc::clone(&replaced),
-            Arc::clone(&work_changed),
-            Arc::clone(&metrics),
-        ));
+        supervise(
+            "store writer",
+            &failed,
+            writer(
+                store,
+                rx,
+                Arc::clone(&committed),
+                Arc::clone(&replaced),
+                Arc::clone(&work_changed),
+                Arc::clone(&metrics),
+            ),
+        );
         let state = Arc::new(Self {
             inner: Mutex::new(Inner {
                 sched,
@@ -283,6 +298,7 @@ impl AppState {
             persist: Some(tx),
             committed,
             replaced,
+            failed: Arc::clone(&failed),
             keys: Some(keys),
             store: Some(calls),
             dead: Mutex::new(MemoryDeadLetters::new(0)),
@@ -292,9 +308,9 @@ impl AppState {
             metrics,
         });
         if paging {
-            tokio::spawn(pager(Arc::downgrade(&state), pager_store));
+            supervise("pager", &failed, pager(Arc::downgrade(&state), pager_store));
         }
-        state
+        Ok(state)
     }
 
     /// Leases ready tasks to a worker, passing over those whose submit is not committed yet.
@@ -481,9 +497,24 @@ impl AppState {
         self.replaced.store(true, Ordering::Release);
     }
 
+    /// Why this orchestrator must stop leading, if it must: another one took over the
+    /// database, or one of its background tasks failed.
+    pub fn stop_reason(&self) -> Option<String> {
+        if self.is_replaced() {
+            return Some("another orchestrator has taken over the database".into());
+        }
+        self.failed_task()
+            .map(|task| format!("background task failed: {task}"))
+    }
+
+    /// The background task that failed, if one did.
+    pub fn failed_task(&self) -> Option<&'static str> {
+        self.failed.get().copied()
+    }
+
     /// True while this orchestrator leads: not replaced, and its lease is valid.
     pub fn is_serving(&self) -> bool {
-        !self.is_replaced() && self.lease.is_valid()
+        !self.is_replaced() && self.failed_task().is_none() && self.lease.is_valid()
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -823,6 +854,28 @@ fn unix_ms() -> u64 {
 /// commits it in one transaction (group commit). Retries forever on failure so no change
 /// is skipped; callers waiting on durability get 503 meanwhile. Gives up only when another
 /// orchestrator has taken over the database.
+/// Runs a background task and watches it: if it panics, the orchestrator records which one
+/// and stops serving, rather than carrying on without it. A task that ends normally (its
+/// state was dropped, or another orchestrator took over) is not a failure.
+fn supervise<F>(name: &'static str, failed: &Arc<OnceLock<&'static str>>, task: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let handle = tokio::spawn(task);
+    let failed = Arc::clone(failed);
+    tokio::spawn(async move {
+        if let Err(err) = handle.await
+            && err.is_panic()
+        {
+            tracing::error!(
+                task = name,
+                "background task panicked; this orchestrator stops serving"
+            );
+            let _ = failed.set(name);
+        }
+    });
+}
+
 async fn writer<S: Store>(
     store: S,
     mut rx: mpsc::UnboundedReceiver<Batch>,

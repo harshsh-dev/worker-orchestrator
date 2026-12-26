@@ -87,7 +87,10 @@ async fn main() -> std::io::Result<()> {
                 let mut sched = Scheduler::new(default_config, retention);
                 sched.limit_unfinished(env_or("MAX_TASKS_IN_MEMORY", DEFAULT_MAX_IN_MEMORY));
                 sched.limit_finished(env_or("MAX_FINISHED_IN_MEMORY", DEFAULT_MAX_FINISHED));
-                Ok((AppState::in_memory(sched), None))
+                Ok((
+                    AppState::in_memory(sched).map_err(std::io::Error::other)?,
+                    None,
+                ))
             }
         }
     };
@@ -163,6 +166,10 @@ async fn lead(
     let standby = standby_with_retry(url, pool_size, &node, lease).await;
     let asked = Instant::now();
     let (store, leader) = standby.lead(Duration::from_millis(250)).await;
+    let store = store.write_timeout(Duration::from_millis(env_or(
+        "STORE_WRITE_TIMEOUT_MS",
+        wo_store::DEFAULT_WRITE_TIMEOUT.as_millis() as u64,
+    )));
     let lease_state = Lease::until(asked + lease_margin(lease));
     // Renew while loading: restoring a large state can take longer than the lease.
     let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -221,7 +228,8 @@ async fn lead(
         took_ms = started.elapsed().as_millis() as u64,
         "state restored from PostgreSQL"
     );
-    let state = AppState::with_store_and_lease(sched, store, lease_state);
+    let state =
+        AppState::with_store_and_lease(sched, store, lease_state).map_err(std::io::Error::other)?;
     let _ = state_slot.set(Arc::clone(&state));
     Ok((state, Leading { stop, task }))
 }
@@ -248,8 +256,9 @@ async fn renew(
             () = tokio::time::sleep(every) => {}
         }
         let asked = Instant::now();
-        let replaced = state.get().is_some_and(|s| s.is_replaced());
-        let renewed = if replaced {
+        // Replaced, or a background task failed: stop renewing, so a standby takes over.
+        let stop = state.get().and_then(|s| s.stop_reason());
+        let renewed = if stop.is_some() {
             Ok(false)
         } else {
             leader.renew().await
@@ -258,18 +267,18 @@ async fn renew(
             Ok(true) => lease.extend_to(asked + lease_margin(leader.lease())),
             Ok(false) => {
                 if let Some(s) = state.get() {
-                    s.mark_replaced();
+                    if stop.is_none() {
+                        s.mark_replaced(); // the lease was lost
+                    }
                     s.metrics.set_leader(false);
                 }
+                let why = stop
+                    .unwrap_or_else(|| "another orchestrator has taken over the database".into());
                 if env_or("EXIT_WHEN_REPLACED", true) {
-                    tracing::error!(
-                        "another orchestrator has taken over the database; exiting so this one restarts as a standby"
-                    );
+                    tracing::error!(%why, "exiting so this one restarts as a standby");
                     std::process::exit(EXIT_REPLACED);
                 }
-                tracing::error!(
-                    "another orchestrator has taken over the database; no longer serving"
-                );
+                tracing::error!(%why, "no longer serving");
                 return None;
             }
             Err(err) => tracing::warn!(%err, "cannot renew the leader lease; retrying"),

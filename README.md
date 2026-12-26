@@ -250,6 +250,7 @@ A `traceparent` header is continued, so one trace covers submit, queue, executio
 | `DEAD_LETTER_RETENTION_SECS` | 604800 (7 days) | How long failed tasks stay listable and replayable |
 | `DEFAULT_MAX_RUNNING` | 100 | Limit of queues that were not configured |
 | `DATABASE_POOL_SIZE` | 8 | Database connections |
+| `STORE_WRITE_TIMEOUT_MS` | 30000 | Longest one statement of a store write may take; a stuck write then fails and is retried |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | unset | Where to send traces and logs |
 | `LEADER_LEASE_MS` | 5000 | With standbys: how long a hung leader keeps leadership. See [failover](docs/FAILOVER.md) |
 | `NODE_ID` | host name and process id | Name of this orchestrator in logs and in the database |

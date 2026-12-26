@@ -43,7 +43,7 @@ async fn start(url: &str) -> (Client, Arc<AppState>, tokio::task::JoinHandle<()>
         Instant::now(),
     )
     .unwrap();
-    let state = AppState::with_store(sched, store);
+    let state = AppState::with_store(sched, store).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = api::router(Arc::clone(&state));

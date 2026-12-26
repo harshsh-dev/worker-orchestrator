@@ -28,7 +28,7 @@ impl Store for GatedStore {
 fn server(open: bool) -> (Arc<AppState>, watch::Sender<bool>) {
     let (gate, rx) = watch::channel(open);
     let sched = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
-    (AppState::with_store(sched, GatedStore(rx)), gate)
+    (AppState::with_store(sched, GatedStore(rx)).unwrap(), gate)
 }
 
 fn submit(st: &AppState, plan: Option<Step>) -> TaskId {
@@ -110,7 +110,7 @@ impl Store for TakenStore {
 #[tokio::test]
 async fn a_replaced_orchestrator_stops_and_says_so() {
     let sched = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
-    let st = AppState::with_store(sched, TakenStore);
+    let st = AppState::with_store(sched, TakenStore).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let app = api::router(Arc::clone(&st));

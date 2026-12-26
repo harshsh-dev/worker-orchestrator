@@ -98,12 +98,11 @@ async fn readyz(State(st): State<Arc<AppState>>) -> (StatusCode, &'static str) {
     }
 }
 
-async fn healthz(State(st): State<Arc<AppState>>) -> (StatusCode, &'static str) {
-    if st.is_replaced() {
-        let why = "another orchestrator has taken over the database";
-        return (StatusCode::SERVICE_UNAVAILABLE, why);
+async fn healthz(State(st): State<Arc<AppState>>) -> (StatusCode, String) {
+    match st.stop_reason() {
+        Some(why) => (StatusCode::SERVICE_UNAVAILABLE, why),
+        None => (StatusCode::OK, "ok".into()),
     }
-    (StatusCode::OK, "ok")
 }
 
 /// Refuses requests without the token, before their body is read.
