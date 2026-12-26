@@ -545,6 +545,8 @@ pub struct Scheduler {
     child_inbox: Vec<TaskId>,
     /// Executions with children that ended; their children's `on_parent_close` is due.
     closed_parents: Vec<TaskId>,
+    /// Children waiting in the store that must be cancelled (see `take_store_cancels`).
+    store_cancels: Vec<TaskId>,
     dirty_graphs: HashSet<TaskId>,
     deleted_graphs: Vec<TaskId>,
     /// Task-level concurrency keys of multi-block tasks, by (queue, key).
@@ -908,6 +910,7 @@ impl Scheduler {
             graph_inbox: Vec::new(),
             child_inbox: Vec::new(),
             closed_parents: Vec::new(),
+            store_cancels: Vec::new(),
             dirty_graphs: HashSet::new(),
             deleted_graphs: Vec::new(),
             graph_keys: HashMap::new(),
@@ -2424,6 +2427,19 @@ impl Scheduler {
             self.timers.pop_first();
             let lag = now.saturating_duration_since(at);
             if let Some(task) = self.tasks.get_mut(&id) {
+                if task.state == TaskState::Waiting {
+                    // The end of its `max_duration_ms`, while it waits for its children.
+                    if let Some(l) = task.limits.as_ref().filter(|l| l.total_passed(now)) {
+                        let error = l.total_error();
+                        self.events.push(Event::TimedOut {
+                            run: task.run_ref(),
+                            queue: task.queue.clone(),
+                            total: true,
+                        });
+                        self.finish(id, TaskState::Failed, Some(error), now);
+                    }
+                    continue;
+                }
                 if task.state != TaskState::Sleeping || task.wake_at != Some(at) {
                     continue;
                 }
@@ -3194,6 +3210,9 @@ impl Scheduler {
                 }
                 TaskState::Waiting => {
                     waiting.push(id);
+                    if let Some(at) = task.limits.as_ref().and_then(|l| l.total_deadline) {
+                        s.timers.insert((at, id));
+                    }
                     if let Some(q) = s.queues.get_mut(&task.queue)
                         && let Some(key) = &task.concurrency_key
                     {

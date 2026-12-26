@@ -727,3 +727,225 @@ fn paged_children_of_a_removed_parent_follow_its_close_policy() {
     }
     assert_eq!(keep.ids.len(), 3);
 }
+
+#[test]
+fn max_duration_keeps_counting_while_a_parent_waits() {
+    let (mut s, now) = sched();
+    s.submit(
+        SubmitRequest {
+            max_duration_ms: Some(5_000),
+            ..parent_req()
+        },
+        now,
+    )
+    .unwrap();
+    let p = s.poll("parents", 1, now).pop().unwrap();
+    spawn(&mut s, &p, "g", 0, kids(0..2), now).unwrap();
+    await_all(&mut s, &p, "g", now);
+    s.tick(now + Duration::from_secs(4));
+    assert_eq!(state(&s, p.id), TaskState::Waiting);
+    s.tick(now + Duration::from_secs(6));
+    let view = s.get(p.id).unwrap();
+    assert_eq!(view.state, TaskState::Failed, "out of time while it waits");
+    assert!(view.error.unwrap().contains("max_duration_ms"));
+    assert_eq!(state(&s, child_id_of(p.id, "g", 0)), TaskState::Cancelled);
+
+    // Restored while waiting, the limit still holds.
+    let (mut s, now) = sched();
+    let mut db = Fake::default();
+    s.submit(
+        SubmitRequest {
+            max_duration_ms: Some(5_000),
+            ..parent_req()
+        },
+        now,
+    )
+    .unwrap();
+    let p = s.poll("parents", 1, now).pop().unwrap();
+    spawn(&mut s, &p, "g", 0, kids(0..1), now).unwrap();
+    await_all(&mut s, &p, "g", now);
+    db.apply(s.drain_changes());
+    let mut s = db.restore(now);
+    s.tick(now + Duration::from_secs(6));
+    assert_eq!(state(&s, p.id), TaskState::Failed);
+
+    // Awaiting after the limit fails at once.
+    let (mut s, now) = sched();
+    s.submit(
+        SubmitRequest {
+            max_duration_ms: Some(5_000),
+            ..parent_req()
+        },
+        now,
+    )
+    .unwrap();
+    let p = s.poll("parents", 1, now).pop().unwrap();
+    spawn(&mut s, &p, "g", 0, kids(0..1), now).unwrap();
+    let late = now + Duration::from_secs(6);
+    await_all(&mut s, &p, "g", late);
+    assert_eq!(state(&s, p.id), TaskState::Failed);
+}
+
+#[test]
+fn a_child_cannot_take_the_key_its_waiting_parent_holds() {
+    let (mut s, now) = sched();
+    s.submit(
+        SubmitRequest {
+            concurrency_key: Some("acct".into()),
+            ..parent_req()
+        },
+        now,
+    )
+    .unwrap();
+    let p = s.poll("parents", 1, now).pop().unwrap();
+    let same = SubmitRequest {
+        queue: "parents".into(),
+        concurrency_key: Some("acct".into()),
+        ..kid(0)
+    };
+    let err = spawn(&mut s, &p, "g", 0, vec![same], now).unwrap_err();
+    assert!(matches!(err, Error::Invalid(m) if m.contains("concurrency key")));
+    // The same key on another queue is another key.
+    let other_queue = SubmitRequest {
+        concurrency_key: Some("acct".into()),
+        ..kid(0)
+    };
+    spawn(&mut s, &p, "g", 0, vec![other_queue], now).unwrap();
+
+    // A block holds its task's key too.
+    let (mut s, now) = sched();
+    s.submit(
+        SubmitRequest {
+            concurrency_key: Some("acct".into()),
+            plan: Some(Step::block("fan")),
+            ..parent_req()
+        },
+        now,
+    )
+    .unwrap();
+    let b = s.poll("parents", 1, now).pop().unwrap();
+    let child_graph = SubmitRequest {
+        queue: "parents".into(),
+        concurrency_key: Some("acct".into()),
+        plan: Some(Step::block("x")),
+        ..kid(0)
+    };
+    assert!(spawn(&mut s, &b, "g", 0, vec![child_graph], now).is_err());
+}
+
+#[test]
+fn children_waiting_in_the_store_are_handed_over_to_cancel() {
+    let (mut s, now) = sched();
+    s.enable_paging(2);
+    let mut db = Fake::default();
+    let p = start_parent(&mut s, now);
+    let ack = spawn(&mut s, &p, "g", 0, kids(0..6), now).unwrap();
+    db.apply(s.drain_changes());
+    let in_store: Vec<TaskId> = ack
+        .ids
+        .iter()
+        .copied()
+        .filter(|id| db.paged.contains(id))
+        .collect();
+    assert_eq!(in_store.len(), 4);
+    s.await_children(
+        p.id,
+        p.lease_token,
+        "g",
+        Join::Any,
+        OnFailure::FailFast,
+        now,
+    )
+    .unwrap();
+    let c = s.poll("kids", 1, now).pop().unwrap();
+    succeed(&mut s, &c, now);
+    db.apply(s.drain_changes());
+    // What the server does: claim each from the store and load it, which cancels it.
+    let handed = s.take_store_cancels(100);
+    assert_eq!(handed, in_store);
+    for id in handed {
+        assert!(db.paged.remove(&id));
+        s.page_in_one(db.tasks_by_id(id), now);
+    }
+    let g = s.child_group(p.id, "g").unwrap();
+    assert_eq!((g.succeeded, g.cancelled), (1, 5), "all ended at once");
+    assert_eq!(
+        s.queue_stats()
+            .iter()
+            .find(|q| q.name == "kids")
+            .unwrap()
+            .paged,
+        0
+    );
+}
+
+#[test]
+fn abandoned_children_of_a_decided_group_do_not_run() {
+    let (mut s, now) = sched();
+    s.enable_paging(1);
+    let mut db = Fake::default();
+    let p = start_parent(&mut s, now);
+    let ack = s
+        .spawn(
+            p.id,
+            SpawnRequest {
+                lease_token: p.lease_token,
+                group: "race".into(),
+                start: 0,
+                children: kids(0..4),
+                on_parent_close: ParentClose::Abandon,
+            },
+            now,
+        )
+        .unwrap();
+    db.apply(s.drain_changes());
+    s.await_children(
+        p.id,
+        p.lease_token,
+        "race",
+        Join::Any,
+        OnFailure::FailFast,
+        now,
+    )
+    .unwrap();
+    let c = s.poll("kids", 1, now).pop().unwrap();
+    succeed(&mut s, &c, now);
+    let again = s.poll("parents", 1, now).pop().unwrap();
+    succeed(&mut s, &again, now); // the parent ends; the group is abandon
+    db.apply(s.drain_changes());
+    s.take_store_cancels(100); // the server is too slow: paging loads them first
+    load_all(&mut s, &mut db, now + Duration::from_secs(10));
+    assert!(
+        s.poll("kids", 10, now).is_empty(),
+        "the join already discarded them"
+    );
+    for id in &ack.ids[1..] {
+        assert_eq!(state(&s, *id), TaskState::Cancelled);
+    }
+}
+
+#[test]
+fn a_parent_queued_again_after_its_wait_is_not_expired_by_its_start_deadline() {
+    let (mut s, now) = sched();
+    let mut db = Fake::default();
+    s.submit(
+        SubmitRequest {
+            start_deadline_ms: Some(1_000),
+            ..parent_req()
+        },
+        now,
+    )
+    .unwrap();
+    let p = s.poll("parents", 1, now).pop().unwrap();
+    spawn(&mut s, &p, "g", 0, kids(0..1), now).unwrap();
+    await_all(&mut s, &p, "g", now);
+    db.apply(s.drain_changes());
+    let later = now + Duration::from_secs(60);
+    let mut s = db.restore(later);
+    let c = s.poll("kids", 1, later).pop().unwrap();
+    succeed(&mut s, &c, later);
+    s.tick(later);
+    let again = s.poll("parents", 1, later).pop();
+    assert!(again.is_some(), "it started long ago: no late start");
+    assert_eq!(state(&s, p.id), TaskState::Running);
+}

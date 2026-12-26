@@ -112,9 +112,20 @@ impl Scheduler {
             )));
         }
         let skip = usize::try_from(spawned - req.start).unwrap_or(usize::MAX);
+        let held_keys = self.keys_held_by(id);
         for child in req.children.iter().skip(skip) {
             check_child(child)?;
+            if let Some(key) = &child.concurrency_key
+                && held_keys.contains(&(child.queue.clone(), key.clone()))
+            {
+                return Err(Error::Invalid(format!(
+                    "a child cannot take concurrency key {key:?} on queue {:?}: its parent holds \
+                     it while it waits, so the child could never start",
+                    child.queue
+                )));
+            }
         }
+        let task = self.running_task_mut(id, req.lease_token)?;
 
         let expires = task.lease_end(now, lease_ms);
         task.lease_expires = Some(expires);
@@ -239,7 +250,10 @@ impl Scheduler {
         task.lease_token = None;
         task.lease_expires = None;
         let cancelled = task.cancel_requested;
-        if !cancelled {
+        let total = task.limits.as_ref().and_then(|l| l.total_deadline);
+        let out_of_time = task.limits.as_ref().filter(|l| l.total_passed(now));
+        let timed_out = out_of_time.map(|l| l.total_error());
+        if !cancelled && timed_out.is_none() {
             task.state = TaskState::Waiting;
         }
         if let Some(q) = self.queues.get_mut(&queue) {
@@ -247,7 +261,18 @@ impl Scheduler {
         }
         if cancelled {
             self.finish(id, TaskState::Cancelled, Some("cancelled".into()), now);
+        } else if let Some(error) = timed_out {
+            self.events.push(Event::TimedOut {
+                run,
+                queue,
+                total: true,
+            });
+            self.finish(id, TaskState::Failed, Some(error), now);
         } else {
+            // `max_duration_ms` keeps counting while it waits.
+            if let Some(at) = total {
+                self.timers.insert((at, id));
+            }
             self.events.push(Event::Awaiting {
                 run,
                 queue,
@@ -362,15 +387,23 @@ impl Scheduler {
         }
     }
 
-    /// Cancels the children of `group` held in memory. Those waiting in the store are
-    /// cancelled when they are loaded (see `unwanted_child`).
+    /// Cancels the children of `group`. Those waiting in the store are handed to the server
+    /// to load and cancel (`take_store_cancels`), or else cancelled when paging loads them
+    /// (see `unwanted_child`).
     fn cancel_children(&mut self, parent: TaskId, group: &ChildGroup, now: Instant) {
         for index in 0..group.spawned {
             let id = child_id_of(parent, &group.name, index);
-            if self.tasks.get(&id).is_some_and(|t| !t.state.is_terminal()) {
-                let _ = self.cancel_run(id, now);
-            } else if self.graphs.get(&id).is_some_and(|g| !g.state.is_terminal()) {
-                self.cancel_graph(id, now);
+            if let Some(t) = self.tasks.get(&id) {
+                if !t.state.is_terminal() {
+                    let _ = self.cancel_run(id, now);
+                }
+            } else if let Some(g) = self.graphs.get(&id) {
+                if !g.state.is_terminal() {
+                    self.cancel_graph(id, now);
+                }
+            } else if self.hot_per_queue.is_some() {
+                // Waiting in the store, or long finished and removed.
+                self.store_cancels.push(id);
             }
         }
     }
@@ -378,16 +411,44 @@ impl Scheduler {
     /// True for a child, loaded from the store, that must not run any more: its parent ended
     /// and cancels its children, or the join of its group was decided.
     pub(super) fn unwanted_child(&self, link: &SpawnedBy) -> bool {
+        let cancel_on_close = link.on_parent_close == ParentClose::Cancel;
         match self.tasks.get(&link.parent) {
             // A parent that spawned has run, so it is held in memory until it is removed
             // after its retention, long after it ended.
-            None => link.on_parent_close == ParentClose::Cancel,
-            Some(p) if p.state.is_terminal() => link.on_parent_close == ParentClose::Cancel,
-            Some(p) => p
-                .children
-                .iter()
-                .any(|g| g.name == link.group && g.outcome.is_some()),
+            None => cancel_on_close,
+            Some(p) => {
+                let decided = p
+                    .children
+                    .iter()
+                    .any(|g| g.name == link.group && g.outcome.is_some());
+                decided || (p.state.is_terminal() && cancel_on_close)
+            }
         }
+    }
+
+    /// Up to `max` children waiting in the store that must be cancelled: the server loads
+    /// each (`Store::claim`, then `page_in_one`), which cancels it. Ones it misses, after a
+    /// restart, are cancelled when paging loads them.
+    pub fn take_store_cancels(&mut self, max: usize) -> Vec<TaskId> {
+        let n = max.min(self.store_cancels.len());
+        self.store_cancels.drain(..n).collect()
+    }
+
+    /// (queue, key) pairs execution `id` holds while it waits: its own key, and the
+    /// task-level key of the multi-block task it is a block of.
+    fn keys_held_by(&self, id: TaskId) -> Vec<(String, String)> {
+        let Some(task) = self.tasks.get(&id) else {
+            return Vec::new();
+        };
+        let own = task
+            .concurrency_key
+            .as_ref()
+            .map(|k| (task.queue.clone(), k.clone()));
+        let graph = task
+            .parent
+            .and_then(|(g, _)| self.graphs.get(&g))
+            .and_then(|g| Some((g.queue.clone(), g.concurrency_key.clone()?)));
+        own.into_iter().chain(graph).collect()
     }
 
     fn group_mut(&mut self, id: TaskId, group: &str) -> Option<&mut ChildGroup> {

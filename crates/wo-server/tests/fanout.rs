@@ -248,11 +248,15 @@ async fn fresh_db() -> Option<String> {
     Some(format!("{base}/{name}"))
 }
 
-/// An orchestrator restored from the database at `url`, ticking like the real server.
-async fn start(url: &str) -> (Client, tokio::task::JoinHandle<()>) {
+/// Waiting tasks held in memory per queue: small, so most children wait in the store.
+const HOT: usize = 64;
+
+/// An orchestrator restored from the database at `url` as `main` does, paging waiting work
+/// beyond a hot window to the store, and ticking like the real server.
+async fn start(url: &str) -> (Client, tokio::task::JoinHandle<()>, String) {
     let store = PgStore::connect(url, 4).await.unwrap();
-    let snap = store.load().await.unwrap();
-    let sched = Scheduler::restore(
+    let snap = store.load_paged().await.unwrap();
+    let mut sched = Scheduler::restore(
         QueueConfig::default(),
         Duration::from_secs(600),
         snap.queues,
@@ -261,6 +265,11 @@ async fn start(url: &str) -> (Client, tokio::task::JoinHandle<()>) {
         Instant::now(),
     )
     .unwrap();
+    sched.raise_seq(snap.max_seq);
+    for count in snap.paged {
+        sched.add_paged(count);
+    }
+    sched.enable_paging(HOT);
     let state = AppState::with_store(sched, store).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -277,7 +286,8 @@ async fn start(url: &str) -> (Client, tokio::task::JoinHandle<()>) {
             () = ticker => {}
         }
     });
-    (Client::new(format!("http://{addr}")).unwrap(), handle)
+    let base = format!("http://{addr}");
+    (Client::new(base.clone()).unwrap(), handle, base)
 }
 
 /// The acceptance test of the issue: a parent creates 10,000 children, the orchestrator is
@@ -298,7 +308,7 @@ async fn ten_thousand_children_survive_an_orchestrator_restart_mid_fan_out() {
     let runs = Arc::new(Mutex::new(0));
     let crash = Arc::new(Notify::new());
 
-    let (client, server) = start(&url).await;
+    let (client, server, _) = start(&url).await;
     configure(&client).await;
     let w = workers(
         &client,
@@ -322,7 +332,7 @@ async fn ten_thousand_children_survive_an_orchestrator_restart_mid_fan_out() {
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    let (client, _server) = start(&url).await;
+    let (client, _server, _) = start(&url).await;
     let after = client.get(parent.id).await.unwrap();
     assert_eq!(
         after.children[0].spawned,
@@ -354,5 +364,107 @@ async fn ten_thousand_children_survive_an_orchestrator_restart_mid_fan_out() {
         seen.len(),
         runs.lock().unwrap(),
         started.elapsed()
+    );
+}
+
+/// Waits for the first of `n` children.
+struct Racer;
+
+impl Handler for Racer {
+    async fn handle(&self, mut ctx: TaskContext) -> Result<Value, HandlerError> {
+        let n = ctx.payload["n"].as_u64().unwrap() as u32;
+        let kids = (0..n)
+            .map(|i| SubmitRequest {
+                queue: "kids".into(),
+                payload: json!(i),
+                ..SubmitRequest::default()
+            })
+            .collect();
+        ctx.spawn("race", kids).await?;
+        let group = ctx.await_any("race").await?;
+        Ok(json!(group.succeeded))
+    }
+}
+
+/// Cancelling a parent cancels its children that wait in the store at once, even when paging
+/// would not load them: their queue is paused behind other tasks that fill its hot window.
+#[tokio::test]
+async fn cancelling_a_parent_cancels_children_waiting_in_the_store() {
+    let Some(url) = fresh_db().await else {
+        eprintln!("DATABASE_URL not set; skipping");
+        return;
+    };
+    let n = 500;
+    let (client, _server, base) = start(&url).await;
+    configure(&client).await;
+    let paused = reqwest::Client::new()
+        .post(format!("{base}/v1/queues/kids/pause"))
+        .json(&json!({ "actor": "fanout test", "reason": "test" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(paused.status().is_success());
+    for i in 0..2 * HOT {
+        client
+            .submit(&SubmitRequest {
+                queue: "kids".into(),
+                payload: json!(format!("filler {i}")),
+                ..SubmitRequest::default()
+            })
+            .await
+            .unwrap();
+    }
+    let _p = tokio::spawn(
+        Worker::new(
+            client.clone(),
+            WorkerConfig {
+                poll_wait: Duration::from_millis(500),
+                ..WorkerConfig::new("parents")
+            },
+        )
+        .run(Arc::new(Racer), std::future::pending()),
+    );
+    let parent = client
+        .submit(&SubmitRequest {
+            queue: "parents".into(),
+            payload: json!({ "n": n }),
+            ..SubmitRequest::default()
+        })
+        .await
+        .unwrap();
+    wait_for(
+        &client,
+        parent.id,
+        TaskState::Waiting,
+        Duration::from_secs(30),
+    )
+    .await;
+    client.cancel(parent.id).await.unwrap();
+    wait_for(
+        &client,
+        parent.id,
+        TaskState::Cancelled,
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let g = client.get(parent.id).await.unwrap().children[0].clone();
+        if !g.has_unfinished() {
+            assert_eq!((g.spawned, g.cancelled), (n, n), "{g:?}");
+            break;
+        }
+        assert!(Instant::now() < until, "children still unfinished: {g:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let page = client
+        .children(parent.id, "race", n - 10, 10)
+        .await
+        .unwrap();
+    assert!(
+        page.children
+            .iter()
+            .all(|c| c.state == TaskState::Cancelled && c.attempt == 0)
     );
 }

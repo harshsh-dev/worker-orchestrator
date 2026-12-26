@@ -210,7 +210,9 @@ async fn handle(&self, mut ctx: TaskContext) -> Result<Value, HandlerError> {
   (parent, group, number). A child and the group's count are written in one store transaction, so a
   handler that runs again after a crash, a retry or a wait repeats its spawns and only the missing
   children are created. Keep what a run spawns the same on every run. A child cannot set an
-  `idempotency_key`.
+  `idempotency_key`, nor take a concurrency key its parent holds on the same queue (the parent's
+  own, or its task's if it is a block): the waiting parent keeps that key, so the child could
+  never start.
 - **Await** (`POST /v1/tasks/{id}/await`): `await_all`, `await_any`, `await_at_least(n)` and
   `on_failure` (`fail_fast`, `wait_all`) work as in a parallel group, over the children spawned so
   far. The first await closes the group to new children. If the join is decided, the call returns
@@ -223,11 +225,14 @@ async fn handle(&self, mut ctx: TaskContext) -> Result<Value, HandlerError> {
 - **When the parent ends** (succeeded without waiting, failed or cancelled), its unfinished children are
   cancelled, unless the group was spawned with `on_parent_close: "abandon"` (`spawn_with` in the
   SDK). Cancelling a waiting parent ends it at once. Children waiting in the store (see
-  [paging](PAGING.md)) are cancelled when they are loaded.
+  [paging](PAGING.md)) are loaded and cancelled in the background, 1,000 per round; any missed
+  across a restart are cancelled when paging loads them. A decided join also stops children of an
+  `abandon` group.
 - **The tree**: `GET /v1/tasks/{id}/children?group=rows&start=0&limit=100` lists one group's
   children in order, 1,000 at most per page, with `next` for the next page.
 - **Limits**: 100 groups per execution, 1,000,000 children per group. `max_duration_ms` keeps
-  counting while the parent waits, and is checked when it runs again.
+  counting while the parent waits: when it runs out, the parent fails and its children are
+  cancelled (unless abandoned).
 
 `wo_child_joins_total{queue,outcome}` counts decided joins; children count in the per-queue metrics of
 their queues, and run in the parent's trace. The Rust SDK supports child tasks; the Go, Java and
