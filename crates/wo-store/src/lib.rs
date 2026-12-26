@@ -11,7 +11,7 @@ use std::future::Future;
 
 use wo_core::{
     AuditEntry, Change, DeadLetter, GraphRecord, KeyRecord, PageRequest, PagedCount, QueueConfig,
-    Stored, TaskId, TaskRecord,
+    ResourceConfig, Stored, TaskId, TaskRecord,
 };
 
 pub use election::{Leader, Standby};
@@ -81,6 +81,7 @@ pub struct DeadLetterEntry {
 #[derive(Debug, Default, Clone)]
 pub struct Snapshot {
     pub queues: Vec<(String, QueueConfig)>,
+    pub resources: Vec<(String, ResourceConfig)>,
     pub tasks: Vec<TaskRecord>,
     pub graphs: Vec<GraphRecord>,
     /// With [`Store::load_paged`]: waiting tasks left in the store, by queue and priority.
@@ -244,6 +245,7 @@ pub trait Store: Send + Sync + 'static {
 pub fn coalesce(changes: Vec<Change>) -> Vec<Change> {
     use std::collections::HashMap;
     let mut queues: HashMap<String, QueueConfig> = HashMap::new();
+    let mut resources: HashMap<String, ResourceConfig> = HashMap::new();
     let mut tasks: HashMap<uuid::Uuid, Option<Box<TaskRecord>>> = HashMap::new();
     let mut graphs: HashMap<uuid::Uuid, Option<Box<GraphRecord>>> = HashMap::new();
     let mut keys: HashMap<(String, String, bool), Box<KeyRecord>> = HashMap::new();
@@ -254,6 +256,9 @@ pub fn coalesce(changes: Vec<Change>) -> Vec<Change> {
         match c {
             Change::UpsertQueue { name, config } => {
                 queues.insert(name, config);
+            }
+            Change::UpsertResource { name, config } => {
+                resources.insert(name, config);
             }
             Change::UpsertTask(r) => {
                 if !tasks.contains_key(&r.id) {
@@ -295,6 +300,11 @@ pub fn coalesce(changes: Vec<Change>) -> Vec<Change> {
         .into_iter()
         .map(|(name, config)| Change::UpsertQueue { name, config })
         .collect();
+    out.extend(
+        resources
+            .into_iter()
+            .map(|(name, config)| Change::UpsertResource { name, config }),
+    );
     let mut upserts = Vec::new();
     for id in graph_order {
         match graphs.remove(&id) {

@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use sqlx::Connection;
 use wo_core::{
-    BlockSpec, BlockState, Outcome, ParallelSpec, QueueConfig, Scheduler, Step, SubmitRequest,
-    TaskState,
+    BlockSpec, BlockState, LimitMode, Outcome, ParallelSpec, QueueConfig, RateLimit,
+    ResourceConfig, Scheduler, Step, SubmitRequest, TaskState,
 };
 use wo_store::{PgStore, Store, StoreError, coalesce};
 
@@ -679,6 +679,39 @@ async fn paging_round_trip() {
     assert!(snap.tasks.is_empty(), "the waiting tasks were all released");
     assert_eq!(snap.paged.iter().map(|p| p.count).sum::<u64>(), 10);
     assert_eq!(snap.max_seq, s.last_submit_seq());
+}
+
+#[tokio::test]
+async fn rate_limits_survive_a_restart() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(store) = fresh_store().await else {
+        eprintln!("DATABASE_URL not set; skipping");
+        return Ok(());
+    };
+    let mut s = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
+    let resource = ResourceConfig {
+        limit: RateLimit {
+            rate_per_sec: 100,
+            burst: 10,
+        },
+        mode: LimitMode::PerCall,
+    };
+    let queue = QueueConfig {
+        rate_limit: Some(RateLimit {
+            rate_per_sec: 5,
+            burst: 1,
+        }),
+        resource: Some("stripe".into()),
+        ..QueueConfig::default()
+    };
+    s.configure_resource("stripe", resource)?;
+    s.configure_queue("q", queue.clone())?;
+    store.apply(&coalesce(s.drain_changes())).await?;
+
+    for snapshot in [store.load().await?, store.load_paged().await?] {
+        assert_eq!(snapshot.resources, [("stripe".to_owned(), resource)]);
+        assert_eq!(snapshot.queues, [("q".to_owned(), queue.clone())]);
+    }
+    Ok(())
 }
 
 #[tokio::test]

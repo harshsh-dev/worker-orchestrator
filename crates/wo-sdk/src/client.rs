@@ -6,7 +6,9 @@ use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{RequestBuilder, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use wo_core::{LeasedTask, Outcome, QueueConfig, QueueStats, SubmitRequest, TaskId, TaskView};
+use wo_core::{
+    LeasedTask, Outcome, QueueConfig, QueueStats, ResourceConfig, SubmitRequest, TaskId, TaskView,
+};
 
 use crate::propagation;
 
@@ -271,6 +273,34 @@ impl Client {
             .put(self.url(&format!("/v1/queues/{name}")))
             .json(config);
         Ok(self.send(req).await?.1)
+    }
+
+    /// Creates or updates a rate-limited resource that queues can share.
+    pub async fn configure_resource(
+        &self,
+        name: &str,
+        config: &ResourceConfig,
+    ) -> Result<ResourceConfig, ClientError> {
+        let req = self
+            .http
+            .put(self.url(&format!("/v1/resources/{name}")))
+            .json(config);
+        Ok(self.send(req).await?.1)
+    }
+
+    /// Waits up to `wait` (max 30 s) for permission to call a resource once. False: not yet.
+    pub async fn acquire(&self, name: &str, wait: Duration) -> Result<bool, ClientError> {
+        #[derive(Deserialize)]
+        struct Answer {
+            granted: bool,
+        }
+        let ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+        let req = self
+            .http
+            .post(self.url(&format!("/v1/resources/{name}/acquire")))
+            .json(&serde_json::json!({ "wait_ms": ms }));
+        let (_, answer): (_, Answer) = self.send(req).await?;
+        Ok(answer.granted)
     }
 
     pub async fn queues(&self) -> Result<Vec<QueueStats>, ClientError> {

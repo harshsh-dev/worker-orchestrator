@@ -168,7 +168,7 @@ its state from PostgreSQL.
 
 | Concept | Meaning |
 | --- | --- |
-| Queue | Named stream of tasks with limits: `max_running`, `max_per_key`, `lease_ms`, `max_attempts`, `retry_backoff_ms`, `idempotency_ttl_ms` |
+| Queue | Named stream of tasks with limits: `max_running`, `max_per_key`, `lease_ms`, `max_attempts`, `retry_backoff_ms`, `idempotency_ttl_ms`, `rate_limit`, `resource` (see [rate limits](#rate-limits)) |
 | Concurrency limit | At most `max_running` executions of a queue hold a permit at once; the rest wait in priority, then arrival order |
 | Concurrency key | Tasks with the same key run at most `max_per_key` at a time (1 = serial, in order); different keys run in parallel |
 | Lease | A worker holds a task for `lease_ms`, extended by heartbeats. An expired lease releases the permit and the task is retried (at-least-once) |
@@ -216,6 +216,8 @@ HTTP and JSON, version 1.
 | Method and path | Purpose |
 | --- | --- |
 | `PUT /v1/queues/{name}` | Create or update a queue's limits |
+| `PUT /v1/resources/{name}` | Create or update a [rate-limited resource](#rate-limits); `GET` reads it |
+| `POST /v1/resources/{name}/acquire` | Wait up to `wait_ms` for permission to call the resource once |
 | `GET /v1/queues` | Queue stats |
 | `POST /v1/queues/{name}/pause`, `/drain`, `/resume` | Stop handing out tasks, refuse new ones, or both; resume. Needs `actor` (or `X-Actor`), takes `reason`. See [queue controls](docs/QUEUE_CONTROLS.md) |
 | `GET /v1/audit` | Operator actions on queues, newest first (`queue`, `limit`, `before`) |
@@ -260,6 +262,31 @@ Clients take `ORCH_URL`; with standbys, list all addresses separated by commas
 (`http://orch-a:8080,http://orch-b:8080`), and the SDKs follow the leader.
 
 Migrations run on start.
+
+### Rate limits
+
+A downstream system that allows only so many requests per second is protected with a token
+bucket: `rate_per_sec` on average, at most `burst` (default 1) at once.
+
+- For one queue, set `"rate_limit": {"rate_per_sec": 50}` in its configuration. It limits
+  task starts, retries included.
+- For a system that several queues call, create a resource and name it in each queue:
+
+```sh
+curl -X PUT localhost:8080/v1/resources/stripe -H 'content-type: application/json' \
+  -d '{"rate_per_sec": 100, "burst": 10, "mode": "per_call"}'
+curl -X PUT localhost:8080/v1/queues/payments -H 'content-type: application/json' \
+  -d '{"resource": "stripe"}'
+```
+
+| `mode` | A token is taken | Use it when |
+| --- | --- | --- |
+| `task_start` (default) | when a task is handed to a worker | each task makes one call, right away |
+| `per_call` | when the handler asks: `ctx.acquire("stripe").await?` | a task waits before calling, or calls more than once |
+
+Limits and modes change without a restart and are persisted; the buckets themselves are not.
+With `per_call`, only calls that ask first are limited, and a waiting task keeps its worker
+slot. `ctx.acquire` is in the Rust SDK; other clients use the `acquire` endpoint.
 
 ### Idempotency keys
 

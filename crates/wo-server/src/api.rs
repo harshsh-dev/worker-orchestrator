@@ -15,8 +15,8 @@ use tokio::sync::oneshot;
 use tracing::{Instrument, field};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use wo_core::{
-    Error, LeasedTask, Outcome, QueueAction, QueueConfig, QueueStats, SubmitRequest, TaskId,
-    TaskState, TaskView,
+    Error, LeasedTask, Outcome, QueueAction, QueueConfig, QueueStats, ResourceConfig,
+    SubmitRequest, TaskId, TaskState, TaskView,
 };
 use wo_store::{AuditQuery, DeadLetterEntry, DeadLetterQuery};
 
@@ -37,6 +37,11 @@ pub fn router_with_token(state: Arc<AppState>, token: Option<String>) -> Router 
     Router::new()
         .route("/v1/queues", get(list_queues))
         .route("/v1/queues/{name}", put(configure_queue).get(get_queue))
+        .route(
+            "/v1/resources/{name}",
+            put(configure_resource).get(get_resource),
+        )
+        .route("/v1/resources/{name}/acquire", post(acquire))
         .route("/v1/tasks", post(submit))
         .route(
             "/v1/tasks:batch",
@@ -256,7 +261,29 @@ async fn configure_queue(
             Ok(inner.sched.queue_config(&name).cloned().unwrap_or_default())
         })
         .await??;
+    st.work_changed.notify_waiters(); // a limit may have been raised
     tracing::info!(queue = %name, ?config, "queue configured");
+    Ok(Json(config))
+}
+
+async fn get_resource(
+    State(st): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> ApiResult<Json<ResourceConfig>> {
+    st.run(|inner, _| inner.sched.resource_config(&name))
+        .map(Json)
+        .ok_or_else(|| ApiError::Domain(Error::Invalid(format!("resource {name} does not exist"))))
+}
+
+async fn configure_resource(
+    State(st): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Json(config): Json<ResourceConfig>,
+) -> ApiResult<Json<ResourceConfig>> {
+    st.run_durable(|inner, _| inner.sched.configure_resource(&name, config))
+        .await??;
+    st.work_changed.notify_waiters();
+    tracing::info!(resource = %name, ?config, "resource configured");
     Ok(Json(config))
 }
 
@@ -349,6 +376,39 @@ async fn control_queue(
         .await??;
     tracing::warn!(queue = %name, %actor, action = action.as_str(), "queue control applied");
     Ok(Json(config))
+}
+
+#[derive(Deserialize)]
+struct AcquireBody {
+    #[serde(default)]
+    wait_ms: u64,
+}
+
+#[derive(Serialize)]
+struct AcquireResponse {
+    granted: bool,
+}
+
+/// Longest sleep between tries, so a changed limit reaches waiting callers soon.
+const ACQUIRE_RECHECK: Duration = Duration::from_millis(100);
+
+/// Waits up to `wait_ms` for permission to call a resource once.
+async fn acquire(
+    State(st): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    Json(body): Json<AcquireBody>,
+) -> ApiResult<Json<AcquireResponse>> {
+    let deadline = Instant::now() + Duration::from_millis(body.wait_ms).min(MAX_WAIT);
+    loop {
+        let Some(wait) = st.run(|inner, now| inner.sched.acquire(&name, now))? else {
+            return Ok(Json(AcquireResponse { granted: true }));
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(Json(AcquireResponse { granted: false }));
+        }
+        tokio::time::sleep(wait.min(left).min(ACQUIRE_RECHECK)).await;
+    }
 }
 
 #[derive(Deserialize)]
@@ -1123,12 +1183,21 @@ async fn poll(State(st): State<Arc<AppState>>, Json(body): Json<PollBody>) -> Js
                 queue_paused,
             });
         }
+        // A rate limit frees up with time, not with an event.
+        let wake = st
+            .run(|inner, now| inner.sched.rate_wait(&body.queue, now))
+            .map_or(deadline, |wait| {
+                deadline.min(Instant::now() + wait.max(MIN_RATE_SLEEP))
+            });
         tokio::select! {
             () = &mut notified => {}
-            () = tokio::time::sleep_until(deadline.into()) => {}
+            () = tokio::time::sleep_until(wake.into()) => {}
         }
     }
 }
+
+/// Shortest sleep of a poll held back by a rate limit.
+const MIN_RATE_SLEEP: Duration = Duration::from_millis(1);
 
 async fn metrics(State(st): State<Arc<AppState>>) -> impl IntoResponse {
     (

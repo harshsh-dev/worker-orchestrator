@@ -4,7 +4,7 @@ use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 use sqlx::{Row, types::Json};
 use wo_core::{
     AuditEntry, Change, DeadLetter, GraphRecord, KeyRecord, PageRequest, PagedCount, QueueConfig,
-    Stored, TaskId, TaskRecord, TaskState,
+    ResourceConfig, Stored, TaskId, TaskRecord, TaskState,
 };
 
 use crate::{
@@ -517,6 +517,17 @@ fn priority_of(v: i16) -> u8 {
 
 impl Store for PgStore {
     async fn load(&self) -> Result<Snapshot, StoreError> {
+        let resources = sqlx::query("SELECT name, config FROM wo_resources")
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|row| {
+                Ok((
+                    row.try_get::<String, _>("name")?,
+                    row.try_get::<Json<ResourceConfig>, _>("config")?.0,
+                ))
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()?;
         let queues = sqlx::query("SELECT name, config FROM wo_queues")
             .fetch_all(&self.pool)
             .await?
@@ -543,6 +554,7 @@ impl Store for PgStore {
             .collect::<Result<Vec<_>, sqlx::Error>>()?;
         Ok(Snapshot {
             queues,
+            resources,
             tasks,
             graphs,
             ..Snapshot::default()
@@ -582,6 +594,16 @@ impl Store for PgStore {
                 Change::UpsertQueue { name, config } => {
                     sqlx::query(
                         "INSERT INTO wo_queues (name, config) VALUES ($1, $2)
+                         ON CONFLICT (name) DO UPDATE SET config = EXCLUDED.config, updated_at = now()",
+                    )
+                    .bind(name)
+                    .bind(Json(config))
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                Change::UpsertResource { name, config } => {
+                    sqlx::query(
+                        "INSERT INTO wo_resources (name, config) VALUES ($1, $2)
                          ON CONFLICT (name) DO UPDATE SET config = EXCLUDED.config, updated_at = now()",
                     )
                     .bind(name)
@@ -727,6 +749,17 @@ impl Store for PgStore {
         )
         .execute(&mut *tx)
         .await?;
+        let resources = sqlx::query("SELECT name, config FROM wo_resources")
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(|row| {
+                Ok((
+                    row.try_get::<String, _>("name")?,
+                    row.try_get::<Json<ResourceConfig>, _>("config")?.0,
+                ))
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()?;
         let queues = sqlx::query("SELECT name, config FROM wo_queues")
             .fetch_all(&mut *tx)
             .await?
@@ -777,6 +810,7 @@ impl Store for PgStore {
         }
         Ok(Snapshot {
             queues,
+            resources,
             tasks,
             graphs,
             paged,

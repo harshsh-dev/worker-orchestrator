@@ -211,6 +211,9 @@ async fn lead(
         tracing::error!(%err, "cannot rebuild state from the store");
         std::io::Error::other(err.to_string())
     })?;
+    for (name, config) in snapshot.resources {
+        sched.restore_resource(name, config);
+    }
     sched.raise_seq(max_seq);
     for count in paged_counts {
         sched.add_paged(count);
