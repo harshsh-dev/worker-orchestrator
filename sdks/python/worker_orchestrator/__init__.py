@@ -9,7 +9,7 @@ from .client import (
     TaskTimeout,
     TransportError,
 )
-from .plan import block, parallel, sequence
+from .plan import block, parallel, retry_policy, sequence
 from .worker import Context, FailedBlock, Failure, FatalError, LeaseLost, Sleeping, Worker
 
 __all__ = [
@@ -29,5 +29,6 @@ __all__ = [
     "Worker",
     "block",
     "parallel",
+    "retry_policy",
     "sequence",
 ]

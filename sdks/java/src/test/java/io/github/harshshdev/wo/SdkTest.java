@@ -81,6 +81,46 @@ class SdkTest {
         assertEquals(8, client.run(queue, new Item(4)).result(Integer.class));
     }
 
+    static final class ValidationException extends RuntimeException {
+        ValidationException(String message) {
+            super(message);
+        }
+    }
+
+    @Test
+    void retryPolicies() {
+        AtomicInteger tries = new AtomicInteger();
+        worker.on("check", ctx -> {
+            tries.incrementAndGet();
+            throw new ValidationException("amount < 0");
+        }).on("flaky", ctx -> {
+            tries.incrementAndGet();
+            if (ctx.attempt() < 4) {
+                throw new java.io.IOException("slow");
+            }
+            return ctx.attempt();
+        }).start();
+        // The worker reports Throwable.toString(): the class name comes first.
+        RetryPolicy policy = new RetryPolicy().initialMs(5)
+                .nonRetryableErrors(ValidationException.class.getName());
+        var e = assertThrows(TaskFailedException.class,
+                () -> client.run(queue, null, block("check"), new TaskOptions().retry(policy)));
+        assertEquals(1, tries.getAndSet(0));
+        assertEquals(1, e.task().retry().path("non_retryable_errors").size());
+        Task task = client.run(queue, null, block("flaky").retry(new RetryPolicy().maxAttempts(4).multiplier(1)),
+                new TaskOptions().retry(policy));
+        assertEquals(4, task.result("flaky", Integer.class));
+        assertEquals(4, tries.get());
+        Task waiting = client.submit(queue + "-idle", null, null,
+                new TaskOptions().retry(new RetryPolicy().initialMs(60_000).maxMs(90_000).maxAttempts(2)));
+        Task details = client.get(waiting.id());
+        assertEquals(60_000, details.retry().path("initial_ms").asLong());
+        assertEquals(90_000, details.retry().path("max_ms").asLong());
+        assertNull(details.nextRetryAtMs());
+        assertThrows(ApiException.class,
+                () -> client.submit(queue, null, null, new TaskOptions().retry(new RetryPolicy().multiplier(0.5))));
+    }
+
     @Test
     void errorsAreRetriedButFatalOnesAreNot() {
         AtomicInteger tries = new AtomicInteger();

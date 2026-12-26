@@ -114,6 +114,53 @@ func TestErrorsAreRetriedButFatalOnesAreNot(t *testing.T) {
 	}
 }
 
+type validationError struct{}
+
+func (validationError) Error() string { return "ValidationError: amount < 0" }
+
+func TestRetryPolicies(t *testing.T) {
+	ctx, client, w := setup(t)
+	var tries atomic.Int32
+	w.On("check", func(context.Context, *Execution) (any, error) {
+		tries.Add(1)
+		return nil, validationError{}
+	})
+	w.On("flaky", func(_ context.Context, e *Execution) (any, error) {
+		tries.Add(1)
+		if e.Attempt < 4 {
+			return nil, errors.New("slow")
+		}
+		return e.Attempt, nil
+	})
+	start(t, w)
+	policy := &RetryPolicy{InitialMs: 5, NonRetryableErrors: []string{"ValidationError"}}
+	_, err := client.Run(ctx, Request{Queue: w.queue, Plan: Block("check"), Retry: policy})
+	var failed *TaskFailedError
+	if !errors.As(err, &failed) || tries.Swap(0) != 1 {
+		t.Fatal("a non-retryable error was retried", err)
+	}
+	// The block allows more attempts than the queue's 3.
+	plan := Block("flaky", Retry(RetryPolicy{MaxAttempts: 4, Multiplier: 1}))
+	task, err := client.Run(ctx, Request{Queue: w.queue, Plan: plan, Retry: policy})
+	check(t, err)
+	var n int
+	check(t, task.BlockResult("flaky", &n))
+	if n != 4 || tries.Load() != 4 {
+		t.Fatal(n, tries.Load())
+	}
+	waiting, err := client.Submit(ctx, Request{Queue: w.queue + "-idle", Retry: &RetryPolicy{InitialMs: 60_000, MaxAttempts: 2}})
+	check(t, err)
+	got, err := client.Get(ctx, waiting.ID)
+	check(t, err)
+	want := RetryPolicy{InitialMs: 60_000, Multiplier: 2, MaxMs: 60_000, MaxAttempts: 2}
+	if got.Retry == nil || !reflect.DeepEqual(*got.Retry, want) || got.NextRetryAtMs != 0 {
+		t.Fatal(got.Retry, got.NextRetryAtMs)
+	}
+	if _, err := client.Submit(ctx, Request{Queue: w.queue, Retry: &RetryPolicy{Multiplier: 0.5}}); err == nil {
+		t.Fatal("a multiplier below 1 was accepted")
+	}
+}
+
 func TestOnFailureSteps(t *testing.T) {
 	ctx, client, w := setup(t)
 	w.On("charge", func(ctx context.Context, e *Execution) (any, error) {

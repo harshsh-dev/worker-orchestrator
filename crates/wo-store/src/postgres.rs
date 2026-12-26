@@ -143,6 +143,9 @@ fn record_from_row(row: &PgRow) -> Result<TaskRecord, StoreError> {
             .try_get::<Option<Json<wo_core::Timeouts>>, _>("timeouts")?
             .map(|j| j.0),
         wake_at_ms: row.try_get::<Option<i64>, _>("wake_at_ms")?.map(u64_of),
+        retry: row
+            .try_get::<Option<Json<wo_core::RetryPolicy>>, _>("retry")?
+            .map(|j| j.0),
     })
 }
 
@@ -175,6 +178,7 @@ struct Columns {
     idempotency_ttl_ms: Vec<Option<i64>>,
     timeouts: Vec<Option<String>>,
     wake_at_ms: Vec<Option<i64>>,
+    retry: Vec<Option<String>>,
     /// For new rows only: held in memory.
     resident: Vec<bool>,
 }
@@ -220,6 +224,8 @@ impl Columns {
                 .and_then(|t| serde_json::to_string(t).ok()),
         );
         self.wake_at_ms.push(r.wake_at_ms.map(i64_of));
+        self.retry
+            .push(r.retry.as_ref().and_then(|p| serde_json::to_string(p).ok()));
     }
 }
 
@@ -228,21 +234,22 @@ INSERT INTO wo_tasks (
     id, queue, state, payload, concurrency_key, idempotency_key, priority, attempt, max_attempts,
     seq, created_at_ms, start_deadline_ms, retry_at_ms, lease_token, lease_expires_ms,
     cancel_requested, result, error, trace_context, finished_at_ms, parent_id, block, checkpoints,
-    idempotency_ttl_ms, timeouts, wake_at_ms, resident, updated_at)
+    idempotency_ttl_ms, timeouts, wake_at_ms, resident, retry, updated_at)
 SELECT id, queue, state, payload::jsonb, concurrency_key, idempotency_key, priority, attempt,
     max_attempts, seq, created_at_ms, start_deadline_ms, retry_at_ms, lease_token, lease_expires_ms,
     cancel_requested, result::jsonb, error, trace_context, finished_at_ms, parent_id, block,
-    checkpoints::jsonb, idempotency_ttl_ms, timeouts::jsonb, wake_at_ms, resident, now()
+    checkpoints::jsonb, idempotency_ttl_ms, timeouts::jsonb, wake_at_ms, resident, retry::jsonb,
+    now()
 FROM UNNEST(
     $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::smallint[],
     $8::int[], $9::int[], $10::bigint[], $11::bigint[], $12::bigint[], $13::bigint[],
     $14::bigint[], $15::bigint[], $16::bool[], $17::text[], $18::text[], $19::text[], $20::bigint[],
     $21::uuid[], $22::text[], $23::text[], $24::bigint[], $25::text[],
-    $26::bigint[], $27::bool[]
+    $26::bigint[], $27::bool[], $28::text[]
 ) AS u(id, queue, state, payload, concurrency_key, idempotency_key, priority, attempt,
     max_attempts, seq, created_at_ms, start_deadline_ms, retry_at_ms, lease_token,
     lease_expires_ms, cancel_requested, result, error, trace_context, finished_at_ms,
-    parent_id, block, checkpoints, idempotency_ttl_ms, timeouts, wake_at_ms, resident)
+    parent_id, block, checkpoints, idempotency_ttl_ms, timeouts, wake_at_ms, resident, retry)
 ON CONFLICT (id) DO UPDATE SET
     state = EXCLUDED.state,
     attempt = EXCLUDED.attempt,
@@ -624,6 +631,7 @@ impl Store for PgStore {
                 .bind(&cols.timeouts)
                 .bind(&cols.wake_at_ms)
                 .bind(&cols.resident)
+                .bind(&cols.retry)
                 .execute(&mut *tx)
                 .await?;
         }

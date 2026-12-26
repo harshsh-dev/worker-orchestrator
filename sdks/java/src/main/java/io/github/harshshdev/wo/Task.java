@@ -51,6 +51,18 @@ public final class Task {
         return json.path("archived").asBoolean(false);
     }
 
+    /** The retry policy in effect, every field resolved; null if not shown. */
+    public JsonNode retry() {
+        JsonNode retry = json.get("retry");
+        return retry == null || retry.isNull() ? null : retry;
+    }
+
+    /** While the task waits for a retry: when it starts, in ms since the Unix epoch; else null. */
+    public Long nextRetryAtMs() {
+        JsonNode at = json.get("next_retry_at_ms");
+        return at == null || at.isNull() ? null : at.asLong();
+    }
+
     /** The result. Of a task with a plan: the results of its blocks by name. */
     public <T> T result(Class<T> type) {
         return Json.read(mapper, json.path("result"), type, "result");

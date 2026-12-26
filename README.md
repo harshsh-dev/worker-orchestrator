@@ -176,6 +176,7 @@ its state from PostgreSQL.
 | Start deadline | A task not started within `start_deadline_ms` expires instead of running late |
 | Timeouts | `timeout_ms`: longest one attempt may run, even while its worker heartbeats; then it fails and is retried. `max_duration_ms`: longest all attempts together may take, from the first start; then it fails for good. Per task, or per block in a plan |
 | Pause, drain | Operators pause a queue (no new leases), drain it (no new tasks), and resume it; each action is audited and counted. See [`docs/QUEUE_CONTROLS.md`](docs/QUEUE_CONTROLS.md) |
+| Retry policies | Per task and per block: first wait, multiplier, longest wait, attempts, and errors that are never retried; shown in task details with the next retry time. See [`docs/RETRY_POLICY.md`](docs/RETRY_POLICY.md) |
 | Dead letters | A task that fails for good can be listed by queue, error and time, and replayed alone or in bulk; replays are linked to their original. See [`docs/DEAD_LETTERS.md`](docs/DEAD_LETTERS.md) |
 | Batch, outbox | `POST /v1/tasks:batch` submits up to 1,000 tasks at once. `wo-relay` submits an outbox table that a service writes in its own transactions; `wo-kafka-bridge` submits Kafka messages. See [`docs/OUTBOX.md`](docs/OUTBOX.md) |
 | Sync submit | `wait_ms` on submit: the call waits for the result (up to 30 s), else returns 202 with the current state |
@@ -218,7 +219,7 @@ HTTP and JSON, version 1.
 | `GET /v1/queues` | Queue stats |
 | `POST /v1/queues/{name}/pause`, `/drain`, `/resume` | Stop handing out tasks, refuse new ones, or both; resume. Needs `actor` (or `X-Actor`), takes `reason`. See [queue controls](docs/QUEUE_CONTROLS.md) |
 | `GET /v1/audit` | Operator actions on queues, newest first (`queue`, `limit`, `before`) |
-| `POST /v1/tasks` | Submit (`queue`, `payload`, optional `concurrency_key`, `idempotency_key`, `idempotency_ttl_ms`, `priority`, `max_attempts`, `start_deadline_ms`, `delay_ms`, `timeout_ms`, `max_duration_ms`, `wait_ms`, `plan`, `on_failure`) |
+| `POST /v1/tasks` | Submit (`queue`, `payload`, optional `concurrency_key`, `idempotency_key`, `idempotency_ttl_ms`, `priority`, `max_attempts`, `start_deadline_ms`, `delay_ms`, `timeout_ms`, `max_duration_ms`, `wait_ms`, `plan`, `on_failure`, `retry`, see [retry policies](docs/RETRY_POLICY.md)) |
 | `POST /v1/tasks:batch` | Submit up to 1,000 tasks (`{"tasks": [...]}`), with a result per task. See [batch, outbox and Kafka](docs/OUTBOX.md) |
 | `GET /v1/tasks/{id}` | Task status and result |
 | `POST /v1/tasks/{id}/cancel` | Cancel |

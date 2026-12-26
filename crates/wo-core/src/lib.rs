@@ -22,4 +22,6 @@ mod paging_tests;
 #[cfg(test)]
 mod queue_control_tests;
 #[cfg(test)]
+mod retry_policy_tests;
+#[cfg(test)]
 mod tests;

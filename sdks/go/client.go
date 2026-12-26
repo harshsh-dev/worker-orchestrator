@@ -141,6 +141,10 @@ type Task struct {
 	// Archived is true if that earlier task was already removed: its state is final, but
 	// its result, error and blocks are no longer kept.
 	Archived bool `json:"archived"`
+	// Retry is the retry policy in effect, every field resolved.
+	Retry *RetryPolicy `json:"retry"`
+	// NextRetryAtMs: while the task waits for a retry, when it starts (unix ms).
+	NextRetryAtMs int64 `json:"next_retry_at_ms"`
 }
 
 // BlockState is the state of one block of a task: pending, active, succeeded, failed,
@@ -197,6 +201,8 @@ type Request struct {
 	// DelayMs starts the task this long after the submit; until then it is sleeping and
 	// holds nothing.
 	DelayMs int64 `json:"delay_ms,omitempty"`
+	// Retry says how failed attempts are retried; with a plan, the default of its blocks.
+	Retry *RetryPolicy `json:"retry,omitempty"`
 	// Traceparent continues a W3C trace.
 	Traceparent string `json:"-"`
 	WaitMs      *int64 `json:"wait_ms,omitempty"`
