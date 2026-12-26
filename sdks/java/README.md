@@ -1,13 +1,13 @@
 # Java SDK
 
 Java 17 or newer. Its only dependency is Jackson. It is not on Maven Central yet, so install it from a
-clone of tag `v0.3.0` with `cd sdks/java && mvn install`, then:
+clone of tag `v0.4.0` with `cd sdks/java && mvn install`, then:
 
 ```xml
 <dependency>
   <groupId>io.github.harshsh-dev</groupId>
   <artifactId>worker-orchestrator</artifactId>
-  <version>0.3.0</version>
+  <version>0.4.0</version>
 </dependency>
 ```
 

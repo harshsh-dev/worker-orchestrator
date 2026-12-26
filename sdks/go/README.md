@@ -3,7 +3,7 @@
 Go 1.22 or newer, no dependencies.
 
 ```sh
-go get github.com/harshsh-dev/worker-orchestrator/sdks/go@v0.3.0
+go get github.com/harshsh-dev/worker-orchestrator/sdks/go@v0.4.0
 ```
 
 ```go
