@@ -14,9 +14,14 @@ struct Hello;
 impl Handler for Hello {
     async fn handle(&self, ctx: TaskContext) -> Result<Value, HandlerError> {
         match ctx.block.as_deref() {
-            Some("load") => Ok(json!({ "name": ctx.task_payload["name"] })),
+            Some("load") => Ok(json!({ "name": ctx.task_payload.get("name") })),
             Some("greet") => {
-                let name = ctx.results["load"]["name"].as_str().unwrap_or("nobody");
+                let name = ctx
+                    .results
+                    .get("load")
+                    .and_then(|r| r.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("nobody");
                 Ok(json!(format!("Hello, {name}!")))
             }
             other => Err(HandlerError::fatal(format!("unknown block {other:?}"))),

@@ -60,8 +60,11 @@ Code that takes client input (plans, policies) also has property tests in
 `crates/wo-core/src/property_tests.rs`; run more cases with `PROPTEST_CASES=5000`.
 For a change to critical logic, `cargo mutants --in-diff <diff>` shows changes the tests miss.
 
-Production code must not panic: clippy denies `unwrap`, `expect`, `panic!`, `unreachable!`, `todo!`
-and `unimplemented!` outside tests. Return an error instead.
+Production code must not panic: clippy denies `unwrap`, `expect`, `panic!`, `unreachable!`, `todo!`,
+`unimplemented!` and indexing (`v[i]`, `&s[a..b]`, `map["key"]`) outside tests. Return an error
+instead, and read with `get`, `get_mut`, `first` or a slice pattern such as `let [one] = v.as_slice()`.
+In a JSON value, `value["key"]` is safe, but in a `serde_json::Map` a missing key panics; use
+`.get("key")` for both.
 
 Changes to an SDK also run that SDK's tests against a local server (see `sdks/README.md`).
 For coverage, `cargo llvm-cov --workspace` shows what your tests reach. New code should be

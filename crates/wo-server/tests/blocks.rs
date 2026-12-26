@@ -1,6 +1,6 @@
 //! End to end: a multi-block task over real HTTP, with SDK workers, a worker that dies
 //! mid-block, resume from sub-block checkpoints and fencing of the dead worker.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

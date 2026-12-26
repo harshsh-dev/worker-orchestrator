@@ -1,6 +1,6 @@
 //! End to end: brief outages do not lose finished work, and input the store cannot hold
 //! is refused instead of blocking every later write.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};

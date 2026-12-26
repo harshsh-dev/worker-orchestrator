@@ -1,7 +1,7 @@
 //! End to end on PostgreSQL: an idempotency key keeps returning its task after the task was
 //! removed by retention, also after a restart, and runs again only once its TTL is over.
 //! Skipped unless `DATABASE_URL` is set.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};

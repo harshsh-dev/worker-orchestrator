@@ -1,6 +1,6 @@
 //! The outbox relay on PostgreSQL, against an orchestrator on PostgreSQL. Skipped unless
 //! `DATABASE_URL` is set.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 #![cfg(unix)]
 
 use std::collections::HashMap;

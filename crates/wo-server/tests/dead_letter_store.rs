@@ -1,6 +1,6 @@
 //! Dead letters with stores that cannot keep them or fail: answers stay clear, nothing is
 //! made twice, and a takeover is noticed.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::sync::Arc;
 use std::time::Duration;
