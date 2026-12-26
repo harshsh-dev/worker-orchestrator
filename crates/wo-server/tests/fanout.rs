@@ -230,10 +230,8 @@ async fn a_handler_spawns_children_and_waits_for_them() {
         .text()
         .await
         .unwrap();
-    assert!(
-        metrics.contains(r#"wo_child_joins_total{outcome="succeeded",queue="parents"} 1"#),
-        "{metrics}"
-    );
+    let joins = r#"wo_child_joins_total{outcome="succeeded",queue="parents"} 1"#;
+    assert!(metrics.contains(joins), "/metrics lacks {joins}");
 }
 
 async fn fresh_db() -> Option<String> {
