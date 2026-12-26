@@ -617,6 +617,7 @@ impl AppState {
                 | Event::Requeued { .. }
                 | Event::LeaseExpired { .. }
                 | Event::Woke { .. }
+                | Event::Joined { .. }
                 | Event::QueueControlled { .. } => {
                     wake_pollers = true;
                 }
@@ -624,7 +625,8 @@ impl AppState {
                 | Event::Retrying { .. }
                 | Event::Checkpointed { .. }
                 | Event::TimedOut { .. }
-                | Event::Sleeping { .. } => {}
+                | Event::Sleeping { .. }
+                | Event::Awaiting { .. } => {}
             }
         }
         drop(inner);
@@ -750,6 +752,7 @@ async fn pager<S: Store>(state: Weak<AppState>, store: S) {
         if !st.is_serving() {
             continue;
         }
+        more |= cancel_stored_children(&st, &store).await;
         let requests = st.run(|inner, now| inner.sched.page_requests(now));
         if requests.is_empty() {
             continue;
@@ -788,6 +791,32 @@ async fn pager<S: Store>(state: Weak<AppState>, store: S) {
             }
         }
     }
+}
+
+/// Most children waiting in the store that one round loads to cancel.
+const STORE_CANCELS_PER_ROUND: usize = 1_000;
+
+/// Loads and cancels children waiting in the store whose join was decided or whose parent
+/// ended, as a cancel through the API would. Returns true if more are left. A child missed
+/// here (the orchestrator restarted) is cancelled when paging loads it.
+async fn cancel_stored_children<S: Store>(st: &AppState, store: &S) -> bool {
+    let ids = st.run(|inner, _| inner.sched.take_store_cancels(STORE_CANCELS_PER_ROUND));
+    if ids.is_empty() {
+        return false;
+    }
+    let more = ids.len() >= STORE_CANCELS_PER_ROUND;
+    if st.flush().await.is_err() {
+        return more; // the lazy cancel on load covers them
+    }
+    for id in ids {
+        match store.claim(id).await {
+            // Loading it cancels it (see `Scheduler::unwanted_child`).
+            Ok(Some(item)) => st.run(|inner, now| inner.sched.page_in_one(item, now)),
+            Ok(None) => {} // already in memory, finished, or removed
+            Err(err) => tracing::warn!(%err, %id, "cannot load a child to cancel it"),
+        }
+    }
+    more
 }
 
 /// Releases a queue's tasks the store marks as in memory that are not.

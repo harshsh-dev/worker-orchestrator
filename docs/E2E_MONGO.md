@@ -52,6 +52,20 @@ What sets the speed, with 20,000 workflows:
   a third each.
 - **Dead worker**: its 34 running blocks went to the others when their 10 s leases expired.
 
+### Adding workers (2026-12-26, version 0.4.0)
+
+20,000 workflows with `API_LIMIT=300`, three runs on one stack while workers were added with
+`scripts/e2e_mongo.sh compose up -d --no-build --scale mongo-worker=N mongo-worker`. Peaks are read from
+Prometheus while blocks ran.
+
+| Workers (API slots) | Time | Workflows/s | End to end p50 / p99 | Orchestrator peak CPU / memory | Each worker, peak CPU |
+| ---: | ---: | ---: | --- | --- | --- |
+| 1 (100) | 25.5 s | 786 | 10.4 / 20.0 s | 0.60 of 1 CPU / 266 MB | 0.50 of 0.5 (full) |
+| 3 (300) | 9.4 s | 2,127 | 2.7 / 4.6 s | 0.82 of 1 CPU / 381 MB | 0.49 of 0.5 |
+| 5 (500) | 8.9 s | 2,239 | 0.7 / 1.75 s | 0.91 of 1 CPU / 426 MB | 0.34 of 0.5 |
+
+![Three runs with 1, 3 and 5 workers](img/e2e-mongo-workers.png)
+
 ![100,000 workflows](img/e2e-mongo-100k.png)
 
 One workflow in Jaeger; nearly all of its 1.5 minutes is waiting for the API queue:

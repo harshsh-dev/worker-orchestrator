@@ -21,14 +21,18 @@ use uuid::Uuid;
 
 use crate::error::Error;
 use crate::model::{
-    AuditEntry, BlockView, Change, Checkpoint, DeadLetter, EffectiveRetry, FailedBlock, Failure,
-    GraphRecord, KeyRecord, LeasedTask, MAX_IDEMPOTENCY_TTL_MS, Outcome, PageRequest, PagedCount,
-    QueueAction, QueueConfig, QueueStats, RetryPolicy, SleepAck, Stored, SubmitRequest, TaskId,
-    TaskRecord, TaskState, TaskView, Timeouts,
+    AuditEntry, BlockView, Change, Checkpoint, ChildGroup, DeadLetter, EffectiveRetry, FailedBlock,
+    Failure, GraphRecord, KeyRecord, LeasedTask, MAX_IDEMPOTENCY_TTL_MS, Outcome, PageRequest,
+    PagedCount, QueueAction, QueueConfig, QueueStats, RetryPolicy, SleepAck, SpawnedBy, Stored,
+    SubmitRequest, TaskId, TaskRecord, TaskState, TaskView, Timeouts,
 };
 use crate::packed::Packed;
 use crate::plan::{Actions, BlockState, Graph, NodeStatus, Step};
 use crate::validate;
+
+mod fanout;
+use fanout::child_id;
+pub use fanout::child_id_of;
 
 /// Longest wait between attempts unless a retry policy says otherwise (or starts longer).
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
@@ -141,6 +145,19 @@ pub enum Event {
         queue: String,
         lag: Duration,
     },
+    /// An execution waits for a group of its children (its handler called `await`).
+    Awaiting {
+        run: RunRef,
+        queue: String,
+        group: String,
+    },
+    /// The join of a group of children was decided.
+    Joined {
+        run: RunRef,
+        queue: String,
+        group: String,
+        outcome: NodeStatus,
+    },
     /// A multi-block task reached a terminal state.
     TaskFinished {
         id: TaskId,
@@ -200,6 +217,10 @@ struct Task {
     wake_at: Option<Instant>,
     /// Retry settings of its own (its block's and task's), beside the queue's.
     retry: Option<Box<RetryPolicy>>,
+    /// For a child task: the execution that spawned it.
+    spawned_by: Option<Box<SpawnedBy>>,
+    /// Groups of child tasks this execution spawned.
+    children: Vec<ChildGroup>,
     /// See `Task::compact`.
     compacted: bool,
 }
@@ -304,6 +325,8 @@ impl Task {
             retry: None,
             next_retry_at_ms: None,
             finished_at_ms: None,
+            spawned_by: self.spawned_by.as_deref().cloned(),
+            children: self.children.clone(),
         }
     }
 
@@ -336,6 +359,8 @@ impl Task {
             timeouts: self.limits.as_ref().map(|l| l.record(clock)),
             wake_at_ms: self.wake_at.map(|t| clock.ms_of(t)),
             retry: self.retry.as_deref().cloned(),
+            spawned_by: self.spawned_by.as_deref().cloned(),
+            children: self.children.clone(),
         }
     }
 
@@ -374,6 +399,8 @@ impl Task {
             limits: r.timeouts.map(|t| Limits::from_record(t, clock)),
             wake_at: r.wake_at_ms.map(|ms| clock.instant_of(ms)),
             retry: r.retry.map(Box::new),
+            spawned_by: r.spawned_by.map(Box::new),
+            children: r.children,
             compacted: false,
         }
     }
@@ -390,9 +417,13 @@ impl Task {
         (Reverse(self.priority), self.seq, self.ord, self.id)
     }
 
+    fn has_unfinished_children(&self) -> bool {
+        self.children.iter().any(ChildGroup::has_unfinished)
+    }
+
     /// True once a worker took the execution: it then holds its key slot until it ends.
     fn has_run(&self) -> bool {
-        self.attempt > 0 || !self.checkpoints.is_empty()
+        self.attempt > 0 || !self.checkpoints.is_empty() || !self.children.is_empty()
     }
 }
 
@@ -510,6 +541,12 @@ pub struct Scheduler {
     finished_graphs: VecDeque<(Instant, TaskId)>,
     /// Block executions that finished and whose task has not been advanced yet.
     graph_inbox: Vec<TaskId>,
+    /// Child tasks that ended and whose parent has not counted them yet.
+    child_inbox: Vec<TaskId>,
+    /// Executions with children that ended; their children's `on_parent_close` is due.
+    closed_parents: Vec<TaskId>,
+    /// Children waiting in the store that must be cancelled (see `take_store_cancels`).
+    store_cancels: Vec<TaskId>,
     dirty_graphs: HashSet<TaskId>,
     deleted_graphs: Vec<TaskId>,
     /// Task-level concurrency keys of multi-block tasks, by (queue, key).
@@ -586,6 +623,8 @@ struct GraphTask {
     errors: Vec<Option<String>>,
     /// Default retry settings of its blocks.
     retry: Option<RetryPolicy>,
+    /// For a child task: the execution that spawned it.
+    spawned_by: Option<Box<SpawnedBy>>,
     /// See `GraphTask::compact`.
     compacted: bool,
 }
@@ -631,6 +670,8 @@ impl GraphTask {
             retry: None,
             next_retry_at_ms: None,
             finished_at_ms: None,
+            spawned_by: self.spawned_by.as_deref().cloned(),
+            children: Vec::new(),
         }
     }
 
@@ -737,6 +778,7 @@ impl GraphTask {
                 .collect(),
             block_errors: self.errors.clone(),
             decided: self.graph.decided().to_vec(),
+            spawned_by: self.spawned_by.as_deref().cloned(),
         }
     }
 
@@ -782,6 +824,7 @@ impl GraphTask {
                 .collect(),
             errors: r.block_errors,
             retry: r.retry,
+            spawned_by: r.spawned_by.map(Box::new),
             compacted: false,
         })
     }
@@ -865,6 +908,9 @@ impl Scheduler {
             graph_idempotency: HashMap::new(),
             finished_graphs: VecDeque::new(),
             graph_inbox: Vec::new(),
+            child_inbox: Vec::new(),
+            closed_parents: Vec::new(),
+            store_cancels: Vec::new(),
             dirty_graphs: HashSet::new(),
             deleted_graphs: Vec::new(),
             graph_keys: HashMap::new(),
@@ -1142,8 +1188,17 @@ impl Scheduler {
                     .entry(task.queue.clone())
                     .or_insert_with(|| QueueState::new(config))
                     .unpage(priority);
+                let unwanted = task
+                    .spawned_by
+                    .as_deref()
+                    .is_some_and(|link| self.unwanted_child(link));
                 self.tasks.insert(id, Box::new(task));
-                self.admit(id, now);
+                if unwanted {
+                    // Its parent ended, or its group was decided, while it waited in the store.
+                    self.finish(id, TaskState::Cancelled, None, now);
+                } else {
+                    self.admit(id, now);
+                }
                 true
             }
             Stored::Graph(r) => {
@@ -1166,8 +1221,18 @@ impl Scheduler {
                 }
                 self.next_seq = self.next_seq.max(g.seq);
                 let late = g.start_deadline.is_some_and(|d| d <= now);
+                let unwanted = g
+                    .spawned_by
+                    .as_deref()
+                    .is_some_and(|link| self.unwanted_child(link));
                 self.graphs.insert(id, Box::new(g));
-                if late {
+                if unwanted {
+                    if let Some(g) = self.graphs.get_mut(&id) {
+                        g.cancel_requested = true;
+                        g.graph.cancel(false); // nothing started: this marks the blocks skipped
+                    }
+                    self.close_graph(id, TaskState::Cancelled, now);
+                } else if late {
                     self.expire_graph(id, now);
                 } else {
                     self.admit_graph(id, now);
@@ -1259,10 +1324,20 @@ impl Scheduler {
     /// Submits a task. Returns the task and whether it was newly created
     /// (false when an idempotency key matched an existing task).
     pub fn submit(&mut self, req: SubmitRequest, now: Instant) -> Result<(TaskView, bool), Error> {
+        self.submit_from(req, None, now)
+    }
+
+    /// Submits a task, or a child task of the execution `spawned_by` names.
+    fn submit_from(
+        &mut self,
+        req: SubmitRequest,
+        spawned_by: Option<SpawnedBy>,
+        now: Instant,
+    ) -> Result<(TaskView, bool), Error> {
         validate_name(&req.queue)?;
         validate::submit(&req)?;
         if req.plan.is_some() {
-            return self.submit_graph(req, now);
+            return self.submit_graph(req, spawned_by, now);
         }
         if req.on_failure.is_some() {
             return Err(Error::Invalid("on_failure needs a plan".into()));
@@ -1307,6 +1382,7 @@ impl Scheduler {
             parent: None,
             block: None,
             seq: None,
+            spawned_by,
         };
         if place == Place::Store {
             let task = self.new_task(new, now);
@@ -1449,9 +1525,10 @@ impl Scheduler {
             .or_insert_with(|| QueueState::new(default_config));
         let max_attempts = new.max_attempts.unwrap_or(queue.config.max_attempts).max(1);
 
-        let id = match new.parent {
-            Some((task, block)) => block_run_id(task, block),
-            None => Uuid::new_v4(),
+        let id = match (new.parent, &new.spawned_by) {
+            (Some((task, block)), _) => block_run_id(task, block),
+            (None, Some(link)) => child_id(link),
+            (None, None) => Uuid::new_v4(),
         };
         // Blocks of a multi-block task take the task's place in line, so work already
         // started finishes ahead of tasks submitted after it.
@@ -1498,6 +1575,8 @@ impl Scheduler {
             limits: Limits::new(new.timeout_ms, new.max_duration_ms),
             wake_at: new.delay_ms.map(|ms| now + Duration::from_millis(ms)),
             retry: new.retry.map(Box::new),
+            spawned_by: new.spawned_by.map(Box::new),
+            children: Vec::new(),
             compacted: false,
         }
     }
@@ -1517,6 +1596,7 @@ impl Scheduler {
     fn submit_graph(
         &mut self,
         mut req: SubmitRequest,
+        spawned_by: Option<SpawnedBy>,
         now: Instant,
     ) -> Result<(TaskView, bool), Error> {
         if let Some(key) = &req.idempotency_key
@@ -1553,7 +1633,7 @@ impl Scheduler {
         }
         let place = self.placement(&req.queue, req.delay_ms.is_some())?;
         let n = graph.blocks().len();
-        let id = Uuid::new_v4();
+        let id = spawned_by.as_ref().map_or_else(Uuid::new_v4, child_id);
         if !self.queues.contains_key(&req.queue) {
             self.dirty_queues.insert(req.queue.clone());
             self.queues.insert(
@@ -1597,6 +1677,7 @@ impl Scheduler {
             results: vec![None; n],
             errors: vec![None; n],
             retry: req.retry,
+            spawned_by: spawned_by.map(Box::new),
             compacted: false,
         };
         if place == Place::Store {
@@ -1788,6 +1869,7 @@ impl Scheduler {
                 parent: Some((id, b)),
                 block: Some(spec.name.clone()),
                 seq: Some(g.seq),
+                spawned_by: None,
             };
             let run = self.create_task(new, now);
             if let Some(slot) = self.graphs.get_mut(&id).and_then(|g| g.runs.get_mut(b)) {
@@ -1879,6 +1961,9 @@ impl Scheduler {
             q.page_after = None;
         }
         self.dirty_graphs.insert(id);
+        if g.spawned_by.is_some() {
+            self.child_inbox.push(id);
+        }
         self.finished_graphs.push_back((now, id));
         self.events.push(Event::TaskFinished {
             id,
@@ -1910,6 +1995,21 @@ impl Scheduler {
     /// Advances the tasks whose block executions finished, until nothing changes.
     /// Cancelling a block can finish it at once, so this loops.
     fn pump(&mut self, now: Instant) {
+        loop {
+            if let Some(child) = self.child_inbox.pop() {
+                self.child_finished(child, now);
+            } else if let Some(parent) = self.closed_parents.pop() {
+                self.parent_closed(parent, now);
+            } else if !self.graph_inbox.is_empty() {
+                self.pump_graphs(now);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Advances the tasks whose block executions finished.
+    fn pump_graphs(&mut self, now: Instant) {
         while let Some(run) = self.graph_inbox.pop() {
             let Some(task) = self.tasks.get(&run) else {
                 continue;
@@ -1952,7 +2052,7 @@ impl Scheduler {
         let Some(queue) = self.queues.get_mut(&task.queue) else {
             return;
         };
-        if task.parent.is_none() && task.attempt == 0 && task.checkpoints.is_empty() {
+        if task.parent.is_none() && !task.has_run() {
             queue.resident.insert(id);
         }
         match &task.concurrency_key {
@@ -2327,27 +2427,28 @@ impl Scheduler {
             self.timers.pop_first();
             let lag = now.saturating_duration_since(at);
             if let Some(task) = self.tasks.get_mut(&id) {
+                if task.state == TaskState::Waiting {
+                    // The end of its `max_duration_ms`, while it waits for its children.
+                    if let Some(l) = task.limits.as_ref().filter(|l| l.total_passed(now)) {
+                        let error = l.total_error();
+                        self.events.push(Event::TimedOut {
+                            run: task.run_ref(),
+                            queue: task.queue.clone(),
+                            total: true,
+                        });
+                        self.finish(id, TaskState::Failed, Some(error), now);
+                    }
+                    continue;
+                }
                 if task.state != TaskState::Sleeping || task.wake_at != Some(at) {
                     continue;
                 }
-                task.state = TaskState::Queued;
                 task.wake_at = None;
-                // The sleep did not use up an attempt: the next start takes the same number.
-                task.attempt = task.attempt.saturating_sub(1);
-                task.ready_since = now;
-                self.dirty.insert(id);
-                let (run, queue_name, holds) =
-                    (task.run_ref(), task.queue.clone(), task.holds_key_slot);
-                let key = task.ready_key();
+                let (run, queue_name) = (task.run_ref(), task.queue.clone());
                 if let Some(q) = self.queues.get_mut(&queue_name) {
                     q.sleeping = q.sleeping.saturating_sub(1);
-                    if holds {
-                        q.ready.insert(key);
-                    }
                 }
-                if !holds {
-                    self.admit(id, now);
-                }
+                self.requeue_after_wait(id, now);
                 self.events.push(Event::Woke {
                     run,
                     queue: queue_name,
@@ -2376,6 +2477,26 @@ impl Scheduler {
                 });
                 self.admit_graph(id, now);
             }
+        }
+    }
+
+    /// Queues an execution again after a sleep or a wait for its children. The wait did not
+    /// use up an attempt: the next start takes the same number. It kept its key slot.
+    fn requeue_after_wait(&mut self, id: TaskId, now: Instant) {
+        let Some(task) = self.tasks.get_mut(&id) else {
+            return;
+        };
+        task.state = TaskState::Queued;
+        task.attempt = task.attempt.saturating_sub(1);
+        task.ready_since = now;
+        self.dirty.insert(id);
+        let (queue_name, holds, key) = (task.queue.clone(), task.holds_key_slot, task.ready_key());
+        if holds {
+            if let Some(q) = self.queues.get_mut(&queue_name) {
+                q.ready.insert(key);
+            }
+        } else {
+            self.admit(id, now);
         }
     }
 
@@ -2423,18 +2544,8 @@ impl Scheduler {
     /// multi-block task skips its pending blocks and cancels its active ones; its failure
     /// steps then run if a worker had taken a block, and are not cancelled themselves.
     pub fn cancel(&mut self, id: TaskId, now: Instant) -> Result<TaskView, Error> {
-        if let Some(g) = self.graphs.get_mut(&id) {
-            if !g.state.is_terminal() && g.graph.status() == NodeStatus::Running {
-                g.cancel_requested = true;
-                let worked = g
-                    .runs
-                    .iter()
-                    .flatten()
-                    // An execution that is gone finished long ago.
-                    .any(|run| self.tasks.get(run).is_none_or(|t| t.has_run()));
-                let actions = g.graph.cancel(g.on_failure.is_some() && worked);
-                self.apply_actions(id, actions, now);
-            }
+        if self.graphs.contains_key(&id) {
+            self.cancel_graph(id, now);
             self.pump(now);
             return self
                 .graphs
@@ -2448,6 +2559,24 @@ impl Scheduler {
             .get(&id)
             .map(|t| t.view())
             .ok_or(Error::NotFound(id))
+    }
+
+    /// Cancels a multi-block task (see `cancel`), without advancing others.
+    fn cancel_graph(&mut self, id: TaskId, now: Instant) {
+        let Some(g) = self.graphs.get_mut(&id) else {
+            return;
+        };
+        if !g.state.is_terminal() && g.graph.status() == NodeStatus::Running {
+            g.cancel_requested = true;
+            let worked = g
+                .runs
+                .iter()
+                .flatten()
+                // An execution that is gone finished long ago.
+                .any(|run| self.tasks.get(run).is_none_or(|t| t.has_run()));
+            let actions = g.graph.cancel(g.on_failure.is_some() && worked);
+            self.apply_actions(id, actions, now);
+        }
     }
 
     fn cancel_run(&mut self, id: TaskId, now: Instant) -> Result<(), Error> {
@@ -2471,6 +2600,7 @@ impl Scheduler {
                 task.wake_at = None;
                 self.finish(id, TaskState::Cancelled, None, now);
             }
+            TaskState::Waiting => self.finish(id, TaskState::Cancelled, None, now),
             TaskState::Running => {
                 task.cancel_requested = true;
                 self.dirty.insert(id);
@@ -2545,6 +2675,12 @@ impl Scheduler {
         let queue_name = task.queue.clone();
         let key = task.concurrency_key.clone();
         let held = std::mem::replace(&mut task.holds_key_slot, false);
+        if task.spawned_by.is_some() {
+            self.child_inbox.push(id);
+        }
+        if !task.children.is_empty() {
+            self.closed_parents.push(id);
+        }
         if task.parent.is_some() {
             self.graph_inbox.push(id);
         } else if let Some(q) = self.queues.get_mut(&queue_name)
@@ -2921,7 +3057,8 @@ impl Scheduler {
                 && !task.compacted
             {
                 out.push(Change::UpsertTask(Box::new(task.record(clock))));
-                if task.state.is_terminal() {
+                // Children that end later still change its counts.
+                if task.state.is_terminal() && !task.has_unfinished_children() {
                     task.compact();
                 }
             }
@@ -3010,6 +3147,7 @@ impl Scheduler {
         s.next_token = s.next_token.max(max_token);
 
         let mut queued = Vec::new();
+        let mut waiting = Vec::new();
         for r in records {
             let id = r.id;
             if !s.queues.contains_key(&r.queue) {
@@ -3070,9 +3208,23 @@ impl Scheduler {
                         }
                     }
                 }
+                TaskState::Waiting => {
+                    waiting.push(id);
+                    if let Some(at) = task.limits.as_ref().and_then(|l| l.total_deadline) {
+                        s.timers.insert((at, id));
+                    }
+                    if let Some(q) = s.queues.get_mut(&task.queue)
+                        && let Some(key) = &task.concurrency_key
+                    {
+                        *q.key_active.entry(key.clone()).or_insert(0) += 1;
+                        task.holds_key_slot = true;
+                    }
+                }
                 _ => {
                     s.finished.push_back((task.finished_at.unwrap_or(now), id));
-                    task.compact();
+                    if !task.has_unfinished_children() {
+                        task.compact();
+                    }
                 }
             }
             s.tasks.insert(id, Box::new(task));
@@ -3081,6 +3233,10 @@ impl Scheduler {
         s.finished.make_contiguous().sort_by_key(|(at, _)| *at);
         for id in queued {
             s.admit(id, now);
+        }
+        // Defensive: a wait whose join was decided goes on.
+        for id in waiting {
+            s.wake_if_joined(id, now);
         }
         // Waiting multi-block tasks come last: starting one submits its first blocks.
         for id in queued_graphs {
@@ -3222,6 +3378,8 @@ struct NewTask {
     block: Option<String>,
     /// Ordering position; `None` takes the next one.
     seq: Option<u64>,
+    /// For a child task: the execution that spawned it. Its id derives from this link.
+    spawned_by: Option<SpawnedBy>,
 }
 
 /// Id of a block's execution, derived from its task. A worker can start a block before the

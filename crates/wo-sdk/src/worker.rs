@@ -10,7 +10,10 @@ use serde_json::{Map, Value};
 use tokio::sync::{Semaphore, watch};
 use tracing::{Instrument, field};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
-use wo_core::{Failure, LeasedTask, Outcome, TaskId};
+use wo_core::{
+    AwaitRequest, ChildGroup, Failure, Join, LeasedTask, MAX_SPAWN_BATCH, OnFailure, Outcome,
+    ParentClose, SpawnRequest, SubmitRequest, TaskId, TaskView,
+};
 
 use crate::client::Client;
 use crate::propagation;
@@ -42,6 +45,8 @@ pub struct TaskContext {
     /// it has seen can reject writes from a stale worker.
     pub fencing_token: u64,
     checkpoints: HashMap<String, Value>,
+    /// Children spawned per group by this run of the handler: where its next spawn starts.
+    spawned: HashMap<String, u32>,
     client: Client,
     cancel: watch::Receiver<bool>,
 }
@@ -164,6 +169,162 @@ impl TaskContext {
         }
     }
 
+    /// Starts child tasks: ordinary tasks, with or without a plan, in any queue. Each call
+    /// adds them to group `group`, numbered in the order given. Returns their ids once they
+    /// are durable.
+    ///
+    /// Spawning is idempotent: when the handler runs again (after a wait, a crash or a
+    /// retry), repeating the same calls in the same order creates no child twice. So keep
+    /// what a run spawns the same on every run, and spawn before awaiting the group. A large
+    /// list is sent in calls of 1,000, each its own store transaction.
+    ///
+    /// Unfinished children are cancelled when this execution ends; see [`Self::spawn_with`].
+    pub async fn spawn(
+        &mut self,
+        group: &str,
+        children: Vec<SubmitRequest>,
+    ) -> Result<Vec<TaskId>, HandlerError> {
+        self.spawn_with(group, children, ParentClose::Cancel).await
+    }
+
+    /// Like [`Self::spawn`], with what happens to unfinished children when this execution
+    /// ends: `Cancel` them (the default) or `Abandon` them to run on.
+    pub async fn spawn_with(
+        &mut self,
+        group: &str,
+        children: Vec<SubmitRequest>,
+        on_parent_close: ParentClose,
+    ) -> Result<Vec<TaskId>, HandlerError> {
+        let mut ids = Vec::with_capacity(children.len());
+        let mut start = self.spawned.get(group).copied().unwrap_or(0);
+        let mut rest = children.into_iter().peekable();
+        while rest.peek().is_some() {
+            let chunk: Vec<SubmitRequest> = rest.by_ref().take(MAX_SPAWN_BATCH).collect();
+            let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+            let request = SpawnRequest {
+                lease_token: self.fencing_token,
+                group: group.to_owned(),
+                start,
+                children: chunk,
+                on_parent_close,
+            };
+            let ack = self
+                .durably(&format!("spawn into {group}"), || {
+                    self.client.spawn(self.id, &request)
+                })
+                .await?;
+            ids.extend(ack.ids);
+            start = start.saturating_add(len);
+            self.spawned.insert(group.to_owned(), start);
+        }
+        Ok(ids)
+    }
+
+    /// Waits until every child of `group` succeeded, or one failed (the rest are then
+    /// cancelled). Return the error at once, with `?`:
+    ///
+    /// ```ignore
+    /// let ids = ctx.spawn("rows", rows).await?;
+    /// let group = ctx.await_all("rows").await?;
+    /// if group.outcome == Some(NodeStatus::Failed) { /* ... */ }
+    /// ```
+    ///
+    /// If the join is not decided yet, the lease ends, the worker is freed, and the handler
+    /// runs again from the start once it is; its spawns then answer from what is recorded and
+    /// this call returns the group. The wait does not use up an attempt, and the execution
+    /// keeps its concurrency key meanwhile. Put work that must not repeat before it into
+    /// sub-blocks.
+    pub async fn await_all(&self, group: &str) -> Result<ChildGroup, HandlerError> {
+        self.await_children(group, Join::All, OnFailure::FailFast)
+            .await
+    }
+
+    /// Waits for the first child of `group` to succeed; the rest are then cancelled.
+    pub async fn await_any(&self, group: &str) -> Result<ChildGroup, HandlerError> {
+        self.await_children(group, Join::Any, OnFailure::FailFast)
+            .await
+    }
+
+    /// Waits until `n` children of `group` succeeded; the rest are then cancelled.
+    pub async fn await_at_least(&self, group: &str, n: u32) -> Result<ChildGroup, HandlerError> {
+        self.await_children(group, Join::AtLeast(n), OnFailure::FailFast)
+            .await
+    }
+
+    /// Waits for a group of children with any join (see [`Self::await_all`]). The first
+    /// await of a group fixes its join and closes it to new children.
+    pub async fn await_children(
+        &self,
+        group: &str,
+        join: Join,
+        on_failure: OnFailure,
+    ) -> Result<ChildGroup, HandlerError> {
+        let request = AwaitRequest {
+            lease_token: self.fencing_token,
+            group: group.to_owned(),
+            join,
+            on_failure,
+        };
+        let group_now = self
+            .durably(&format!("await {group}"), || {
+                self.client.await_children(self.id, &request)
+            })
+            .await?;
+        if group_now.outcome.is_some() {
+            Ok(group_now)
+        } else {
+            // Waiting, or ended (it was cancelled); either way this attempt is over.
+            Err(HandlerError::waiting())
+        }
+    }
+
+    /// The children of `group`, in the order they were spawned, with their results.
+    pub async fn children(&self, group: &str) -> Result<Vec<TaskView>, HandlerError> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        loop {
+            let page = self
+                .client
+                .children(self.id, group, start, 1_000)
+                .await
+                .map_err(|e| HandlerError::retryable(format!("could not list {group}: {e}")))?;
+            out.extend(page.children);
+            match page.next {
+                Some(next) => start = next,
+                None => return Ok(out),
+            }
+        }
+    }
+
+    /// Sends a request that must be durable before the handler goes on, retrying brief
+    /// outages. A lost lease or a refusal ends the attempt.
+    async fn durably<T, F, Fut>(&self, what: &str, mut send: F) -> Result<T, HandlerError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, crate::client::ClientError>>,
+    {
+        let mut backoff = Duration::from_millis(100);
+        let mut tries = 0;
+        loop {
+            match send().await {
+                Ok(v) => return Ok(v),
+                Err(err) if err.is_lease_lost() => return Err(HandlerError::lease_lost()),
+                Err(err) if err.is_rejected() => {
+                    return Err(HandlerError::fatal(format!("{what} was rejected: {err}")));
+                }
+                Err(err) => {
+                    tries += 1;
+                    if tries >= 5 {
+                        return Err(HandlerError::retryable(format!("could not {what}: {err}")));
+                    }
+                    tracing::warn!(%err, ?backoff, "{what} failed; retrying");
+                    tokio::time::sleep(backoff).await;
+                    backoff *= 2;
+                }
+            }
+        }
+    }
+
     /// Output of a sub-block completed by this or an earlier attempt.
     pub fn checkpoint(&self, name: &str) -> Option<&Value> {
         self.checkpoints.get(name)
@@ -195,6 +356,8 @@ pub struct HandlerError {
     lease_lost: bool,
     /// The execution went to sleep: stop without reporting.
     sleeping: bool,
+    /// The execution waits for its children: stop without reporting.
+    waiting: bool,
 }
 
 impl HandlerError {
@@ -212,12 +375,20 @@ impl HandlerError {
         }
     }
 
+    fn waiting() -> Self {
+        Self {
+            waiting: true,
+            ..Self::retryable("waiting for children")
+        }
+    }
+
     pub fn retryable(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             retryable: true,
             lease_lost: false,
             sleeping: false,
+            waiting: false,
         }
     }
 
@@ -406,6 +577,7 @@ async fn execute<H: Handler>(
                 .iter()
                 .map(|c| (c.name.clone(), c.output.clone()))
                 .collect(),
+            spawned: HashMap::new(),
             client: client.clone(),
             cancel: cancel_rx,
         };
@@ -439,6 +611,17 @@ async fn execute<H: Handler>(
                 status = "sleeping",
                 worker = &*worker_id,
                 "activity sleeps; the worker is free"
+            );
+            return;
+        }
+        if let Err(e) = &result
+            && e.waiting
+        {
+            tracing::info!(
+                target: HISTORY,
+                status = "waiting",
+                worker = &*worker_id,
+                "activity waits for its children; the worker is free"
             );
             return;
         }

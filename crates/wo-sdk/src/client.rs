@@ -500,6 +500,55 @@ impl Client {
         Ok(self.send::<wo_core::SleepAck>(req).await?.1.wake_at_ms)
     }
 
+    /// Starts child tasks of a running execution (at most `MAX_SPAWN_BATCH` per call).
+    pub(crate) async fn spawn(
+        &self,
+        id: TaskId,
+        request: &wo_core::SpawnRequest,
+    ) -> Result<wo_core::SpawnAck, ClientError> {
+        let req = self
+            .http
+            .post(self.url(&format!("/v1/tasks/{id}/spawn")))
+            .json(request);
+        Ok(self.send(req).await?.1)
+    }
+
+    /// Waits for a group of children of a running execution.
+    pub(crate) async fn await_children(
+        &self,
+        id: TaskId,
+        request: &wo_core::AwaitRequest,
+    ) -> Result<wo_core::ChildGroup, ClientError> {
+        let req = self
+            .http
+            .post(self.url(&format!("/v1/tasks/{id}/await")))
+            .json(request);
+        Ok(self.send::<wo_core::AwaitAck>(req).await?.1.group)
+    }
+
+    /// A page of the children of group `group` of execution `id`, from child number `start`.
+    pub async fn children(
+        &self,
+        id: TaskId,
+        group: &str,
+        start: u32,
+        limit: u32,
+    ) -> Result<wo_core::ChildrenPage, ClientError> {
+        let mut url =
+            reqwest::Url::parse(&self.url(&format!("/v1/tasks/{id}/children"))).map_err(|e| {
+                ClientError::Api {
+                    status: StatusCode::BAD_REQUEST,
+                    code: "invalid_request".into(),
+                    message: e.to_string(),
+                }
+            })?;
+        url.query_pairs_mut()
+            .append_pair("group", group)
+            .append_pair("start", &start.to_string())
+            .append_pair("limit", &limit.to_string());
+        Ok(self.send(self.http.get(url)).await?.1)
+    }
+
     pub(crate) async fn complete(
         &self,
         id: TaskId,
