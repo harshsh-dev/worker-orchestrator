@@ -12,5 +12,11 @@ rust-version = "1.85"
 unsafe_code = "forbid"
 
 [workspace.lints.clippy]
+# Production code must not crash the process: return errors instead. Tests may panic
+# (see clippy.toml).
 unwrap_used = "deny"
-expect_used = "warn"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"

@@ -19,7 +19,8 @@ async fn start_server() -> String {
     let state = AppState::in_memory(Scheduler::new(
         QueueConfig::default(),
         Duration::from_secs(60),
-    ));
+    ))
+    .unwrap();
     let ticker = Arc::clone(&state);
     tokio::spawn(async move {
         loop {

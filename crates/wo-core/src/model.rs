@@ -488,6 +488,9 @@ impl QueueAction {
 /// Who did what to a queue, when and why, and the state it left.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEntry {
+    /// Unique per action, so writing it twice (a retried store write) stores it once.
+    #[serde(default = "Uuid::nil")]
+    pub entry_id: Uuid,
     pub at_ms: u64,
     pub actor: String,
     pub action: QueueAction,

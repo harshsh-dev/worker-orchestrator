@@ -259,25 +259,29 @@ impl PgOutbox {
     }
 
     async fn connected(&mut self) -> Result<&mut (PgConnection, PgListener), Error> {
-        if self.conn.is_none() {
-            let mut conn = PgConnection::connect(&self.url).await?;
-            let busy: bool = sqlx::query_scalar("SELECT NOT pg_try_advisory_lock(hashtext($1))")
-                .bind(&self.table)
-                .fetch_one(&mut conn)
-                .await?;
-            if busy {
-                tracing::info!(table = %self.table, "another relay is active; waiting");
-                sqlx::query("SELECT pg_advisory_lock(hashtext($1))")
-                    .bind(&self.table)
-                    .execute(&mut conn)
-                    .await?;
+        let open = match self.conn.take() {
+            Some(open) => open,
+            None => {
+                let mut conn = PgConnection::connect(&self.url).await?;
+                let busy: bool =
+                    sqlx::query_scalar("SELECT NOT pg_try_advisory_lock(hashtext($1))")
+                        .bind(&self.table)
+                        .fetch_one(&mut conn)
+                        .await?;
+                if busy {
+                    tracing::info!(table = %self.table, "another relay is active; waiting");
+                    sqlx::query("SELECT pg_advisory_lock(hashtext($1))")
+                        .bind(&self.table)
+                        .execute(&mut conn)
+                        .await?;
+                }
+                let mut listener = PgListener::connect(&self.url).await?;
+                listener.listen(&self.table).await?;
+                tracing::info!(table = %self.table, "relaying");
+                (conn, listener)
             }
-            let mut listener = PgListener::connect(&self.url).await?;
-            listener.listen(&self.table).await?;
-            tracing::info!(table = %self.table, "relaying");
-            self.conn = Some((conn, listener));
-        }
-        Ok(self.conn.as_mut().unwrap_or_else(|| unreachable!()))
+        };
+        Ok(self.conn.insert(open))
     }
 
     async fn try_next(&mut self, max: usize) -> Result<Vec<Item>, Error> {

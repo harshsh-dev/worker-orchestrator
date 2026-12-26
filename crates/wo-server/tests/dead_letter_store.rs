@@ -83,7 +83,7 @@ impl Store for Plain {
 #[tokio::test]
 async fn without_dead_letters_a_failed_task_says_why_it_cannot_be_replayed() {
     let sched = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
-    let base = serve(AppState::with_store(sched, Plain)).await;
+    let base = serve(AppState::with_store(sched, Plain).unwrap()).await;
     let id = fail_one(&base).await;
     let (s, page) = call(&base, false, "/v1/queues/q/failed").await;
     assert_eq!((s, page["tasks"].clone()), (200, json!([])));
@@ -180,7 +180,7 @@ impl Store for Failing {
 #[tokio::test]
 async fn store_failures_answer_503() {
     let sched = Scheduler::new(QueueConfig::default(), Duration::from_secs(60));
-    let base = serve(AppState::with_store(sched, Failing { letter: None })).await;
+    let base = serve(AppState::with_store(sched, Failing { letter: None }).unwrap()).await;
     let id = fail_one(&base).await;
     for (post, path) in [
         (false, "/v1/queues/q/failed".to_owned()),
@@ -207,7 +207,8 @@ async fn a_replay_that_cannot_be_recorded_stops_the_orchestrator() {
         Failing {
             letter: Some(letter),
         },
-    );
+    )
+    .unwrap();
     let base = serve(Arc::clone(&st)).await;
     // Lineage of a task that is no dead letter asks the store, which fails.
     let other = fail_one(&base).await;

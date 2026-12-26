@@ -15,7 +15,7 @@ use wo_core::{
 };
 
 pub use election::{Leader, Standby};
-pub use postgres::PgStore;
+pub use postgres::{DEFAULT_WRITE_TIMEOUT, PgStore};
 
 /// Everything needed to rebuild the scheduler.
 /// Which dead letters of a queue to list, oldest failure first.

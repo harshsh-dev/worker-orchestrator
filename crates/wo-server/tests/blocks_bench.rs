@@ -30,7 +30,8 @@ async fn server_with_store(url: &str) -> String {
     let state = AppState::with_store(
         Scheduler::new(QueueConfig::default(), Duration::from_secs(600)),
         store,
-    );
+    )
+    .unwrap();
     let ticker = Arc::clone(&state);
     tokio::spawn(async move {
         loop {

@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use sqlx::postgres::{PgPool, PgPoolOptions, PgRow};
 use sqlx::{Row, types::Json};
 use wo_core::{
@@ -16,7 +18,13 @@ pub struct PgStore {
     pool: PgPool,
     /// Epoch at which this store took over the database.
     epoch: i64,
+    /// Longest one statement of a write may take; see [`PgStore::write_timeout`].
+    write_timeout: Duration,
 }
+
+/// Default of [`PgStore::write_timeout`]: far above a normal batch (milliseconds), so it only
+/// ends writes that are stuck.
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl PgStore {
     /// Connects, runs migrations and takes over the database at once, whoever leads: stores
@@ -32,7 +40,7 @@ impl PgStore {
         )
         .fetch_one(&pool)
         .await?;
-        Ok(Self { pool, epoch })
+        Ok(Self::with_epoch(pool, epoch))
     }
 
     /// Connects and runs migrations without taking over: the returned standby waits until
@@ -50,7 +58,11 @@ impl PgStore {
     }
 
     pub(crate) fn with_epoch(pool: PgPool, epoch: i64) -> Self {
-        Self { pool, epoch }
+        Self {
+            pool,
+            epoch,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
+        }
     }
 
     /// `app_name` tags the sessions, so a new leader can end those of a hung one.
@@ -69,6 +81,15 @@ impl PgStore {
 
     pub fn pool(&self) -> &PgPool {
         &self.pool
+    }
+
+    /// Longest one statement of a write may take (30 s by default). A write stuck on a lock
+    /// or a hung server then fails, and the writer retries it, instead of waiting for ever.
+    /// Loading at startup is not limited: it may take long on a large database.
+    #[must_use]
+    pub fn write_timeout(mut self, timeout: Duration) -> Self {
+        self.write_timeout = timeout.max(Duration::from_millis(1));
+        self
     }
 }
 
@@ -541,11 +562,16 @@ impl Store for PgStore {
         let mut audit = Vec::new();
         let mut tx = self.pool.begin().await?;
         // The row lock is held until the transaction ends, so a takeover waits for it. If
-        // this host vanishes mid-way, the timeout ends the transaction and frees the lock.
-        let (epoch, _): (i64, String) = sqlx::query_as(
-            "SELECT epoch, set_config('idle_in_transaction_session_timeout', '10s', true)
+        // this host vanishes mid-way, the idle timeout ends the transaction and frees the
+        // lock; a statement that hangs (a lock wait, a stuck server) fails after the write
+        // timeout, and the writer retries the batch.
+        let statement_timeout = format!("{}ms", self.write_timeout.as_millis());
+        let (epoch, _, _): (i64, String, String) = sqlx::query_as(
+            "SELECT epoch, set_config('idle_in_transaction_session_timeout', '10s', true),
+                    set_config('statement_timeout', $1, true)
              FROM wo_owner FOR SHARE",
         )
+        .bind(&statement_timeout)
         .fetch_one(&mut *tx)
         .await?;
         if epoch != self.epoch {
@@ -637,9 +663,13 @@ impl Store for PgStore {
         }
         for a in audit {
             sqlx::query(
-                "INSERT INTO wo_audit (at_ms, actor, action, queue, reason, paused, reject_submits)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                "INSERT INTO wo_audit
+                    (entry_id, at_ms, actor, action, queue, reason, paused, reject_submits)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                 ON CONFLICT (entry_id) DO NOTHING",
             )
+            // An entry without an id (from an older version) cannot be told apart; keep it.
+            .bind((!a.entry_id.is_nil()).then_some(a.entry_id))
             .bind(i64_of(a.at_ms))
             .bind(&a.actor)
             .bind(a.action.as_str())
@@ -915,6 +945,9 @@ impl Store for PgStore {
                 Ok(AuditRecord {
                     id: u64_of(id),
                     entry: AuditEntry {
+                        entry_id: row
+                            .try_get::<Option<uuid::Uuid>, _>("entry_id")?
+                            .unwrap_or_default(),
                         at_ms: u64_of(row.try_get("at_ms")?),
                         actor: row.try_get("actor")?,
                         action: serde_json::from_value(serde_json::Value::String(action.clone()))

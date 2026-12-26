@@ -25,7 +25,7 @@ DATABASE_URL=postgres://... BIND_ADDR=0.0.0.0:8080 NODE_ID=orch-b wo-server   # 
 | --- | --- | --- |
 | `LEADER_LEASE_MS` | 5000 (at least 500) | How long leadership lasts without renewal. The leader renews every third of it. A hung leader is replaced after about this long |
 | `NODE_ID` | host name and process id | Name of this orchestrator in logs and in the `wo_owner` table |
-| `EXIT_WHEN_REPLACED` | `true` | A leader that finds it was replaced exits with code 3, so that its supervisor restarts it as a standby. With `false` it stays up, serving nothing, and answers `503` |
+| `EXIT_WHEN_REPLACED` | `true` | A leader that finds it was replaced, or whose background task failed, exits with code 3, so that its supervisor restarts it as a standby. With `false` it stays up, serving nothing, and answers `503` |
 
 A standby answers:
 
@@ -37,6 +37,11 @@ A standby answers:
 
 Use `/readyz` for a load balancer or a Kubernetes readiness probe, and `/healthz` for liveness. The gauge
 `wo_leader` is 1 on the leader.
+
+A leader stops leading if one of its background tasks (the store writer, the pager, key lookup or a
+purge) panics: carrying on without it would accept work it cannot persist. `/healthz` and `/readyz`
+then answer `503` with the task's name (`background task failed: store writer`), it stops renewing its
+lease so a standby takes over, and it exits as above.
 
 ## Point clients at all orchestrators
 
