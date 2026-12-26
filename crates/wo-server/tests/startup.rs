@@ -1,5 +1,5 @@
 //! The binary starts and serves without a database (in-memory mode), and stops cleanly.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};

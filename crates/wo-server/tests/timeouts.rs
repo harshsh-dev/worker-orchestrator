@@ -1,7 +1,7 @@
 //! End to end on PostgreSQL: a worker that hangs but keeps heartbeating loses its attempt
 //! at `timeout_ms`, also across an orchestrator restart, and the task's key is freed.
 //! Skipped unless `DATABASE_URL` is set.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};

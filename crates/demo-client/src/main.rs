@@ -78,8 +78,17 @@ impl Handler for DemoHandler {
         if ctx.block.as_deref() == Some("ship") {
             return ship(ctx).await;
         }
-        let work_ms = ctx.payload["work_ms"].as_u64().unwrap_or(100);
-        let fail = ctx.payload["fail"].as_str().unwrap_or("").to_owned();
+        let work_ms = ctx
+            .payload
+            .get("work_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(100);
+        let fail = ctx
+            .payload
+            .get("fail")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
         let attempt = ctx.attempt;
         let span = tracing::info_span!("demo.work", work_ms);
         async {
@@ -104,7 +113,12 @@ impl Handler for DemoHandler {
 /// The last block of an order: three sub-blocks, each checkpointed. A retried attempt
 /// skips the ones already done.
 async fn ship(mut ctx: TaskContext) -> Result<Value, HandlerError> {
-    let work_ms = ctx.payload["work_ms"].as_u64().unwrap_or(100) / 3;
+    let work_ms = ctx
+        .payload
+        .get("work_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(100)
+        / 3;
     for step in ["pick", "pack", "label"] {
         ctx.sub_block(step, |_idempotency_key| async move {
             tokio::time::sleep(Duration::from_millis(work_ms)).await;

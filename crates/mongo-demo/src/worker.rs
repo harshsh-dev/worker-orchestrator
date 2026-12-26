@@ -43,9 +43,19 @@ impl Handler for Orders {
     }
 }
 
+/// A field of an earlier block's result; `Null` if the block or the field is missing.
+fn result<'a>(ctx: &'a TaskContext, block: &str, field: &str) -> &'a Value {
+    static NULL: Value = Value::Null;
+    ctx.results
+        .get(block)
+        .and_then(|r| r.get(field))
+        .unwrap_or(&NULL)
+}
+
 fn order_id(ctx: &TaskContext) -> Result<&str, HandlerError> {
-    ctx.task_payload["order_id"]
-        .as_str()
+    ctx.task_payload
+        .get("order_id")
+        .and_then(Value::as_str)
         .ok_or_else(|| HandlerError::fatal("task has no order_id"))
 }
 
@@ -81,7 +91,7 @@ impl Orders {
                 .http
                 .post(&self.api_url)
                 .header("idempotency-key", ctx.idempotency_key("quote"))
-                .json(&json!({ "amount": ctx.results["load-order"]["amount"] }));
+                .json(&json!({ "amount": result(ctx, "load-order", "amount") }));
             for (name, value) in wo_telemetry::current_trace_headers() {
                 req = req.header(name, value);
             }
@@ -93,8 +103,9 @@ impl Orders {
                 .json()
                 .await
                 .map_err(|e| HandlerError::retryable(format!("pricing api: {e}")))?;
-            tracing::info!(price = answer["price"].as_i64(), "pricing API answered");
-            Ok(json!({ "price": answer["price"], "at": started }))
+            let price = answer.get("price").and_then(Value::as_i64);
+            tracing::info!(price, "pricing API answered");
+            Ok(json!({ "price": answer.get("price"), "at": started }))
         }
         .instrument(span)
         .await
@@ -103,8 +114,7 @@ impl Orders {
     async fn save(&self, ctx: &TaskContext) -> Result<Value, HandlerError> {
         let started = now_ms();
         let id = order_id(ctx)?;
-        let priced = &ctx.results["price-order"];
-        let price = priced["price"]
+        let price = result(ctx, "price-order", "price")
             .as_i64()
             .ok_or_else(|| HandlerError::fatal("no price"))?;
         // Only a new order is updated, so running this block twice changes nothing.
@@ -113,9 +123,9 @@ impl Orders {
                 "status": "done",
                 "price": price,
                 "saved_by": &self.name,
-                "submitted_at": ctx.task_payload["submitted_at"].as_i64(),
-                "read_at": ctx.results["load-order"]["at"].as_i64(),
-                "api_at": priced["at"].as_i64(),
+                "submitted_at": ctx.task_payload.get("submitted_at").and_then(Value::as_i64),
+                "read_at": result(ctx, "load-order", "at").as_i64(),
+                "api_at": result(ctx, "price-order", "at").as_i64(),
                 "write_at": started,
                 "done_at": now_ms(),
             },

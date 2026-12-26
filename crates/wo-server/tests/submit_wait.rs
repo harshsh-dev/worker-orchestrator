@@ -1,6 +1,6 @@
 //! A submit with `wait_ms` answers with the outcome if the task ends in time, and with
 //! 202 and the task as it is otherwise.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::time::Duration;
 

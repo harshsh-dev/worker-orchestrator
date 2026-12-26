@@ -1,5 +1,5 @@
 //! Paging: waiting work beyond a hot window per queue is kept only in the store.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};

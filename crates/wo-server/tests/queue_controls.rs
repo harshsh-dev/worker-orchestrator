@@ -1,7 +1,7 @@
 //! Pause, drain and resume over HTTP: leases stop at once, submits are refused in a way
 //! relays retry, workers are told, every action is audited and counted, and the state
 //! survives a restart (PostgreSQL, skipped unless `DATABASE_URL` is set).
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

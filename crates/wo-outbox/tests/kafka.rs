@@ -2,7 +2,7 @@
 //! one consumer group, one killed now and then. Each message runs once, and the messages of
 //! a key run in order. Needs the `kafka` feature; skipped unless `KAFKA_BROKERS` is set.
 #![cfg(all(unix, feature = "kafka"))]
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::collections::HashMap;
 use std::process::{Child, Command, Stdio};

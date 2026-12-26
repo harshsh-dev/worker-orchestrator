@@ -38,11 +38,11 @@ impl Handler for Noop {
 }
 
 fn percentile(sorted: &[Duration], p: f64) -> f64 {
-    if sorted.is_empty() {
-        return 0.0;
-    }
     let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
-    sorted[idx.min(sorted.len() - 1)].as_secs_f64() * 1000.0
+    sorted
+        .get(idx)
+        .or(sorted.last())
+        .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
 }
 
 #[tokio::main]
@@ -156,8 +156,10 @@ async fn submit(
                     })
                     .collect();
                 let t = Instant::now();
-                if batch == 1 {
-                    match client.submit(&requests[0]).await {
+                if batch == 1
+                    && let [one] = requests.as_slice()
+                {
+                    match client.submit(one).await {
                         Ok(_) => latencies.push(t.elapsed()),
                         Err(_) => {
                             errors.fetch_add(1, Ordering::Relaxed);
@@ -255,4 +257,28 @@ async fn drain(
         completed as f64 / elapsed
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percentiles_of_none_one_and_many() {
+        let ms = |v: &[u64]| {
+            v.iter()
+                .map(|&m| Duration::from_millis(m))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(percentile(&[], 0.99), 0.0);
+        assert_eq!(percentile(&ms(&[7]), 0.5), 7.0);
+        let many = ms(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(percentile(&many, 0.0), 1.0);
+        assert_eq!(percentile(&many, 0.5), 6.0);
+        // The nearest rank over n - 1 gaps: 9 × 0.25 = 2.25, so the 3rd value.
+        assert_eq!(percentile(&many, 0.25), 3.0);
+        assert_eq!(percentile(&many, 1.0), 10.0);
+        // Out-of-range fractions stay within the data.
+        assert_eq!(percentile(&many, 2.0), 10.0);
+    }
 }

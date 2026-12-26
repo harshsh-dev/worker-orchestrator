@@ -1,5 +1,5 @@
 //! Dead letters: a task that fails for good leaves a record to look at and replay.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::time::{Duration, Instant};
 

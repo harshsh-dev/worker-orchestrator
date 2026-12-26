@@ -592,17 +592,21 @@ struct GraphTask {
 
 impl GraphTask {
     fn view(&self) -> TaskView {
+        // One entry per block in each list; `from_record` checks the lengths agree.
         let blocks = self
             .graph
             .blocks()
             .iter()
-            .enumerate()
-            .map(|(i, spec)| BlockView {
+            .zip(self.graph.states())
+            .zip(&self.runs)
+            .zip(&self.results)
+            .zip(&self.errors)
+            .map(|((((spec, state), run_id), result), error)| BlockView {
                 name: spec.name.clone(),
-                state: self.graph.states()[i],
-                run_id: self.runs[i],
-                result: self.results[i].as_ref().map(Packed::get),
-                error: self.errors[i].clone(),
+                state: *state,
+                run_id: *run_id,
+                result: result.as_ref().map(Packed::get),
+                error: error.clone(),
             })
             .collect();
         TaskView {
@@ -648,16 +652,17 @@ impl GraphTask {
 
     /// The first failed block among `blocks`, as an error message.
     fn first_error(&self, blocks: std::ops::Range<usize>) -> Option<String> {
-        blocks
-            .into_iter()
-            .find(|&b| self.graph.states()[b] == BlockState::Failed)
-            .map(|b| {
-                format!(
-                    "block {} failed: {}",
-                    self.graph.blocks()[b].name,
-                    self.errors[b].as_deref().unwrap_or("unknown error")
-                )
-            })
+        blocks.into_iter().find_map(|b| {
+            if self.graph.states().get(b) != Some(&BlockState::Failed) {
+                return None;
+            }
+            let name = self.graph.blocks().get(b)?.name.as_str();
+            let error = self.errors.get(b).cloned().flatten();
+            Some(format!(
+                "block {name} failed: {}",
+                error.as_deref().unwrap_or("unknown error")
+            ))
+        })
     }
 
     /// What went wrong, for a block of the failure steps; `None` for a block of the plan.
@@ -667,18 +672,18 @@ impl GraphTask {
             return None;
         }
         let blocks = (0..plan_blocks).filter_map(|b| {
-            let state = self.graph.states()[b];
+            let state = *self.graph.states().get(b)?;
             if !matches!(state, BlockState::Failed | BlockState::Cancelled) {
                 return None;
             }
-            let run_id = self.runs[b]?;
+            let run_id = (*self.runs.get(b)?)?;
             let run = tasks.get(&run_id);
             Some(FailedBlock {
-                name: self.graph.blocks()[b].name.clone(),
+                name: self.graph.blocks().get(b)?.name.clone(),
                 state,
                 run_id,
                 attempts: run.map_or(0, |t| t.attempt),
-                error: self.errors[b].clone(),
+                error: self.errors.get(b).cloned().flatten(),
                 checkpoints: run.map(|t| t.checkpoints.clone()).unwrap_or_default(),
             })
         });
@@ -1757,7 +1762,9 @@ impl Scheduler {
             let Some(g) = self.graphs.get(&id) else {
                 return;
             };
-            let spec = &g.graph.blocks()[b];
+            let Some(spec) = g.graph.blocks().get(b) else {
+                continue;
+            };
             let new = NewTask {
                 queue: spec.queue.clone().unwrap_or_else(|| g.queue.clone()),
                 payload: spec.payload.clone(),
@@ -1783,12 +1790,15 @@ impl Scheduler {
                 seq: Some(g.seq),
             };
             let run = self.create_task(new, now);
-            if let Some(g) = self.graphs.get_mut(&id) {
-                g.runs[b] = Some(run);
+            if let Some(slot) = self.graphs.get_mut(&id).and_then(|g| g.runs.get_mut(b)) {
+                *slot = Some(run);
             }
         }
         for b in actions.cancel {
-            let run = self.graphs.get(&id).and_then(|g| g.runs[b]);
+            let run = self
+                .graphs
+                .get(&id)
+                .and_then(|g| g.runs.get(b).copied().flatten());
             if let Some(run) = run {
                 // Finishing a queued run reports back through the inbox.
                 let _ = self.cancel_run(run, now);
@@ -1921,9 +1931,11 @@ impl Scheduler {
             }
             g.graph.block_finished(b, outcome);
             if outcome == BlockState::Succeeded {
-                g.results[b] = Some(result.unwrap_or(Packed::Null));
-            } else {
-                g.errors[b] = error;
+                if let Some(slot) = g.results.get_mut(b) {
+                    *slot = Some(result.unwrap_or(Packed::Null));
+                }
+            } else if let Some(slot) = g.errors.get_mut(b) {
+                *slot = error;
             }
             self.dirty_graphs.insert(gid);
             self.advance_graph(gid, now);
