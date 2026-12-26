@@ -27,6 +27,7 @@ use crate::model::{
 };
 use crate::packed::Packed;
 use crate::plan::{Actions, BlockState, Graph, NodeStatus, Step};
+use crate::ratelimit::{Bucket, LimitMode, MAX_RATE, RateLimit, ResourceConfig};
 use crate::validate;
 
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
@@ -370,6 +371,47 @@ struct QueueState {
     /// The last page-in found fewer tasks than asked for; no new one before this, unless
     /// something changes which tasks may be paged in.
     page_after: Option<Instant>,
+    /// Tokens of the queue's own rate limit.
+    bucket: Bucket,
+}
+
+#[derive(Debug)]
+struct Resource {
+    config: ResourceConfig,
+    bucket: Bucket,
+}
+
+/// How long until the rate limits of a queue allow a task to start; `None`: now.
+fn token_wait(
+    queue: &mut QueueState,
+    resources: &mut HashMap<String, Resource>,
+    now: Instant,
+) -> Option<Duration> {
+    let own = queue
+        .config
+        .rate_limit
+        .and_then(|limit| queue.bucket.wait(limit, now));
+    let shared = queue
+        .config
+        .resource
+        .as_ref()
+        .and_then(|name| resources.get_mut(name))
+        .filter(|r| r.config.mode == LimitMode::TaskStart)
+        .and_then(|r| r.bucket.wait(r.config.limit, now));
+    own.max(shared)
+}
+
+/// Takes the tokens of one task start.
+fn take_tokens(queue: &mut QueueState, resources: &mut HashMap<String, Resource>) {
+    if queue.config.rate_limit.is_some() {
+        queue.bucket.take();
+    }
+    if let Some(name) = &queue.config.resource
+        && let Some(r) = resources.get_mut(name)
+        && r.config.mode == LimitMode::TaskStart
+    {
+        r.bucket.take();
+    }
 }
 
 impl QueueState {
@@ -387,6 +429,7 @@ impl QueueState {
             paged: BTreeMap::new(),
             paging_in: false,
             page_after: None,
+            bucket: Bucket::default(),
         }
     }
 
@@ -450,6 +493,8 @@ pub struct Scheduler {
     dirty: HashSet<TaskId>,
     deleted: Vec<TaskId>,
     dirty_queues: HashSet<String>,
+    resources: HashMap<String, Resource>,
+    dirty_resources: HashSet<String>,
     /// Multi-block tasks, by task id.
     graphs: HashMap<TaskId, Box<GraphTask>>,
     graph_idempotency: HashMap<(String, String), TaskId>,
@@ -796,6 +841,8 @@ impl Scheduler {
             dirty: HashSet::new(),
             deleted: Vec::new(),
             dirty_queues: HashSet::new(),
+            resources: HashMap::new(),
+            dirty_resources: HashSet::new(),
             graphs: HashMap::new(),
             graph_idempotency: HashMap::new(),
             finished_graphs: VecDeque::new(),
@@ -1113,6 +1160,13 @@ impl Scheduler {
     pub fn configure_queue(&mut self, name: &str, config: QueueConfig) -> Result<(), Error> {
         validate_config(&config)?;
         validate_name(name)?;
+        if let Some(resource) = &config.resource
+            && !self.resources.contains_key(resource)
+        {
+            return Err(Error::Invalid(format!(
+                "resource {resource} does not exist; create it first"
+            )));
+        }
         self.queues
             .entry(name.to_owned())
             .and_modify(|q| q.config = config.clone())
@@ -1123,6 +1177,57 @@ impl Scheduler {
 
     pub fn queue_config(&self, name: &str) -> Option<&QueueConfig> {
         self.queues.get(name).map(|q| &q.config)
+    }
+
+    /// Creates or updates a resource. The new limit and mode apply at once.
+    pub fn configure_resource(&mut self, name: &str, config: ResourceConfig) -> Result<(), Error> {
+        validate_name(name)?;
+        validate_rate(config.limit)?;
+        self.restore_resource(name.to_owned(), config);
+        self.dirty_resources.insert(name.to_owned());
+        Ok(())
+    }
+
+    /// Puts back a persisted resource.
+    pub fn restore_resource(&mut self, name: String, config: ResourceConfig) {
+        self.resources
+            .entry(name)
+            .and_modify(|r| r.config = config)
+            .or_insert_with(|| Resource {
+                config,
+                bucket: Bucket::default(),
+            });
+    }
+
+    pub fn resource_config(&self, name: &str) -> Option<ResourceConfig> {
+        self.resources.get(name).map(|r| r.config)
+    }
+
+    /// Asks to call a resource once. `None`: go ahead; otherwise ask again after that long.
+    /// A resource limiting task starts has counted the call already.
+    pub fn acquire(&mut self, name: &str, now: Instant) -> Result<Option<Duration>, Error> {
+        let r = self
+            .resources
+            .get_mut(name)
+            .ok_or_else(|| Error::Invalid(format!("resource {name} does not exist")))?;
+        if r.config.mode == LimitMode::TaskStart {
+            return Ok(None);
+        }
+        let wait = r.bucket.wait(r.config.limit, now);
+        if wait.is_none() {
+            r.bucket.take();
+        }
+        Ok(wait)
+    }
+
+    /// For a queue with ready tasks held back by a rate limit: when to poll it again.
+    pub fn rate_wait(&mut self, queue_name: &str, now: Instant) -> Option<Duration> {
+        let queue = self.queues.get_mut(queue_name)?;
+        let limited = queue.config.rate_limit.is_some() || queue.config.resource.is_some();
+        if !limited || queue.ready.is_empty() || queue.running >= queue.config.max_running {
+            return None;
+        }
+        Some(token_wait(queue, &mut self.resources, now).unwrap_or_default())
     }
 
     /// Submits a task. Returns the task and whether it was newly created
@@ -1847,6 +1952,9 @@ impl Scheduler {
             let Some(ready_key) = queue.next_ready(up_to) else {
                 break;
             };
+            if token_wait(queue, &mut self.resources, now).is_some() {
+                break;
+            }
             queue.ready.remove(&ready_key);
             let lease_ms = queue.config.lease_ms;
             let id = ready_key.3;
@@ -1889,6 +1997,7 @@ impl Scheduler {
                 }
                 Some((g, _)) => begun.push(g),
             }
+            take_tokens(queue, &mut self.resources);
             self.next_token += 1;
             let token = self.next_token;
             let expires = task.lease_end(now, lease_ms);
@@ -2710,6 +2819,14 @@ impl Scheduler {
                 + self.dirty_graphs.len()
                 + self.deleted_graphs.len(),
         );
+        for name in std::mem::take(&mut self.dirty_resources) {
+            if let Some(r) = self.resources.get(&name) {
+                out.push(Change::UpsertResource {
+                    name,
+                    config: r.config,
+                });
+            }
+        }
         for name in std::mem::take(&mut self.dirty_queues) {
             if let Some(q) = self.queues.get(&name) {
                 out.push(Change::UpsertQueue {
@@ -3065,7 +3182,21 @@ fn validate_name(name: &str) -> Result<(), Error> {
     }
 }
 
+fn validate_rate(limit: RateLimit) -> Result<(), Error> {
+    let allowed = 1..=MAX_RATE;
+    if allowed.contains(&limit.rate_per_sec) && allowed.contains(&limit.burst) {
+        Ok(())
+    } else {
+        Err(Error::Invalid(format!(
+            "rate_per_sec and burst must be from 1 to {MAX_RATE}"
+        )))
+    }
+}
+
 fn validate_config(config: &QueueConfig) -> Result<(), Error> {
+    if let Some(limit) = config.rate_limit {
+        validate_rate(limit)?;
+    }
     if config.max_running == 0 || config.max_per_key == 0 || config.lease_ms == 0 {
         return Err(Error::Invalid(
             "max_running, max_per_key and lease_ms must be greater than 0".into(),

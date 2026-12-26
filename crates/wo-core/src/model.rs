@@ -1,5 +1,6 @@
 //! Domain types shared by the scheduler, the server API and the SDK.
 
+use crate::ratelimit::{RateLimit, ResourceConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -70,6 +71,12 @@ pub struct QueueConfig {
     /// of starting a new one. Outlasts the retention of the task itself: once the task is
     /// removed, the key keeps a compact record of its outcome. 0 = only while the task is kept.
     pub idempotency_ttl_ms: u64,
+    /// Most task starts of this queue per second. A retry is a start too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<RateLimit>,
+    /// A named resource whose rate limit this queue shares with other queues.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
 }
 
 /// Default for [`QueueConfig::idempotency_ttl_ms`]: 7 days.
@@ -86,6 +93,8 @@ impl Default for QueueConfig {
             max_attempts: 3,
             retry_backoff_ms: 500,
             idempotency_ttl_ms: DEFAULT_IDEMPOTENCY_TTL_MS,
+            rate_limit: None,
+            resource: None,
         }
     }
 }
@@ -485,6 +494,10 @@ pub enum Change {
     UpsertQueue {
         name: String,
         config: QueueConfig,
+    },
+    UpsertResource {
+        name: String,
+        config: ResourceConfig,
     },
     UpsertTask(Box<TaskRecord>),
     DeleteTask(TaskId),

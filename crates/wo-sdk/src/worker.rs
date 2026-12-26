@@ -164,6 +164,42 @@ impl TaskContext {
         }
     }
 
+    /// Waits for permission to call the rate-limited resource `name` once. Call it right
+    /// before each call. It returns at once if the resource limits task starts instead, so
+    /// the mode can be changed without changing handlers. The task keeps its worker slot
+    /// while it waits.
+    pub async fn acquire(&self, name: &str) -> Result<(), HandlerError> {
+        let mut backoff = Duration::from_millis(100);
+        let mut tries = 0;
+        loop {
+            if self.is_cancelled() {
+                return Err(HandlerError::fatal(
+                    "cancelled while waiting for a rate limit",
+                ));
+            }
+            match self.client.acquire(name, Duration::from_secs(5)).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => tries = 0,
+                Err(err) if err.is_rejected() => {
+                    return Err(HandlerError::fatal(format!(
+                        "acquiring {name} was rejected: {err}"
+                    )));
+                }
+                Err(err) => {
+                    tries += 1;
+                    if tries >= 5 {
+                        return Err(HandlerError::retryable(format!(
+                            "could not acquire {name}: {err}"
+                        )));
+                    }
+                    tracing::warn!(%err, resource = name, "acquire failed; retrying");
+                    tokio::time::sleep(backoff).await;
+                    backoff *= 2;
+                }
+            }
+        }
+    }
+
     /// Output of a sub-block completed by this or an earlier attempt.
     pub fn checkpoint(&self, name: &str) -> Option<&Value> {
         self.checkpoints.get(name)
