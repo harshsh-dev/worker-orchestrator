@@ -3,7 +3,12 @@
 //! sub-blocks resume instead of starting over.
 //!
 //! `DATABASE_URL=postgres://wo:wo@localhost:5432/wo cargo test --release -p wo-server --test blocks_crash -- --ignored --nocapture`
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
 use std::collections::{HashMap, HashSet};
 use std::process::{Child, Command, Stdio};

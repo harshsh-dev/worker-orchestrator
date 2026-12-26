@@ -5,7 +5,7 @@
 //! both addresses follow the leader, and that no acknowledged task is lost.
 //! Skipped unless `DATABASE_URL` is set; Unix only (signals).
 #![cfg(unix)]
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};

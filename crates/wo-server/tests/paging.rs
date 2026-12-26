@@ -2,7 +2,7 @@
 //! waits in the store: order, priorities, per-key order, idempotency, reads and cancels of
 //! paged tasks, a restart with a paged backlog, and 429 when memory is full.
 //! Skipped unless `DATABASE_URL` is set.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::collections::{HashMap, HashSet};
 use std::process::{Child, Command, Stdio};

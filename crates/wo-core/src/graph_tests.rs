@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -1530,4 +1530,31 @@ mod timers {
             "the sleeping block had run, so the failure steps run"
         );
     }
+}
+
+#[test]
+fn a_compacted_graph_keeps_its_outcome_and_starts_nothing() {
+    let mut g = compile(&Step::Sequence(vec![block("a"), block("b")])).unwrap();
+    assert_eq!(g.advance().start, vec![0]);
+    g.block_finished(0, BlockState::Failed);
+    assert_eq!(g.advance().finished, Some(NodeStatus::Failed));
+    g.compact();
+
+    // A finished task is compacted; asking it again must not crash or restart anything.
+    assert_eq!(g.status(), NodeStatus::Failed);
+    let again = g.advance();
+    assert!(again.start.is_empty() && again.cancel.is_empty());
+    let cancelled = g.cancel(true);
+    assert!(cancelled.start.is_empty() && cancelled.cancel.is_empty());
+    assert_eq!(g.status(), NodeStatus::Failed);
+}
+
+#[test]
+fn a_graph_compacted_before_it_was_decided_starts_nothing() {
+    let mut g = compile(&Step::Sequence(vec![block("a"), block("b")])).unwrap();
+    assert_eq!(g.advance().start, vec![0]);
+    g.compact();
+    let after = g.advance();
+    assert!(after.start.is_empty() && after.cancel.is_empty());
+    assert_eq!(g.status(), NodeStatus::Failed);
 }

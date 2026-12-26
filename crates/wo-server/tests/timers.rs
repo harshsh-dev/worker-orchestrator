@@ -2,7 +2,7 @@
 //! the orchestrator and the worker, hold no worker slot or permit, and report their lag.
 //! Skipped unless `DATABASE_URL` is set. `SLEEP_MS` sets the sleep (default 3 s; the
 //! acceptance run uses 600000 for ten minutes).
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};

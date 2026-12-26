@@ -288,10 +288,21 @@ impl Graph {
 
     /// Outcome of the plan itself, without its failure steps.
     pub fn status(&self) -> NodeStatus {
-        self.decided[self.root].unwrap_or(NodeStatus::Running)
+        self.decided_at(self.root).unwrap_or(NodeStatus::Running)
     }
 
-    /// Drops what only running the plan needs; names and states stay.
+    /// What a node was decided as, if it was.
+    fn decided_at(&self, node: usize) -> Option<NodeStatus> {
+        self.decided.get(node).copied().flatten()
+    }
+
+    fn decide(&mut self, node: usize, status: NodeStatus) {
+        if let Some(d) = self.decided.get_mut(node) {
+            *d = Some(status);
+        }
+    }
+
+    /// Drops what only running the plan needs; names, states and outcomes stay.
     pub fn compact(&mut self) {
         for b in &mut self.blocks {
             *b = BlockSpec {
@@ -300,7 +311,6 @@ impl Graph {
             };
         }
         self.nodes = Arc::default();
-        self.decided = Vec::new();
     }
 
     /// Records the end of a block (`outcome` must be terminal). Ignored unless the block
@@ -318,10 +328,10 @@ impl Graph {
     /// them. Call after creation and after every `block_finished`.
     pub fn advance(&mut self) -> Actions {
         let mut actions = Actions::default();
-        if self.decided[self.root].is_none() {
+        if self.decided_at(self.root).is_none() {
             self.visit(self.root, &mut actions);
         }
-        if let Some(status) = self.decided[self.root] {
+        if let Some(status) = self.decided_at(self.root) {
             // Whatever is left can no longer matter.
             self.stop(self.root, &mut actions);
             if self.after_plan(status, &mut actions) {
@@ -342,7 +352,8 @@ impl Graph {
         }
         // A cancelled block may still run on its worker. Undoing its work before it has
         // stopped would race with it.
-        if self.states[..self.plan_blocks].contains(&BlockState::Active) {
+        let plan = self.states.get(..self.plan_blocks).unwrap_or(&self.states);
+        if plan.contains(&BlockState::Active) {
             return false;
         }
         self.visit(steps, actions) != NodeStatus::Running
@@ -352,11 +363,11 @@ impl Graph {
     /// steps follow, unless `run_on_failure` is false.
     pub fn cancel(&mut self, run_on_failure: bool) -> Actions {
         let mut actions = Actions::default();
-        if self.decided[self.root].is_none() {
-            self.decided[self.root] = Some(NodeStatus::Failed);
+        if self.decided_at(self.root).is_none() {
+            self.decide(self.root, NodeStatus::Failed);
         }
         if !run_on_failure && let Some(steps) = self.on_failure {
-            self.decided[steps] = Some(NodeStatus::Failed);
+            self.decide(steps, NodeStatus::Failed);
             self.stop(steps, &mut actions);
         }
         let rest = self.advance();
@@ -366,29 +377,37 @@ impl Graph {
         actions.finished = if run_on_failure {
             rest.finished
         } else {
-            self.decided[self.root]
+            self.decided_at(self.root)
         };
         actions
     }
 
     /// Evaluates a node that is allowed to run, starting what is due.
     fn visit(&mut self, node: usize, actions: &mut Actions) -> NodeStatus {
-        if let Some(done) = self.decided[node] {
+        if let Some(done) = self.decided_at(node) {
             return done;
         }
         let nodes = Arc::clone(&self.nodes);
-        let status = match &nodes[node] {
-            NodeKind::Block(b) => match self.states[*b] {
-                BlockState::Pending => {
-                    self.states[*b] = BlockState::Active;
+        // Only a compacted graph lacks its nodes; nothing may start there any more.
+        let Some(kind) = nodes.get(node) else {
+            self.decide(node, NodeStatus::Failed);
+            return NodeStatus::Failed;
+        };
+        let status = match kind {
+            NodeKind::Block(b) => match self.states.get_mut(*b) {
+                Some(state @ BlockState::Pending) => {
+                    *state = BlockState::Active;
                     actions.start.push(*b);
                     NodeStatus::Running
                 }
-                BlockState::Active => NodeStatus::Running,
-                BlockState::Succeeded => NodeStatus::Succeeded,
-                BlockState::Failed | BlockState::Cancelled | BlockState::Skipped => {
-                    NodeStatus::Failed
-                }
+                None => NodeStatus::Failed,
+                Some(state) => match *state {
+                    BlockState::Pending | BlockState::Active => NodeStatus::Running,
+                    BlockState::Succeeded => NodeStatus::Succeeded,
+                    BlockState::Failed | BlockState::Cancelled | BlockState::Skipped => {
+                        NodeStatus::Failed
+                    }
+                },
             },
             NodeKind::Sequence(children) => {
                 let mut status = NodeStatus::Succeeded;
@@ -432,7 +451,7 @@ impl Graph {
             }
         };
         if status != NodeStatus::Running {
-            self.decided[node] = Some(status);
+            self.decide(node, status);
             // A decided group stops its remaining children (cancel losers, skip the rest).
             self.stop(node, actions);
         }
@@ -442,13 +461,14 @@ impl Graph {
     /// Skips pending blocks and cancels active ones under `node`.
     fn stop(&mut self, node: usize, actions: &mut Actions) {
         let nodes = Arc::clone(&self.nodes);
-        match &nodes[node] {
-            NodeKind::Block(b) => match self.states[*b] {
-                BlockState::Pending => self.states[*b] = BlockState::Skipped,
-                BlockState::Active if !actions.cancel.contains(b) => actions.cancel.push(*b),
+        match nodes.get(node) {
+            None => {}
+            Some(NodeKind::Block(b)) => match self.states.get_mut(*b) {
+                Some(state @ BlockState::Pending) => *state = BlockState::Skipped,
+                Some(BlockState::Active) if !actions.cancel.contains(b) => actions.cancel.push(*b),
                 _ => {}
             },
-            NodeKind::Sequence(children) | NodeKind::Parallel { children, .. } => {
+            Some(NodeKind::Sequence(children) | NodeKind::Parallel { children, .. }) => {
                 for &child in children {
                     self.stop(child, actions);
                 }

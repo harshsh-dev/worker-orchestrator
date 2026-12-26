@@ -1,6 +1,6 @@
 //! Properties over generated input: whatever plan, policy or worker behaviour a client sends,
 //! the scheduler neither panics nor leaves an accepted task unfinished.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::time::{Duration, Instant};
 

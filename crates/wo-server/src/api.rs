@@ -558,7 +558,9 @@ async fn submit_batch(
     }
     while let Some(done) = lookups.join_next().await {
         let (i, task) = done.map_err(|_| ApiError::NotDurable)?;
-        found[i] = task?;
+        if let Some(slot) = found.get_mut(i) {
+            *slot = task?;
+        }
     }
     let results = st
         .run_durable(|inner, now| {

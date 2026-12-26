@@ -158,7 +158,16 @@ impl Client {
 
     /// The address requests go to now.
     pub fn base_url(&self) -> &str {
-        &self.bases[self.current.load(Ordering::Relaxed) % self.bases.len()]
+        self.base(self.current_index())
+    }
+
+    /// Index of the current address; `bases` is never empty (see `new`).
+    fn current_index(&self) -> usize {
+        self.current.load(Ordering::Relaxed) % self.bases.len().max(1)
+    }
+
+    fn base(&self, i: usize) -> &str {
+        self.bases.get(i).map_or("", String::as_str)
     }
 
     fn url(&self, path: &str) -> String {
@@ -170,17 +179,17 @@ impl Client {
     /// answer that the orchestrator there does not lead.
     async fn execute(&self, req: RequestBuilder) -> Result<reqwest::Response, ClientError> {
         let req = req.build()?;
-        let first = self.current.load(Ordering::Relaxed) % self.bases.len();
-        let path = req.url().as_str()[self.bases[first].len()..].to_owned();
+        let first = self.current_index();
+        let path = path_after(req.url(), self.base(first));
         let mut last = None;
         for step in 0..self.bases.len() {
-            let i = (first + step) % self.bases.len();
+            let i = (first + step) % self.bases.len().max(1);
             // Bodies here are JSON, which clones; a streamed body could go only once.
             let Some(mut attempt) = req.try_clone() else {
                 return Ok(self.http.execute(req).await?);
             };
             if i != first {
-                match reqwest::Url::parse(&format!("{}{}", self.bases[i], path)) {
+                match reqwest::Url::parse(&format!("{}{}", self.base(i), path)) {
                     Ok(url) => *attempt.url_mut() = url,
                     Err(_) => continue,
                 }
@@ -378,7 +387,7 @@ impl Client {
         let mut pending: Vec<usize> = (0..tasks.len()).collect();
         loop {
             let body = serde_json::json!({
-                "tasks": pending.iter().map(|&i| &tasks[i]).collect::<Vec<_>>()
+                "tasks": pending.iter().filter_map(|&i| tasks.get(i)).collect::<Vec<_>>()
             });
             let req = self.http.post(self.url("/v1/tasks:batch")).json(&body);
             let late = tokio::time::Instant::now() + backoff > give_up;
@@ -388,7 +397,7 @@ impl Client {
                     for (i, item) in pending.iter().copied().zip(batch.results) {
                         let status = StatusCode::from_u16(item.status)
                             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                        results[i] = Some(match (item.task, item.error) {
+                        let outcome = match (item.task, item.error) {
                             (Some(task), _) if status.is_success() => Ok(task),
                             _ if status == StatusCode::TOO_MANY_REQUESTS && !late => {
                                 again.push(i);
@@ -405,7 +414,10 @@ impl Client {
                                     message: error.message,
                                 })
                             }
-                        });
+                        };
+                        if let Some(slot) = results.get_mut(i) {
+                            *slot = Some(outcome);
+                        }
                     }
                     if again.is_empty() {
                         return Ok(results.into_iter().flatten().collect());
@@ -529,5 +541,47 @@ impl Client {
             .post(self.url(&format!("/v1/tasks/{id}/complete")))
             .json(&serde_json::json!({ "lease_token": lease_token, "outcome": outcome }));
         Ok(self.send(req).await?.1)
+    }
+}
+
+/// The part of `url` after the address `base` it was built on: path and query. Read from the
+/// parsed URL, since parsing may rewrite the address (drop a default port, lower-case the
+/// scheme, tidy slashes), so the text of `base` is not a prefix of the URL's text.
+fn path_after(url: &reqwest::Url, base: &str) -> String {
+    let base_path = reqwest::Url::parse(base)
+        .map(|b| b.path().trim_end_matches('/').to_owned())
+        .unwrap_or_default();
+    let path = url.path();
+    let rest = path.strip_prefix(base_path.as_str()).unwrap_or(path);
+    match url.query() {
+        Some(q) => format!("{rest}?{q}"),
+        None => rest.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_after;
+
+    fn url(s: &str) -> reqwest::Url {
+        reqwest::Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn the_path_survives_however_the_address_was_written() {
+        // Parsing drops the default port and lower-cases the scheme.
+        let u = url("HTTP://Host:80/v1/tasks/7");
+        assert_eq!(path_after(&u, "HTTP://Host:80"), "/v1/tasks/7");
+        // The query string is kept.
+        let u = url("http://h:8080/v1/tasks?state=queued&limit=5");
+        assert_eq!(
+            path_after(&u, "http://h:8080"),
+            "/v1/tasks?state=queued&limit=5"
+        );
+        // An address with a path of its own (behind a proxy): only what follows it.
+        let u = url("http://h/orchestrator/v1/queues");
+        assert_eq!(path_after(&u, "http://h/orchestrator/"), "/v1/queues");
+        // An address that does not parse leaves the whole path.
+        assert_eq!(path_after(&u, ""), "/orchestrator/v1/queues");
     }
 }

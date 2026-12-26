@@ -1,6 +1,6 @@
 //! Batch submit: per-task results, idempotency within and across batches, refusals of single
 //! tasks, limits, and durability on PostgreSQL (skipped unless `DATABASE_URL` is set).
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

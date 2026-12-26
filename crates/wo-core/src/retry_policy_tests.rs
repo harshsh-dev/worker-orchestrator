@@ -1,5 +1,5 @@
 //! Retry policies: each task or block says how its failed attempts are retried.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::time::{Duration, Instant};
 

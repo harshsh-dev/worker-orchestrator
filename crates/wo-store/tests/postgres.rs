@@ -1,6 +1,6 @@
 //! Integration tests against a real PostgreSQL. Skipped unless `DATABASE_URL` is set, e.g.
 //! `DATABASE_URL=postgres://wo:wo@localhost:5432/wo cargo test -p wo-store`.
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::time::{Duration, Instant};
 

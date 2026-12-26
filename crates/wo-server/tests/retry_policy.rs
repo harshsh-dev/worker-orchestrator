@@ -1,7 +1,7 @@
 //! Retry policies over HTTP: set per task and per block, shown in task details with the next
 //! retry time, refused when invalid, and kept across a restart (PostgreSQL, skipped unless
 //! `DATABASE_URL` is set).
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

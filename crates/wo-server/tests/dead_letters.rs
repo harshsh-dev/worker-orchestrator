@@ -1,7 +1,7 @@
 //! Dead letters: listing tasks that failed for good, replaying them one at a time or in bulk,
 //! and their lineage. Runs in memory and, with `DATABASE_URL`, on PostgreSQL (restart,
 //! takeover, purge).
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 
 use std::collections::HashMap;
 use std::sync::Arc;
