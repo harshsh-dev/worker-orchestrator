@@ -15,9 +15,10 @@ use tokio::sync::oneshot;
 use tracing::{Instrument, field};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use wo_core::{
-    Error, LeasedTask, Outcome, QueueConfig, QueueStats, SubmitRequest, TaskId, TaskState, TaskView,
+    Error, LeasedTask, Outcome, QueueAction, QueueConfig, QueueStats, SubmitRequest, TaskId,
+    TaskState, TaskView,
 };
-use wo_store::{DeadLetterEntry, DeadLetterQuery};
+use wo_store::{AuditQuery, DeadLetterEntry, DeadLetterQuery};
 
 use crate::history;
 use crate::state::{AppState, NotDurable};
@@ -50,6 +51,10 @@ pub fn router_with_token(state: Arc<AppState>, token: Option<String>) -> Router 
         .route("/v1/tasks/{id}/replay", post(replay))
         .route("/v1/tasks/{id}/lineage", get(lineage))
         .route("/v1/queues/{name}/failed", get(list_failed))
+        .route("/v1/queues/{name}/pause", post(pause_queue))
+        .route("/v1/queues/{name}/drain", post(drain_queue))
+        .route("/v1/queues/{name}/resume", post(resume_queue))
+        .route("/v1/audit", get(audit_log))
         .route("/v1/queues/{name}/failed:replay", post(replay_failed))
         .route("/v1/workers/poll", post(poll))
         .route_layer(middleware::from_fn(trace_requests))
@@ -182,6 +187,8 @@ fn status_of(e: &Error) -> (StatusCode, &'static str) {
         Error::LeaseLost(_) => (StatusCode::CONFLICT, "lease_lost"),
         Error::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
         Error::Overloaded(_) => (StatusCode::TOO_MANY_REQUESTS, "overloaded"),
+        // Not a refusal of the task: relays and bridges keep it and send it again later.
+        Error::QueueClosed(_) => (StatusCode::SERVICE_UNAVAILABLE, "queue_closed"),
     }
 }
 
@@ -244,10 +251,159 @@ async fn configure_queue(
     Path(name): Path<String>,
     Json(config): Json<QueueConfig>,
 ) -> ApiResult<Json<QueueConfig>> {
-    st.run_durable(|inner, _| inner.sched.configure_queue(&name, config.clone()))
+    let config = st
+        .run_durable(|inner, _| -> Result<_, Error> {
+            inner.sched.configure_queue(&name, config)?;
+            Ok(inner.sched.queue_config(&name).cloned().unwrap_or_default())
+        })
         .await??;
     tracing::info!(queue = %name, ?config, "queue configured");
     Ok(Json(config))
+}
+
+/// Who acts on a queue, and why. `actor` may also come as the `X-Actor` header.
+#[derive(Deserialize, Default)]
+struct ControlBody {
+    actor: Option<String>,
+    reason: Option<String>,
+    /// For `pause`: also refuse new tasks.
+    #[serde(default)]
+    reject_submits: bool,
+}
+
+const MAX_ACTOR_LEN: usize = 200;
+const MAX_REASON_LEN: usize = 2_000;
+
+async fn pause_queue(
+    st: State<Arc<AppState>>,
+    name: Path<String>,
+    headers: header::HeaderMap,
+    body: Json<ControlBody>,
+) -> ApiResult<Json<QueueConfig>> {
+    control_queue(st, name, headers, body, QueueAction::Pause).await
+}
+
+async fn drain_queue(
+    st: State<Arc<AppState>>,
+    name: Path<String>,
+    headers: header::HeaderMap,
+    body: Json<ControlBody>,
+) -> ApiResult<Json<QueueConfig>> {
+    control_queue(st, name, headers, body, QueueAction::Drain).await
+}
+
+async fn resume_queue(
+    st: State<Arc<AppState>>,
+    name: Path<String>,
+    headers: header::HeaderMap,
+    body: Json<ControlBody>,
+) -> ApiResult<Json<QueueConfig>> {
+    control_queue(st, name, headers, body, QueueAction::Resume).await
+}
+
+/// Applies an operator action to a queue, with its audit entry, once both are committed.
+async fn control_queue(
+    State(st): State<Arc<AppState>>,
+    Path(name): Path<String>,
+    headers: header::HeaderMap,
+    Json(body): Json<ControlBody>,
+    action: QueueAction,
+) -> ApiResult<Json<QueueConfig>> {
+    let actor = body
+        .actor
+        .or_else(|| {
+            headers
+                .get("x-actor")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        })
+        .map(|a| a.trim().to_owned())
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| {
+            invalid("say who acts: \"actor\" in the body or the X-Actor header".into())
+        })?;
+    if actor.len() > MAX_ACTOR_LEN {
+        return Err(invalid(format!(
+            "actor is longer than {MAX_ACTOR_LEN} bytes"
+        )));
+    }
+    if body
+        .reason
+        .as_ref()
+        .is_some_and(|r| r.len() > MAX_REASON_LEN)
+    {
+        return Err(invalid(format!(
+            "reason is longer than {MAX_REASON_LEN} bytes"
+        )));
+    }
+    let reject = body.reject_submits;
+    if reject && action != QueueAction::Pause {
+        return Err(invalid("reject_submits goes with pause only".into()));
+    }
+    let reason = body.reason;
+    let config = st
+        .run_durable(|inner, now| {
+            inner
+                .sched
+                .control_queue(&name, action, reject, &actor, reason, now)
+        })
+        .await??;
+    tracing::warn!(queue = %name, %actor, action = action.as_str(), "queue control applied");
+    Ok(Json(config))
+}
+
+#[derive(Deserialize)]
+struct AuditParams {
+    queue: Option<String>,
+    /// `next` of the previous page.
+    before: Option<u64>,
+    limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct AuditView {
+    id: u64,
+    #[serde(flatten)]
+    entry: wo_core::AuditEntry,
+}
+
+#[derive(Serialize)]
+struct AuditPage {
+    entries: Vec<AuditView>,
+    /// Pass as `before` for the next (older) page; absent on the last one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<u64>,
+}
+
+/// Operator actions on queues, newest first.
+async fn audit_log(
+    State(st): State<Arc<AppState>>,
+    Query(q): Query<AuditParams>,
+) -> ApiResult<Json<AuditPage>> {
+    let limit = q.limit.unwrap_or(DEFAULT_DEAD_PAGE);
+    if limit == 0 || limit > MAX_DEAD_PAGE {
+        return Err(invalid(format!("limit must be 1 to {MAX_DEAD_PAGE}")));
+    }
+    let records = st
+        .audit_log(AuditQuery {
+            queue: q.queue,
+            before: q.before,
+            limit,
+        })
+        .await?;
+    let next = (records.len() == limit)
+        .then(|| records.last().map(|r| r.id))
+        .flatten();
+    Ok(Json(AuditPage {
+        entries: records
+            .into_iter()
+            .map(|r| AuditView {
+                id: r.id,
+                entry: r.entry,
+            })
+            .collect(),
+        next,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -824,6 +980,8 @@ struct LeaseBody {
 #[derive(Serialize)]
 struct HeartbeatResponse {
     cancel_requested: bool,
+    /// The task's queue is paused: finish this task, but no new ones will come.
+    queue_paused: bool,
 }
 
 async fn heartbeat(
@@ -834,6 +992,7 @@ async fn heartbeat(
     let ack = st.run(|inner, now| inner.sched.heartbeat(id, body.lease_token, now))?;
     Ok(Json(HeartbeatResponse {
         cancel_requested: ack.cancel_requested,
+        queue_paused: ack.queue_paused,
     }))
 }
 
@@ -932,6 +1091,8 @@ struct PollBody {
 #[derive(Serialize)]
 struct PollResponse {
     tasks: Vec<LeasedTask>,
+    /// The queue is paused: no tasks until it is resumed.
+    queue_paused: bool,
 }
 
 async fn poll(State(st): State<Arc<AppState>>, Json(body): Json<PollBody>) -> Json<PollResponse> {
@@ -955,7 +1116,11 @@ async fn poll(State(st): State<Arc<AppState>>, Json(body): Json<PollBody>) -> Js
             if !tasks.is_empty() {
                 tracing::debug!(worker = %body.worker_id, count = tasks.len(), "tasks leased");
             }
-            return Json(PollResponse { tasks });
+            let queue_paused = st.run(|i, _| i.sched.is_paused(&body.queue));
+            return Json(PollResponse {
+                tasks,
+                queue_paused,
+            });
         }
         tokio::select! {
             () = &mut notified => {}

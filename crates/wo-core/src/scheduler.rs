@@ -21,9 +21,10 @@ use uuid::Uuid;
 
 use crate::error::Error;
 use crate::model::{
-    BlockView, Change, Checkpoint, DeadLetter, FailedBlock, Failure, GraphRecord, KeyRecord,
-    LeasedTask, MAX_IDEMPOTENCY_TTL_MS, Outcome, PageRequest, PagedCount, QueueConfig, QueueStats,
-    SleepAck, Stored, SubmitRequest, TaskId, TaskRecord, TaskState, TaskView, Timeouts,
+    AuditEntry, BlockView, Change, Checkpoint, DeadLetter, FailedBlock, Failure, GraphRecord,
+    KeyRecord, LeasedTask, MAX_IDEMPOTENCY_TTL_MS, Outcome, PageRequest, PagedCount, QueueAction,
+    QueueConfig, QueueStats, SleepAck, Stored, SubmitRequest, TaskId, TaskRecord, TaskState,
+    TaskView, Timeouts,
 };
 use crate::packed::Packed;
 use crate::plan::{Actions, BlockState, Graph, NodeStatus, Step};
@@ -81,6 +82,13 @@ pub enum Event {
         error: Option<String>,
         run_time: Option<Duration>,
         total_time: Duration,
+    },
+    /// An operator paused, drained or resumed a queue; the state after it.
+    QueueControlled {
+        queue: String,
+        action: QueueAction,
+        paused: bool,
+        reject_submits: bool,
     },
     /// An execution went to sleep (its handler called `sleep`) for `duration`.
     Sleeping {
@@ -422,6 +430,8 @@ impl QueueState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HeartbeatAck {
     pub cancel_requested: bool,
+    /// The task's queue is paused: it may finish, but no new tasks start.
+    pub queue_paused: bool,
 }
 
 /// The scheduler.
@@ -479,7 +489,7 @@ pub struct Scheduler {
     max_finished: Option<usize>,
     /// New tasks written only to the store, to hand over with the next changes.
     paged_out: Vec<Change>,
-    /// Tasks that failed for good since the last `drain_changes`.
+    /// Tasks that failed for good, and audit entries, since the last `drain_changes`.
     dead_letters: Vec<Change>,
     /// Idempotency keys of tasks written only to the store, until the store has them:
     /// (queue, key, has a plan) to (submit number, the task as submitted).
@@ -1113,12 +1123,73 @@ impl Scheduler {
     pub fn configure_queue(&mut self, name: &str, config: QueueConfig) -> Result<(), Error> {
         validate_config(&config)?;
         validate_name(name)?;
+        // Pausing and draining are operator actions with an audit entry; a config does not
+        // undo them.
+        let mut config = config;
+        let current = self.queues.get(name).map(|q| &q.config);
+        config.paused = current.is_some_and(|c| c.paused);
+        config.reject_submits = current.is_some_and(|c| c.reject_submits);
         self.queues
             .entry(name.to_owned())
             .and_modify(|q| q.config = config.clone())
             .or_insert_with(|| QueueState::new(config));
         self.dirty_queues.insert(name.to_owned());
         Ok(())
+    }
+
+    /// Pauses, drains or resumes a queue (creating it with the default config if needed), and
+    /// records who did it. `Pause` with `reject_submits` also refuses new tasks; `Resume`
+    /// clears both. Returns the queue's config after the action.
+    pub fn control_queue(
+        &mut self,
+        name: &str,
+        action: QueueAction,
+        reject_submits: bool,
+        actor: &str,
+        reason: Option<String>,
+        now: Instant,
+    ) -> Result<QueueConfig, Error> {
+        validate_name(name)?;
+        let default_config = self.default_config.clone();
+        let queue = self
+            .queues
+            .entry(name.to_owned())
+            .or_insert_with(|| QueueState::new(default_config));
+        let c = &mut queue.config;
+        match action {
+            QueueAction::Pause => {
+                c.paused = true;
+                c.reject_submits |= reject_submits;
+            }
+            QueueAction::Drain => c.reject_submits = true,
+            QueueAction::Resume => {
+                c.paused = false;
+                c.reject_submits = false;
+            }
+        }
+        let config = c.clone();
+        self.dirty_queues.insert(name.to_owned());
+        self.dead_letters.push(Change::Audit(Box::new(AuditEntry {
+            at_ms: self.clock.ms_of(now),
+            actor: actor.to_owned(),
+            action,
+            queue: name.to_owned(),
+            reason,
+            paused: config.paused,
+            reject_submits: config.reject_submits,
+        })));
+        self.events.push(Event::QueueControlled {
+            queue: name.to_owned(),
+            action,
+            paused: config.paused,
+            reject_submits: config.reject_submits,
+        });
+        Ok(config)
+    }
+
+    /// True if workers get no new tasks from this queue.
+    pub fn is_paused(&self, queue: &str) -> bool {
+        self.queues.get(queue).is_some_and(|q| q.config.paused)
     }
 
     pub fn queue_config(&self, name: &str) -> Option<&QueueConfig> {
@@ -1202,6 +1273,13 @@ impl Scheduler {
 
     /// Where a new task (or multi-block task) of `queue` goes.
     fn placement(&self, queue: &str, delayed: bool) -> Result<Place, Error> {
+        if self
+            .queues
+            .get(queue)
+            .is_some_and(|q| q.config.reject_submits)
+        {
+            return Err(Error::QueueClosed(queue.to_owned()));
+        }
         let full = self.is_full();
         if let Some(hot) = self.hot_per_queue
             && !delayed
@@ -1841,7 +1919,7 @@ impl Scheduler {
             let Some(queue) = self.queues.get_mut(queue_name) else {
                 break;
             };
-            if queue.running >= queue.config.max_running {
+            if queue.running >= queue.config.max_running || queue.config.paused {
                 break;
             }
             let Some(ready_key) = queue.next_ready(up_to) else {
@@ -1960,17 +2038,20 @@ impl Scheduler {
         token: u64,
         now: Instant,
     ) -> Result<HeartbeatAck, Error> {
-        let lease_ms = {
+        let (lease_ms, queue_paused) = {
             let task = self.tasks.get(&id).ok_or(Error::NotFound(id))?;
             self.queues
                 .get(&task.queue)
-                .map_or(self.default_config.lease_ms, |q| q.config.lease_ms)
+                .map_or((self.default_config.lease_ms, false), |q| {
+                    (q.config.lease_ms, q.config.paused)
+                })
         };
         let task = self.running_task_mut(id, token)?;
         let expires = task.lease_end(now, lease_ms);
         task.lease_expires = Some(expires);
         let ack = HeartbeatAck {
             cancel_requested: task.cancel_requested,
+            queue_paused,
         };
         self.leases.insert((expires, token, id));
         self.dirty.insert(id);
@@ -2963,6 +3044,8 @@ impl Scheduler {
                 retry_wait: q.retry_wait,
                 sleeping: q.sleeping,
                 paged: q.paged_total(),
+                paused: q.config.paused,
+                reject_submits: q.config.reject_submits,
             })
             .collect();
         stats.sort_by(|a, b| a.name.cmp(&b.name));
